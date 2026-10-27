@@ -9,16 +9,13 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// Config holds all runtime configuration for the load balancer control plane.
+// Config holds runtime configuration for the control plane.
 type Config struct {
-	Server   ServerConfig
-	Storage  StorageConfig
-	Caddy    CaddyConfig
-	Provider ProviderConfig
-	Worker   WorkerConfig
+	Server  ServerConfig
+	Storage StorageConfig
+	Caddy   CaddyConfig
 }
 
-// ServerConfig holds HTTP server parameters.
 type ServerConfig struct {
 	Host            string
 	Port            int
@@ -31,37 +28,17 @@ type ServerConfig struct {
 	RateLimitBurst  int
 }
 
-// StorageConfig holds database / persistence settings.
 type StorageConfig struct {
-	Driver      string // "postgres" or "memory"
+	Driver      string
 	DatabaseURL string
 }
 
-// CaddyConfig specifies connection details for the Rocky VM Caddy Admin API.
 type CaddyConfig struct {
-	AdminURL string // e.g. "http://10.0.0.5:2019"
+	AdminURL string
 	Timeout  time.Duration
 }
 
-// ProviderConfig specifies infrastructure backend targets.
-type ProviderConfig struct {
-	DefaultProvider string // "caddy", "kubernetes", "vm", "mock"
-	KubeConfigPath  string
-	KubeNamespace   string
-	VMClusterURL    string
-	VMClusterAPIKey string
-}
-
-// WorkerConfig defines reconciler worker loop parameters.
-type WorkerConfig struct {
-	PollInterval  time.Duration
-	MaxRetries    int
-	WorkerPoolCap int
-}
-
-// Load reads configuration from environment variables with sensible production defaults.
 func Load() (*Config, error) {
-	// Attempt to load .env if present (ignore error if missing in container)
 	_ = godotenv.Load()
 
 	cfg := &Config{
@@ -84,24 +61,11 @@ func Load() (*Config, error) {
 			AdminURL: getEnv("CADDY_ADMIN_URL", "http://127.0.0.1:2019"),
 			Timeout:  getEnvAsDuration("CADDY_TIMEOUT", 10*time.Second),
 		},
-		Provider: ProviderConfig{
-			DefaultProvider: getEnv("DEFAULT_PROVIDER", "caddy"),
-			KubeConfigPath:  getEnv("KUBECONFIG", ""),
-			KubeNamespace:   getEnv("KUBE_NAMESPACE", "lb-system"),
-			VMClusterURL:    getEnv("VM_CLUSTER_URL", "http://127.0.0.1:5555"),
-			VMClusterAPIKey: getEnv("VM_CLUSTER_API_KEY", ""),
-		},
-		Worker: WorkerConfig{
-			PollInterval:  getEnvAsDuration("WORKER_POLL_INTERVAL", 2*time.Second),
-			MaxRetries:    getEnvAsInt("WORKER_MAX_RETRIES", 5),
-			WorkerPoolCap: getEnvAsInt("WORKER_POOL_CAPACITY", 10),
-		},
 	}
 
 	return cfg, nil
 }
 
-// Address returns formatted host:port.
 func (c *ServerConfig) Address() string {
 	return fmt.Sprintf("%s:%d", c.Host, c.Port)
 }

@@ -1,11 +1,10 @@
 openapi: 3.0.3
 info:
-  title: Enterprise Load Balancer Control Plane API
+  title: Enterprise L7 Load Balancer & Coraza WAF Control Plane API
   version: 1.0.0
   description: |
-    Production-grade API for orchestrating Layer 4 (TCP/UDP) and Layer 7 (HTTP/HTTPS) 
-    Load Balancers across Kubernetes Clusters (MetalLB, Gateway API, Ingress) and 
-    VM Clusters (HAProxy Dataplane API, Keepalived VRRP).
+    Production-grade API for orchestrating Layer 7 Load Balancing, Upstream Pools,
+    and Real-Time Coraza WAF (OWASP CRS & SecLang) on Rocky Linux 10 VMs running Caddy.
   contact:
     name: Cloud Infrastructure & Platform Team
     email: platform-eng@corp.internal
@@ -66,236 +65,13 @@ paths:
               schema:
                 type: string
 
-  /api/v1/loadbalancers:
+  /api/v1/routes:
     post:
-      summary: Create a new Load Balancer
+      summary: Create or deploy dynamic route with Coraza WAF
       description: |
-        Creates a new Load Balancer definition in PENDING state and notifies 
-        the background reconciliation engine to provision resources on the target cluster.
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          required: false
-          schema:
-            type: string
-          description: Unique client key ensuring exact-once execution across network retries.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateLBRequest'
-      responses:
-        '202':
-          description: Load balancer creation accepted and queued for provisioning.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/LoadBalancer'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '422':
-          $ref: '#/components/responses/UnprocessableEntity'
-
-    get:
-      summary: List Load Balancers
-      description: Queries load balancers with optional filtering and pagination.
-      parameters:
-        - name: environment
-          in: query
-          schema:
-            type: string
-            example: production
-        - name: cluster_type
-          in: query
-          schema:
-            type: string
-            enum: [KUBERNETES, VM]
-        - name: state
-          in: query
-          schema:
-            type: string
-            enum: [PENDING, PROVISIONING, ACTIVE, UPDATING, FAILED, DELETING]
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            default: 10
-        - name: offset
-          in: query
-          schema:
-            type: integer
-            default: 0
-      responses:
-        '200':
-          description: Filtered list of load balancers.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  items:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/LoadBalancer'
-                  total:
-                    type: integer
-                    example: 42
-                  limit:
-                    type: integer
-                    example: 10
-                  offset:
-                    type: integer
-                    example: 0
-
-  /api/v1/loadbalancers/{id}:
-    get:
-      summary: Get Load Balancer by ID
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Load balancer found.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/LoadBalancer'
-        '404':
-          $ref: '#/components/responses/NotFound'
-
-    put:
-      summary: Update Load Balancer Configuration
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/UpdateLBRequest'
-      responses:
-        '200':
-          description: Configuration updated and reconciliation scheduled.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/LoadBalancer'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '422':
-          $ref: '#/components/responses/UnprocessableEntity'
-
-    delete:
-      summary: Delete / Tear Down Load Balancer
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '204':
-          description: Deletion accepted and teardown scheduled.
-        '404':
-          $ref: '#/components/responses/NotFound'
-
-  /api/v1/loadbalancers/{id}/status:
-    get:
-      summary: Query Live Load Balancer & Backend Health
-      description: Queries the live data plane (Kubernetes Service / HAProxy) for real-time health checks.
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Live status telemetry.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  load_balancer:
-                    $ref: '#/components/schemas/LoadBalancer'
-                  targets_health:
-                    type: object
-                    additionalProperties:
-                      type: string
-                      example: HEALTHY
-
-  /api/v1/loadbalancers/{id}/target-groups/{tgId}/targets:
-    post:
-      summary: Add backend target to target group
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-        - name: tgId
-          in: path
-          required: true
-          schema:
-            type: string
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/Target'
-      responses:
-        '202':
-          description: Target added to pool.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/LoadBalancer'
-
-  /api/v1/loadbalancers/{id}/target-groups/{tgId}/targets/{targetId}:
-    delete:
-      summary: Remove backend target from target group
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-        - name: tgId
-          in: path
-          required: true
-          schema:
-            type: string
-        - name: targetId
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Target removed from pool.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/LoadBalancer'
-
-  /api/v1/caddy/routes:
-    post:
-      summary: Create or deploy dynamic Caddy route with Coraza WAF
-      description: |
-        Inserts route and WAF policy into Neon PostgreSQL, compiles Caddy JSON,
-        and atomically pushes config to the Caddy Admin API (:2019/load).
+        Inserts route, upstream pool, and WAF policy into Neon PostgreSQL inside a transaction,
+        compiles Caddy JSON, and atomically pushes config to the Caddy Admin API (:2019/load).
+        If Caddy rejects the payload (e.g. invalid SecLang syntax), the DB transaction is rolled back.
       requestBody:
         required: true
         content:
@@ -355,14 +131,14 @@ paths:
           description: Validation error.
 
     get:
-      summary: List all active Caddy routes
+      summary: List all active routes
       responses:
         '200':
-          description: List of active routes and WAF policies.
+          description: List of active routes, upstream pools, and WAF policies.
 
-  /api/v1/caddy/routes/{id}:
+  /api/v1/routes/{id}:
     get:
-      summary: Get Caddy route by ID
+      summary: Get route by ID
       parameters:
         - name: id
           in: path
@@ -376,7 +152,7 @@ paths:
           description: Route not found.
 
     delete:
-      summary: Delete Caddy route and update Caddy
+      summary: Delete route and re-push Caddy config
       parameters:
         - name: id
           in: path
@@ -387,7 +163,7 @@ paths:
         '204':
           description: Route deleted and Caddy reloaded.
 
-  /api/v1/caddy/preview:
+  /api/v1/routes/preview:
     get:
       summary: Preview compiled Caddy JSON configuration
       description: Returns the full in-memory JSON payload that is pushed to Caddy's :2019/load endpoint.
@@ -399,7 +175,7 @@ paths:
               schema:
                 type: object
 
-  /api/v1/caddy/sync:
+  /api/v1/routes/sync:
     post:
       summary: Force re-sync all active routes to Caddy VM
       responses:
@@ -407,262 +183,3 @@ paths:
           description: Caddy reloaded successfully.
         '502':
           description: Caddy Admin API returned error.
-
-components:
-  schemas:
-    LoadBalancer:
-      type: object
-      required: [id, name, environment, type, cluster_type, state]
-      properties:
-        id:
-          type: string
-          example: lb-8a9d12f3bc1a
-        name:
-          type: string
-          example: api-gateway-prod
-        description:
-          type: string
-          example: Core ingress load balancer for microservices
-        environment:
-          type: string
-          example: production
-        type:
-          type: string
-          enum: [L4_TCP, L4_UDP, L7_HTTP, L7_HTTPS]
-        cluster_type:
-          type: string
-          enum: [KUBERNETES, VM]
-        cluster_ref:
-          type: string
-          example: us-east-k8s-prod
-        state:
-          type: string
-          enum: [PENDING, PROVISIONING, ACTIVE, UPDATING, FAILED, DELETING, DELETED]
-        virtual_ip:
-          type: string
-          example: 10.96.0.45
-        dns_name:
-          type: string
-          example: api-gateway-prod.lb-system.svc.cluster.local
-        listeners:
-          type: array
-          items:
-            $ref: '#/components/schemas/Listener'
-        target_groups:
-          type: array
-          items:
-            $ref: '#/components/schemas/TargetGroup'
-        tags:
-          type: object
-          additionalProperties:
-            type: string
-        version:
-          type: integer
-          example: 1
-        created_at:
-          type: string
-          format: date-time
-        updated_at:
-          type: string
-          format: date-time
-
-    CreateLBRequest:
-      type: object
-      required: [name, environment, type, cluster_type, listeners, target_groups]
-      properties:
-        name:
-          type: string
-          example: web-api-lb
-        description:
-          type: string
-          example: Production Web API Load Balancer
-        environment:
-          type: string
-          example: production
-        type:
-          type: string
-          enum: [L4_TCP, L4_UDP, L7_HTTP, L7_HTTPS]
-          example: L7_HTTP
-        cluster_type:
-          type: string
-          enum: [KUBERNETES, VM]
-          example: KUBERNETES
-        cluster_ref:
-          type: string
-          example: cluster-prod-east-1
-        listeners:
-          type: array
-          items:
-            $ref: '#/components/schemas/Listener'
-        target_groups:
-          type: array
-          items:
-            $ref: '#/components/schemas/TargetGroup'
-        tags:
-          type: object
-          additionalProperties:
-            type: string
-
-    UpdateLBRequest:
-      type: object
-      properties:
-        description:
-          type: string
-        listeners:
-          type: array
-          items:
-            $ref: '#/components/schemas/Listener'
-        target_groups:
-          type: array
-          items:
-            $ref: '#/components/schemas/TargetGroup'
-        tags:
-          type: object
-          additionalProperties:
-            type: string
-
-    Listener:
-      type: object
-      required: [port, protocol, target_group_id]
-      properties:
-        id:
-          type: string
-          example: list-443
-        port:
-          type: integer
-          example: 443
-        protocol:
-          type: string
-          enum: [TCP, UDP, HTTP, HTTPS]
-          example: HTTPS
-        target_group_id:
-          type: string
-          example: tg-backends
-        tls:
-          $ref: '#/components/schemas/TLSConfig'
-
-    TLSConfig:
-      type: object
-      properties:
-        cert_secret_ref:
-          type: string
-          example: secret/tls-cert-wildcard
-        min_version:
-          type: string
-          example: TLSv1.3
-        sni_hosts:
-          type: array
-          items:
-            type: string
-            example: api.corp.internal
-
-    TargetGroup:
-      type: object
-      required: [id, name, algorithm, targets]
-      properties:
-        id:
-          type: string
-          example: tg-backends
-        name:
-          type: string
-          example: api-workloads
-        algorithm:
-          type: string
-          enum: [ROUND_ROBIN, LEAST_CONN, IP_HASH]
-          example: ROUND_ROBIN
-        health_check:
-          $ref: '#/components/schemas/HealthCheck'
-        targets:
-          type: array
-          items:
-            $ref: '#/components/schemas/Target'
-
-    HealthCheck:
-      type: object
-      properties:
-        protocol:
-          type: string
-          example: HTTP
-        path:
-          type: string
-          example: /healthz
-        port:
-          type: integer
-          example: 8080
-        interval:
-          type: string
-          example: 10s
-        timeout:
-          type: string
-          example: 2s
-        healthy_threshold:
-          type: integer
-          example: 2
-        unhealthy_threshold:
-          type: integer
-          example: 3
-
-    Target:
-      type: object
-      required: [address, port]
-      properties:
-        id:
-          type: string
-          example: tgt-10-244-1-12
-        address:
-          type: string
-          example: 10.244.1.12
-        port:
-          type: integer
-          example: 8080
-        weight:
-          type: integer
-          example: 100
-        status:
-          type: string
-          enum: [HEALTHY, UNHEALTHY, DRAINING]
-          example: HEALTHY
-
-    ProblemDetails:
-      type: object
-      properties:
-        type:
-          type: string
-        title:
-          type: string
-          example: Validation Error
-        status:
-          type: integer
-          example: 422
-        detail:
-          type: string
-          example: Missing required field 'name'
-        instance:
-          type: string
-          example: /api/v1/loadbalancers
-
-  responses:
-    BadRequest:
-      description: Bad or Malformed Request
-      content:
-        application/problem+json:
-          schema:
-            $ref: '#/components/schemas/ProblemDetails'
-    NotFound:
-      description: Resource Not Found
-      content:
-        application/problem+json:
-          schema:
-            $ref: '#/components/schemas/ProblemDetails'
-    Conflict:
-      description: Conflict with existing resource
-      content:
-        application/problem+json:
-          schema:
-            $ref: '#/components/schemas/ProblemDetails'
-    UnprocessableEntity:
-      description: Semantic or Validation Error
-      content:
-        application/problem+json:
-          schema:
-            $ref: '#/components/schemas/ProblemDetails'

@@ -2,6 +2,8 @@ package usecase
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"time"
@@ -205,4 +207,10 @@ func (s *CaddyService) compileCurrentState(ctx context.Context) ([]byte, error) 
 		return nil, err
 	}
 	return s.compiler.CompileJSON(routes)
+}
+
+func generateID(prefix string) string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s-%s", prefix, hex.EncodeToString(b))
 }

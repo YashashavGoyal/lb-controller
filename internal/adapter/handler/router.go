@@ -10,8 +10,7 @@ import (
 )
 
 type RouterDependencies struct {
-	LBHandler     *LBHandler
-	CaddyHandler  *CaddyHandler
+	RouteHandler  *CaddyHandler
 	HealthHandler *HealthHandler
 	Config        *config.Config
 	OpenAPISpec   []byte
@@ -26,24 +25,22 @@ func NewRouter(deps RouterDependencies) http.Handler {
 	mux.HandleFunc("GET /metrics", deps.HealthHandler.Metrics)
 	mux.HandleFunc("GET /ping", deps.HealthHandler.Ping)
 
-	// API v1 Load Balancer Management
-	mux.HandleFunc("POST /api/v1/loadbalancers", deps.LBHandler.Create)
-	mux.HandleFunc("GET /api/v1/loadbalancers", deps.LBHandler.List)
-	mux.HandleFunc("GET /api/v1/loadbalancers/{id}", deps.LBHandler.Get)
-	mux.HandleFunc("PUT /api/v1/loadbalancers/{id}", deps.LBHandler.Update)
-	mux.HandleFunc("DELETE /api/v1/loadbalancers/{id}", deps.LBHandler.Delete)
-	mux.HandleFunc("GET /api/v1/loadbalancers/{id}/status", deps.LBHandler.LiveStatus)
-	mux.HandleFunc("POST /api/v1/loadbalancers/{id}/target-groups/{tgId}/targets", deps.LBHandler.AddTarget)
-	mux.HandleFunc("DELETE /api/v1/loadbalancers/{id}/target-groups/{tgId}/targets/{targetId}", deps.LBHandler.RemoveTarget)
+	// Primary Ingress Route & Coraza WAF Management
+	if deps.RouteHandler != nil {
+		mux.HandleFunc("POST /api/v1/routes", deps.RouteHandler.CreateRoute)
+		mux.HandleFunc("GET /api/v1/routes", deps.RouteHandler.ListRoutes)
+		mux.HandleFunc("GET /api/v1/routes/{id}", deps.RouteHandler.GetRoute)
+		mux.HandleFunc("DELETE /api/v1/routes/{id}", deps.RouteHandler.DeleteRoute)
+		mux.HandleFunc("GET /api/v1/routes/preview", deps.RouteHandler.Preview)
+		mux.HandleFunc("POST /api/v1/routes/sync", deps.RouteHandler.Sync)
 
-	// Caddy & Coraza WAF L7 Management
-	if deps.CaddyHandler != nil {
-		mux.HandleFunc("POST /api/v1/caddy/routes", deps.CaddyHandler.CreateRoute)
-		mux.HandleFunc("GET /api/v1/caddy/routes", deps.CaddyHandler.ListRoutes)
-		mux.HandleFunc("GET /api/v1/caddy/routes/{id}", deps.CaddyHandler.GetRoute)
-		mux.HandleFunc("DELETE /api/v1/caddy/routes/{id}", deps.CaddyHandler.DeleteRoute)
-		mux.HandleFunc("GET /api/v1/caddy/preview", deps.CaddyHandler.Preview)
-		mux.HandleFunc("POST /api/v1/caddy/sync", deps.CaddyHandler.Sync)
+		// Legacy aliases for backward compatibility
+		mux.HandleFunc("POST /api/v1/caddy/routes", deps.RouteHandler.CreateRoute)
+		mux.HandleFunc("GET /api/v1/caddy/routes", deps.RouteHandler.ListRoutes)
+		mux.HandleFunc("GET /api/v1/caddy/routes/{id}", deps.RouteHandler.GetRoute)
+		mux.HandleFunc("DELETE /api/v1/caddy/routes/{id}", deps.RouteHandler.DeleteRoute)
+		mux.HandleFunc("GET /api/v1/caddy/preview", deps.RouteHandler.Preview)
+		mux.HandleFunc("POST /api/v1/caddy/sync", deps.RouteHandler.Sync)
 	}
 
 	// OpenAPI Spec & Documentation
@@ -87,7 +84,7 @@ const swaggerUIHTML = `<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Load Balancer & WAF Control Plane API</title>
+  <title>L7 Load Balancer & Coraza WAF Control Plane API</title>
   <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui.css" />
 </head>
 <body>
