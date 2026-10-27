@@ -1,0 +1,59 @@
+package caddy
+
+// Root Caddy Config
+type CaddyConfig struct {
+	Admin AdminConfig `json:"admin"`
+	Apps  AppsConfig  `json:"apps"`
+}
+
+type AdminConfig struct {
+	Listen        string `json:"listen"`
+	EnforceOrigin bool   `json:"enforce_origin"`
+}
+
+type AppsConfig struct {
+	HTTP HTTPApp `json:"http"`
+}
+
+type HTTPApp struct {
+	Servers map[string]Server `json:"servers"`
+}
+
+type Server struct {
+	Listen []string `json:"listen"`
+	Routes []Route  `json:"routes"`
+}
+
+type Route struct {
+	Match  []MatchRule   `json:"match,omitempty"`
+	Handle []interface{} `json:"handle"` // Holds WAFHandler and ReverseProxyHandler
+}
+
+type MatchRule struct {
+	Host []string `json:"host"`
+}
+
+// 1. Coraza WAF Handler Struct
+type WAFHandler struct {
+	Handler    string `json:"handler"`    // Value: "waf"
+	Directives string `json:"directives"` // SecLang rules string
+}
+
+// 2. Reverse Proxy & Upstream Handler Struct
+type ReverseProxyHandler struct {
+	Handler       string        `json:"handler"` // Value: "reverse_proxy"
+	LoadBalancing LoadBalancing `json:"load_balancing"`
+	Upstreams     []Upstream    `json:"upstreams"`
+}
+
+type LoadBalancing struct {
+	SelectionPolicy SelectionPolicy `json:"selection_policy"`
+}
+
+type SelectionPolicy struct {
+	Policy string `json:"policy"` // "round_robin" or "least_conn" or "ip_hash"
+}
+
+type Upstream struct {
+	Dial string `json:"dial"` // e.g. "10.0.0.15:80"
+}
