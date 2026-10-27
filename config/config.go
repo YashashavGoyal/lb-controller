@@ -5,12 +5,15 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/joho/godotenv"
 )
 
 // Config holds all runtime configuration for the load balancer control plane.
 type Config struct {
 	Server   ServerConfig
 	Storage  StorageConfig
+	Caddy    CaddyConfig
 	Provider ProviderConfig
 	Worker   WorkerConfig
 }
@@ -30,13 +33,19 @@ type ServerConfig struct {
 
 // StorageConfig holds database / persistence settings.
 type StorageConfig struct {
-	Driver string // "memory" or "sqlite" or "postgres"
-	DSN    string
+	Driver      string // "postgres" or "memory"
+	DatabaseURL string
+}
+
+// CaddyConfig specifies connection details for the Rocky VM Caddy Admin API.
+type CaddyConfig struct {
+	AdminURL string // e.g. "http://10.0.0.5:2019"
+	Timeout  time.Duration
 }
 
 // ProviderConfig specifies infrastructure backend targets.
 type ProviderConfig struct {
-	DefaultProvider string // "mock", "kubernetes", "vm"
+	DefaultProvider string // "caddy", "kubernetes", "vm", "mock"
 	KubeConfigPath  string
 	KubeNamespace   string
 	VMClusterURL    string
@@ -52,6 +61,9 @@ type WorkerConfig struct {
 
 // Load reads configuration from environment variables with sensible production defaults.
 func Load() (*Config, error) {
+	// Attempt to load .env if present (ignore error if missing in container)
+	_ = godotenv.Load()
+
 	cfg := &Config{
 		Server: ServerConfig{
 			Host:            getEnv("SERVER_HOST", "0.0.0.0"),
@@ -65,11 +77,15 @@ func Load() (*Config, error) {
 			RateLimitBurst:  getEnvAsInt("RATE_LIMIT_BURST", 200),
 		},
 		Storage: StorageConfig{
-			Driver: getEnv("STORAGE_DRIVER", "memory"),
-			DSN:    getEnv("STORAGE_DSN", ":memory:"),
+			Driver:      getEnv("STORAGE_DRIVER", "postgres"),
+			DatabaseURL: getEnv("DATABASE_URL", ""),
+		},
+		Caddy: CaddyConfig{
+			AdminURL: getEnv("CADDY_ADMIN_URL", "http://127.0.0.1:2019"),
+			Timeout:  getEnvAsDuration("CADDY_TIMEOUT", 10*time.Second),
 		},
 		Provider: ProviderConfig{
-			DefaultProvider: getEnv("DEFAULT_PROVIDER", "mock"),
+			DefaultProvider: getEnv("DEFAULT_PROVIDER", "caddy"),
 			KubeConfigPath:  getEnv("KUBECONFIG", ""),
 			KubeNamespace:   getEnv("KUBE_NAMESPACE", "lb-system"),
 			VMClusterURL:    getEnv("VM_CLUSTER_URL", "http://127.0.0.1:5555"),

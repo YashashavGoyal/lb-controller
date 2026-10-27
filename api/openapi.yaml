@@ -290,6 +290,124 @@ paths:
               schema:
                 $ref: '#/components/schemas/LoadBalancer'
 
+  /api/v1/caddy/routes:
+    post:
+      summary: Create or deploy dynamic Caddy route with Coraza WAF
+      description: |
+        Inserts route and WAF policy into Neon PostgreSQL, compiles Caddy JSON,
+        and atomically pushes config to the Caddy Admin API (:2019/load).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, domains, targets]
+              properties:
+                name:
+                  type: string
+                  example: customer-portal-api
+                domains:
+                  type: array
+                  items:
+                    type: string
+                  example: ["api.example.com"]
+                listen_ports:
+                  type: array
+                  items:
+                    type: string
+                  example: [":80", ":443"]
+                selection_policy:
+                  type: string
+                  enum: [round_robin, least_conn, ip_hash]
+                  example: least_conn
+                targets:
+                  type: array
+                  items:
+                    type: object
+                    required: [dial]
+                    properties:
+                      dial:
+                        type: string
+                        example: "10.0.0.15:8080"
+                      weight:
+                        type: integer
+                        example: 100
+                waf:
+                  type: object
+                  properties:
+                    engine_mode:
+                      type: string
+                      enum: [On, DetectionOnly, Off]
+                      example: On
+                    enable_crs:
+                      type: boolean
+                      example: true
+                    custom_directives:
+                      type: string
+                      example: "SecRule ARGS:test \"@streq evil\" \"id:1001,deny,status:403\""
+      responses:
+        '201':
+          description: Route created and loaded into Caddy.
+        '400':
+          description: Caddy rejected configuration. Transaction rolled back.
+        '422':
+          description: Validation error.
+
+    get:
+      summary: List all active Caddy routes
+      responses:
+        '200':
+          description: List of active routes and WAF policies.
+
+  /api/v1/caddy/routes/{id}:
+    get:
+      summary: Get Caddy route by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Route details.
+        '404':
+          description: Route not found.
+
+    delete:
+      summary: Delete Caddy route and update Caddy
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Route deleted and Caddy reloaded.
+
+  /api/v1/caddy/preview:
+    get:
+      summary: Preview compiled Caddy JSON configuration
+      description: Returns the full in-memory JSON payload that is pushed to Caddy's :2019/load endpoint.
+      responses:
+        '200':
+          description: Compiled Caddy JSON configuration.
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/caddy/sync:
+    post:
+      summary: Force re-sync all active routes to Caddy VM
+      responses:
+        '200':
+          description: Caddy reloaded successfully.
+        '502':
+          description: Caddy Admin API returned error.
+
 components:
   schemas:
     LoadBalancer:

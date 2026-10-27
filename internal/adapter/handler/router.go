@@ -11,6 +11,7 @@ import (
 
 type RouterDependencies struct {
 	LBHandler     *LBHandler
+	CaddyHandler  *CaddyHandler
 	HealthHandler *HealthHandler
 	Config        *config.Config
 	OpenAPISpec   []byte
@@ -35,6 +36,16 @@ func NewRouter(deps RouterDependencies) http.Handler {
 	mux.HandleFunc("POST /api/v1/loadbalancers/{id}/target-groups/{tgId}/targets", deps.LBHandler.AddTarget)
 	mux.HandleFunc("DELETE /api/v1/loadbalancers/{id}/target-groups/{tgId}/targets/{targetId}", deps.LBHandler.RemoveTarget)
 
+	// Caddy & Coraza WAF L7 Management
+	if deps.CaddyHandler != nil {
+		mux.HandleFunc("POST /api/v1/caddy/routes", deps.CaddyHandler.CreateRoute)
+		mux.HandleFunc("GET /api/v1/caddy/routes", deps.CaddyHandler.ListRoutes)
+		mux.HandleFunc("GET /api/v1/caddy/routes/{id}", deps.CaddyHandler.GetRoute)
+		mux.HandleFunc("DELETE /api/v1/caddy/routes/{id}", deps.CaddyHandler.DeleteRoute)
+		mux.HandleFunc("GET /api/v1/caddy/preview", deps.CaddyHandler.Preview)
+		mux.HandleFunc("POST /api/v1/caddy/sync", deps.CaddyHandler.Sync)
+	}
+
 	// OpenAPI Spec & Documentation
 	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
@@ -42,7 +53,6 @@ func NewRouter(deps RouterDependencies) http.Handler {
 			_, _ = w.Write(deps.OpenAPISpec)
 			return
 		}
-		// Fallback to disk read
 		data, err := os.ReadFile("api/openapi.yaml")
 		if err != nil {
 			http.Error(w, "openapi specification not found", http.StatusNotFound)
@@ -77,7 +87,7 @@ const swaggerUIHTML = `<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Load Balancer Control Plane API</title>
+  <title>Load Balancer & WAF Control Plane API</title>
   <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui.css" />
 </head>
 <body>
