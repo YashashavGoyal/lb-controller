@@ -151,6 +151,63 @@ paths:
         '404':
           description: Route not found.
 
+    put:
+      summary: Update existing route and trigger atomic Caddy reload
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRouteRequest'
+      responses:
+        '200':
+          description: Route updated and Caddy reloaded successfully.
+        '400':
+          description: Caddy rejected configuration.
+        '404':
+          description: Route not found.
+        '422':
+          description: Validation error.
+
+    patch:
+      summary: Partial update of existing route fields
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                domains:
+                  type: array
+                  items:
+                    type: string
+                selection_policy:
+                  type: string
+                waf:
+                  type: object
+      responses:
+        '200':
+          description: Route patched and Caddy reloaded.
+        '400':
+          description: Caddy rejected configuration.
+        '404':
+          description: Route not found.
+
     delete:
       summary: Delete route and re-push Caddy config
       parameters:

@@ -28,6 +28,8 @@ func NewRouter(deps RouterDependencies) http.Handler {
 	// Primary Ingress Route & Coraza WAF Management
 	if deps.RouteHandler != nil {
 		mux.HandleFunc("POST /api/v1/routes", deps.RouteHandler.CreateRoute)
+		mux.HandleFunc("PUT /api/v1/routes/{id}", deps.RouteHandler.UpdateRoute)
+		mux.HandleFunc("PATCH /api/v1/routes/{id}", deps.RouteHandler.PatchRoute)
 		mux.HandleFunc("GET /api/v1/routes", deps.RouteHandler.ListRoutes)
 		mux.HandleFunc("GET /api/v1/routes/{id}", deps.RouteHandler.GetRoute)
 		mux.HandleFunc("DELETE /api/v1/routes/{id}", deps.RouteHandler.DeleteRoute)
@@ -36,6 +38,8 @@ func NewRouter(deps RouterDependencies) http.Handler {
 
 		// Legacy aliases for backward compatibility
 		mux.HandleFunc("POST /api/v1/caddy/routes", deps.RouteHandler.CreateRoute)
+		mux.HandleFunc("PUT /api/v1/caddy/routes/{id}", deps.RouteHandler.UpdateRoute)
+		mux.HandleFunc("PATCH /api/v1/caddy/routes/{id}", deps.RouteHandler.PatchRoute)
 		mux.HandleFunc("GET /api/v1/caddy/routes", deps.RouteHandler.ListRoutes)
 		mux.HandleFunc("GET /api/v1/caddy/routes/{id}", deps.RouteHandler.GetRoute)
 		mux.HandleFunc("DELETE /api/v1/caddy/routes/{id}", deps.RouteHandler.DeleteRoute)
@@ -62,6 +66,22 @@ func NewRouter(deps RouterDependencies) http.Handler {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = fmt.Fprint(w, swaggerUIHTML)
 	})
+
+	// UI Dashboard Serving (Serves Dashboard directly at http://localhost:8080/)
+	uiDir := "ui"
+	if _, err := os.Stat(uiDir); err == nil {
+		fs := http.FileServer(http.Dir(uiDir))
+		mux.Handle("GET /ui/", http.StripPrefix("/ui", fs))
+		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFile(w, r, "ui/index.html")
+		})
+		mux.HandleFunc("GET /app.js", func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFile(w, r, "ui/app.js")
+		})
+		mux.HandleFunc("GET /style.css", func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFile(w, r, "ui/style.css")
+		})
+	}
 
 	// Global Middleware Pipeline
 	rl := middleware.NewRateLimiter(deps.Config.Server.RateLimitRPS, deps.Config.Server.RateLimitBurst)

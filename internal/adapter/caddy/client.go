@@ -81,3 +81,38 @@ func (c *Client) Ping(ctx context.Context) error {
 	}
 	return nil
 }
+
+// DirectRequest proxies an arbitrary HTTP request directly to Caddy's Admin API.
+// e.g. method: "PATCH", subPath: "/config/apps/http/...", body: [...]
+func (c *Client) DirectRequest(ctx context.Context, method, subPath string, body []byte) (int, []byte, error) {
+	if !strings.HasPrefix(subPath, "/") {
+		subPath = "/" + subPath
+	}
+	url := fmt.Sprintf("%s%s", c.adminURL, subPath)
+
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		bodyReader = bytes.NewBuffer(body)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to create caddy direct request: %w", err)
+	}
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("caddy admin api unreachable at %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("failed to read caddy response: %w", err)
+	}
+
+	return resp.StatusCode, respBytes, nil
+}

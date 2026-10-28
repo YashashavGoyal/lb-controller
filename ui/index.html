@@ -293,10 +293,11 @@
                   <th>OWASP CRS</th>
                   <th>Custom Directives</th>
                   <th>Updated</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="waf-tbody">
-                <tr><td colspan="5" class="empty-row"><div class="spinner"></div> Loading...</td></tr>
+                <tr><td colspan="6" class="empty-row"><div class="spinner"></div> Loading...</td></tr>
               </tbody>
             </table>
           </div>
@@ -319,7 +320,10 @@
       <section class="page" id="page-preview">
         <div class="card">
           <div class="card-header-row">
-            <span class="card-title">Compiled Caddy JSON Configuration</span>
+            <div>
+              <span class="card-title">Compiled Caddy JSON Configuration</span>
+              <p class="card-desc" style="margin: 4px 0 0 0;">This is the exact JSON payload pushed to <code class="inline-code">POST :2019/load</code> on your Rocky Linux VM.</p>
+            </div>
             <div class="card-actions">
               <button class="btn-ghost" onclick="loadCaddyPreview()">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
@@ -331,8 +335,7 @@
               </button>
             </div>
           </div>
-          <p class="card-desc" style="margin: 0 0 16px 0;">This is the exact JSON payload pushed to <code class="inline-code">POST :2019/load</code> on your Rocky Linux VM.</p>
-          <div class="json-viewer-wrap">
+          <div class="json-viewer-wrap" style="margin-top: 14px;">
             <pre class="json-viewer" id="caddy-preview-json">Click "Refresh" to load the compiled Caddy configuration.</pre>
           </div>
         </div>
@@ -385,7 +388,7 @@
     </main>
   </div>
 
-  <!-- ============ CREATE ROUTE MODAL ============ -->
+  <!-- ============ CREATE / EDIT ROUTE MODAL (POST / PUT) ============ -->
   <div class="modal-overlay" id="modal-overlay" onclick="closeModal(event)">
     <div class="modal" id="create-modal">
       <div class="modal-header">
@@ -398,6 +401,7 @@
 
       <div class="modal-body">
         <form id="create-route-form" onsubmit="submitRoute(event)">
+          <input type="hidden" id="r-edit-id" value="" />
           <div class="form-section">
             <div class="form-section-title">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
@@ -477,6 +481,28 @@
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ VIEW ROUTE DETAILS MODAL (GET) ============ -->
+  <div class="modal-overlay" id="view-modal-overlay" onclick="closeViewModal(event)">
+    <div class="modal" id="view-modal" style="max-width: 620px;">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="view-modal-title">Route Details</h2>
+          <p class="modal-subtitle">Fetched via GET /api/v1/routes/{id}</p>
+        </div>
+        <button class="modal-close" onclick="closeViewModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="json-viewer-wrap">
+          <pre class="json-viewer" id="view-modal-json" style="max-height: 400px;">Loading...</pre>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-ghost" onclick="closeViewModal()">Close</button>
+        <button type="button" class="btn-primary" id="view-modal-edit-btn">Edit Route</button>
       </div>
     </div>
   </div>

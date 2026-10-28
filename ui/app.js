@@ -211,7 +211,9 @@ function routeRow(r, compact) {
       <td>${wafBadge}</td>
       <td>${statusBadge}</td>
       <td><div class="tbl-actions">
-        <button class="tbl-btn danger" onclick="deleteRoute('${esc(id)}', '${esc(name)}')">Delete</button>
+        <button class="tbl-btn" onclick="viewRouteDetails('${esc(id)}')" title="GET details">View</button>
+        <button class="tbl-btn" onclick="editRoute('${esc(id)}')" title="PUT/PATCH route">Edit</button>
+        <button class="tbl-btn danger" onclick="deleteRoute('${esc(id)}', '${esc(name)}')" title="DELETE route">Delete</button>
       </div></td>
     </tr>`;
   }
@@ -229,7 +231,9 @@ function routeRow(r, compact) {
     <td>${statusBadge}</td>
     <td style="color:var(--text-muted);font-size:11px">${created}</td>
     <td><div class="tbl-actions">
-      <button class="tbl-btn danger" onclick="deleteRoute('${esc(id)}', '${esc(name)}')">Delete</button>
+      <button class="tbl-btn" onclick="viewRouteDetails('${esc(id)}')" title="GET details">View</button>
+      <button class="tbl-btn" onclick="editRoute('${esc(id)}')" title="PUT/PATCH route">Edit</button>
+      <button class="tbl-btn danger" onclick="deleteRoute('${esc(id)}', '${esc(name)}')" title="DELETE route">Delete</button>
     </div></td>
   </tr>`;
 }
@@ -247,11 +251,14 @@ function renderWAFPage() {
   tbody.innerHTML = allRoutes.map(r => {
     const waf = r.waf || {};
     const mode = waf.engine_mode || 'Off';
-    const wafBadge = {
-      On: '<span class="waf-badge waf-on">🛡 BLOCKING</span>',
-      DetectionOnly: '<span class="waf-badge waf-detect">👁 DETECT ONLY</span>',
-      Off: '<span class="waf-badge waf-off">OFF</span>',
-    }[mode] || mode;
+
+    const wafSelect = `
+      <select class="form-input form-select" style="padding:3px 8px; font-size:11px; width:135px; background:rgba(255,255,255,0.04); font-weight:600;" onchange="quickPatchWAF('${esc(r.id)}', this.value)">
+        <option value="On" ${mode === 'On' ? 'selected' : ''}>🛡 On (Block)</option>
+        <option value="DetectionOnly" ${mode === 'DetectionOnly' ? 'selected' : ''}>👁 Detect Only</option>
+        <option value="Off" ${mode === 'Off' ? 'selected' : ''}>Off</option>
+      </select>
+    `;
 
     const crs = waf.enable_crs
       ? '<span class="crs-badge crs-on">Enabled</span>'
@@ -265,10 +272,14 @@ function renderWAFPage() {
 
     return `<tr>
       <td><div class="route-name">${esc(r.name || '—')}</div></td>
-      <td>${wafBadge}</td>
+      <td>${wafSelect}</td>
       <td>${crs}</td>
       <td style="max-width:280px">${directives}</td>
       <td style="font-size:11px;color:var(--text-muted)">${updated}</td>
+      <td><div class="tbl-actions">
+        <button class="tbl-btn" onclick="editRoute('${esc(r.id)}')">Edit</button>
+        <button class="tbl-btn danger" onclick="deleteRoute('${esc(r.id)}', '${esc(r.name)}')">Delete</button>
+      </div></td>
     </tr>`;
   }).join('');
 }
@@ -294,11 +305,15 @@ function renderUpstreamsPage() {
           <div class="upstream-pool-name">${esc(pool.name || r.name || 'Pool')}</div>
           <div class="upstream-pool-meta">Route: ${esc(r.name || '')} · Policy: ${policy}</div>
         </div>
-        <div>${{
-          round_robin: '<span class="policy-badge policy-rr">Round Robin</span>',
-          least_conn: '<span class="policy-badge policy-lc">Least Connections</span>',
-          ip_hash: '<span class="policy-badge policy-ih">IP Hash</span>',
-        }[policy] || policy}</div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          ${{
+            round_robin: '<span class="policy-badge policy-rr">Round Robin</span>',
+            least_conn: '<span class="policy-badge policy-lc">Least Connections</span>',
+            ip_hash: '<span class="policy-badge policy-ih">IP Hash</span>',
+          }[policy] || policy}
+          <button class="tbl-btn" onclick="editRoute('${esc(r.id)}')">Edit</button>
+          <button class="tbl-btn danger" onclick="deleteRoute('${esc(r.id)}', '${esc(r.name)}')">Delete Route</button>
+        </div>
       </div>
       <div class="upstream-targets-list">
         ${targets.length === 0
@@ -353,6 +368,65 @@ async function syncCaddy() {
     toast('error', 'Sync failed: ' + e.message);
   } finally {
     if (btn) btn.classList.remove('syncing');
+  }
+}
+
+// ===== QUICK PATCH WAF =====
+async function quickPatchWAF(id, mode) {
+  try {
+    toast('info', `Sending PATCH: WAF mode -> ${mode}...`);
+    const res = await apiFetch('/api/v1/routes/' + encodeURIComponent(id), {
+      method: 'PATCH',
+      body: JSON.stringify({ waf: { engine_mode: mode } }),
+    });
+    if (res.ok) {
+      toast('success', `WAF set to ${mode} & Caddy reloaded! ✓`);
+      loadRoutes();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      toast('error', `PATCH failed: ${err.detail || err.message || res.status}`);
+      loadRoutes(); // revert UI on failure
+    }
+  } catch (e) {
+    toast('error', 'PATCH request failed: ' + e.message);
+    loadRoutes();
+  }
+}
+
+// ===== VIEW ROUTE DETAILS (GET) =====
+async function viewRouteDetails(id) {
+  const overlay = document.getElementById('view-modal-overlay');
+  const jsonPre = document.getElementById('view-modal-json');
+  const title = document.getElementById('view-modal-title');
+  const editBtn = document.getElementById('view-modal-edit-btn');
+
+  if (overlay) overlay.classList.add('open');
+  document.body.style.overflow = 'hidden';
+  if (jsonPre) jsonPre.textContent = 'Loading route details via GET /api/v1/routes/' + id + '...';
+
+  try {
+    const res = await apiFetch('/api/v1/routes/' + encodeURIComponent(id));
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (title) title.textContent = 'Route: ' + (data.name || id);
+    if (jsonPre) jsonPre.textContent = JSON.stringify(data, null, 2);
+    if (editBtn) {
+      editBtn.onclick = () => {
+        closeViewModal();
+        editRoute(id);
+      };
+    }
+  } catch (e) {
+    if (jsonPre) jsonPre.textContent = 'Failed to load route: ' + e.message;
+    toast('error', 'GET route failed: ' + e.message);
+  }
+}
+
+function closeViewModal(e) {
+  if (!e || e.target === document.getElementById('view-modal-overlay') || e.type === 'click') {
+    const overlay = document.getElementById('view-modal-overlay');
+    if (overlay) overlay.classList.remove('open');
+    document.body.style.overflow = '';
   }
 }
 
@@ -453,8 +527,57 @@ function setHealthCard(id, ok, status, detail) {
   if (d) d.textContent = detail;
 }
 
-// ===== CREATE ROUTE MODAL =====
+// ===== CREATE / EDIT ROUTE MODAL =====
 function openCreateRouteModal() {
+  document.getElementById('r-edit-id').value = '';
+  document.getElementById('modal-title').textContent = 'Deploy New Route';
+  document.getElementById('submit-route-text').textContent = 'Deploy Route';
+  document.getElementById('create-route-form').reset();
+  document.getElementById('targets-list').innerHTML = '';
+  targetCounter = 0;
+  addTarget();
+  document.getElementById('modal-overlay').classList.add('open');
+  document.body.style.overflow = 'hidden';
+}
+
+function editRoute(id) {
+  const r = allRoutes.find(x => x.id === id);
+  if (!r) { toast('error', 'Route not found'); return; }
+
+  document.getElementById('r-edit-id').value = r.id;
+  document.getElementById('modal-title').textContent = 'Edit Route: ' + (r.name || r.id);
+  document.getElementById('submit-route-text').textContent = 'Save Changes';
+
+  document.getElementById('r-name').value = r.name || '';
+  document.getElementById('r-domains').value = (r.domains || []).join(', ');
+  document.getElementById('r-ports').value = (r.listen_ports || []).join(', ');
+  document.getElementById('r-policy').value = r.pool?.selection_policy || 'round_robin';
+  document.getElementById('r-waf-mode').value = r.waf?.engine_mode || 'On';
+  document.getElementById('r-crs').checked = r.waf?.enable_crs !== false;
+  document.getElementById('r-directives').value = r.waf?.custom_directives || '';
+
+  // Populate targets
+  const list = document.getElementById('targets-list');
+  list.innerHTML = '';
+  targetCounter = 0;
+  const targets = r.pool?.targets || [];
+  if (targets.length === 0) {
+    addTarget();
+  } else {
+    targets.forEach(t => {
+      const idx = targetCounter++;
+      const row = document.createElement('div');
+      row.className = 'target-form-row';
+      row.id = 'target-row-' + idx;
+      row.innerHTML = `
+        <input type="text" class="form-input target-dial-input" placeholder="10.0.0.15:8080" value="${esc(t.dial || '')}" required />
+        <input type="number" class="form-input" style="width:90px" placeholder="Weight" value="${t.weight || 100}" min="1" max="1000" />
+        <button type="button" class="target-remove-btn" onclick="removeTarget(${idx})" title="Remove target">✕</button>
+      `;
+      list.appendChild(row);
+    });
+  }
+
   document.getElementById('modal-overlay').classList.add('open');
   document.body.style.overflow = 'hidden';
 }
@@ -497,10 +620,13 @@ function removeTarget(idx) {
 async function submitRoute(e) {
   e.preventDefault();
 
+  const editId = document.getElementById('r-edit-id')?.value;
+  const isEditing = Boolean(editId);
+
   const btn = document.getElementById('submit-route-btn');
   const txt = document.getElementById('submit-route-text');
   btn.disabled = true;
-  txt.textContent = 'Deploying...';
+  txt.textContent = isEditing ? 'Saving...' : 'Deploying...';
 
   try {
     const name = document.getElementById('r-name').value.trim();
@@ -541,13 +667,16 @@ async function submitRoute(e) {
       },
     };
 
-    const res = await apiFetch('/api/v1/routes', {
-      method: 'POST',
+    const url = isEditing ? `/api/v1/routes/${encodeURIComponent(editId)}` : '/api/v1/routes';
+    const method = isEditing ? 'PUT' : 'POST';
+
+    const res = await apiFetch(url, {
+      method,
       body: JSON.stringify(payload),
     });
 
-    if (res.ok || res.status === 201) {
-      toast('success', `Route "${name}" deployed and Caddy reloaded! ✓`);
+    if (res.ok || res.status === 200 || res.status === 201) {
+      toast('success', `Route "${name}" ${isEditing ? 'updated' : 'deployed'} and Caddy reloaded! ✓`);
       closeCreateRouteModal();
       document.getElementById('create-route-form').reset();
       document.getElementById('targets-list').innerHTML = '';
@@ -557,14 +686,14 @@ async function submitRoute(e) {
     } else {
       const err = await res.json().catch(() => ({}));
       const msg = err.detail || err.message || err.error || ('HTTP ' + res.status);
-      toast('error', `Deploy failed: ${msg}`);
+      toast('error', `${isEditing ? 'Update' : 'Deploy'} failed: ${msg}`);
       if (res.status === 400) showAlert('Caddy rejected the config. DB transaction rolled back. Error: ' + msg);
     }
   } catch (e) {
     toast('error', 'Request failed: ' + e.message);
   } finally {
     btn.disabled = false;
-    txt.textContent = 'Deploy Route';
+    txt.textContent = isEditing ? 'Save Changes' : 'Deploy Route';
   }
 }
 

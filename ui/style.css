@@ -795,7 +795,16 @@ td.empty-row { display: table-cell; }
   color: var(--text-secondary);
 }
 .tbl-btn:hover { background: rgba(255,255,255,0.08); color: var(--text-primary); }
-.tbl-btn.danger:hover { background: var(--red-bg); color: var(--red); border-color: rgba(248,113,113,0.3); }
+.tbl-btn.danger {
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+}
+.tbl-btn.danger:hover {
+  background: rgba(239, 68, 68, 0.25);
+  color: #fff;
+  border-color: #ef4444;
+}
 
 /* ===== PAGE ACTIONS BAR ===== */
 .page-actions-bar {
