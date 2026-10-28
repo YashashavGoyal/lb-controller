@@ -35,6 +35,7 @@ func (c *Compiler) Compile(routes []domain.CaddyRoute) (*CaddyConfig, error) {
 			var sb strings.Builder
 			sb.WriteString("Include @coraza.conf-recommended\n")
 			if r.WAF.EnableCRS {
+				sb.WriteString("Include @crs-setup.conf.example\n")
 				sb.WriteString("Include @owasp_crs/*.conf\n")
 			}
 			sb.WriteString(fmt.Sprintf("SecRuleEngine %s\n", r.WAF.EngineMode))
@@ -44,8 +45,9 @@ func (c *Compiler) Compile(routes []domain.CaddyRoute) (*CaddyConfig, error) {
 			}
 
 			handlers = append(handlers, WAFHandler{
-				Handler:    "waf",
-				Directives: sb.String(),
+				Handler:      "waf",
+				LoadOWASPCRS: true,
+				Directives:   sb.String(),
 			})
 		}
 

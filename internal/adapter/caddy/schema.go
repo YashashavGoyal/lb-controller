@@ -35,8 +35,9 @@ type MatchRule struct {
 
 // 1. Coraza WAF Handler Struct
 type WAFHandler struct {
-	Handler    string `json:"handler"`    // Value: "waf"
-	Directives string `json:"directives"` // SecLang rules string
+	Handler      string `json:"handler"`        // Value: "waf"
+	LoadOWASPCRS bool   `json:"load_owasp_crs"` // Enables embedded VFS for @coraza.conf-recommended and @owasp_crs
+	Directives   string `json:"directives"`     // SecLang rules string
 }
 
 // 2. Reverse Proxy & Upstream Handler Struct

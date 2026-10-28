@@ -67,8 +67,14 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 	if !strings.Contains(jsonStr, `"handler": "waf"`) {
 		t.Fatalf("expected waf handler in JSON, got: %s", jsonStr)
 	}
+	if !strings.Contains(jsonStr, `"load_owasp_crs": true`) {
+		t.Fatalf("expected load_owasp_crs in JSON, got: %s", jsonStr)
+	}
 	if !strings.Contains(jsonStr, "Include @coraza.conf-recommended") {
 		t.Fatalf("expected recommended coraza rules")
+	}
+	if !strings.Contains(jsonStr, "Include @crs-setup.conf.example") {
+		t.Fatalf("expected crs setup rules")
 	}
 	if !strings.Contains(jsonStr, "Include @owasp_crs/*.conf") {
 		t.Fatalf("expected owasp crs rules")
