@@ -154,7 +154,7 @@ function renderDashboard() {
 function renderRoutesPage() {
   const query = (document.getElementById('routes-search')?.value || '').toLowerCase();
   const filtered = allRoutes.filter(r => {
-    const domains = (r.domains || []).join(' ');
+    const domains = (r.domains && r.domains.length > 0) ? r.domains.join(' ') : 'direct ip default';
     return (r.name || '').toLowerCase().includes(query) || domains.toLowerCase().includes(query);
   });
 
@@ -175,7 +175,9 @@ function filterRoutes() {
 function routeRow(r, compact) {
   const id = r.id || '';
   const name = r.name || 'Unnamed';
-  const domains = (r.domains || []).map(d => `<span class="domain-badge">${d}</span>`).join('');
+  const domains = (r.domains && r.domains.length > 0)
+    ? r.domains.map(d => `<span class="domain-badge">${esc(d)}</span>`).join('')
+    : '<span class="domain-badge ip-fallback-badge" title="Accessible directly on server IP address">🌐 Direct IP (Default)</span>';
   const policy = r.pool?.selection_policy || r.selection_policy || 'round_robin';
   const targets = r.pool?.targets || r.targets || [];
   const waf = r.waf || {};
@@ -651,7 +653,6 @@ async function submitRoute(e) {
     }
 
     if (!name) { toast('error', 'Route name is required'); return; }
-    if (domains.length === 0) { toast('error', 'At least one domain is required'); return; }
     if (targets.length === 0) { toast('error', 'At least one upstream target is required'); return; }
 
     const payload = {

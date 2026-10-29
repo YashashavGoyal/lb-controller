@@ -422,8 +422,9 @@
               </div>
             </div>
             <div class="form-group">
-              <label class="form-label" for="r-domains">Domains <span class="required">*</span> <span class="form-hint">(comma-separated)</span></label>
-              <input type="text" id="r-domains" class="form-input" placeholder="api.example.com, app.example.com" required />
+              <label class="form-label" for="r-domains">Domains <span class="form-hint">(optional — leave empty for direct VM/Host IP access)</span></label>
+              <input type="text" id="r-domains" class="form-input" placeholder="e.g. api.example.com (or leave empty for direct IP)" />
+              <div class="form-subhint">💡 Leaving this blank creates a default catch-all route accessible directly via the server's IP address.</div>
             </div>
             <div class="form-group">
               <label class="form-label" for="r-ports">Listen Ports <span class="form-hint">(comma-separated, default :80,:443)</span></label>
