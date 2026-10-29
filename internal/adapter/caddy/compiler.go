@@ -21,7 +21,8 @@ func NewCompiler(adminListen string) *Compiler {
 
 // Compile translates domain routes into the strongly-typed CaddyConfig structure.
 func (c *Compiler) Compile(routes []domain.CaddyRoute) (*CaddyConfig, error) {
-	caddyRoutes := make([]Route, 0, len(routes))
+	var specificRoutes []Route
+	var defaultRoutes []Route
 
 	for _, r := range routes {
 		if !r.IsActive {
@@ -74,14 +75,33 @@ func (c *Compiler) Compile(routes []domain.CaddyRoute) (*CaddyConfig, error) {
 			Upstreams: upstreams,
 		})
 
-		// Route definition
-		caddyRoutes = append(caddyRoutes, Route{
-			Match: []MatchRule{
-				{Host: r.Domains},
-			},
-			Handle: handlers,
-		})
+		// Filter domains to separate specific host matches from default/IP access
+		var validDomains []string
+		for _, d := range r.Domains {
+			d = strings.TrimSpace(d)
+			if d != "" && d != "*" {
+				validDomains = append(validDomains, d)
+			}
+		}
+
+		if len(validDomains) > 0 {
+			// Specific host match route (e.g. app.mycompany.internal)
+			specificRoutes = append(specificRoutes, Route{
+				Match: []MatchRule{
+					{Host: validDomains},
+				},
+				Handle: handlers,
+			})
+		} else {
+			// Default / Direct IP access route: omits Match so Caddy responds to direct IP access
+			defaultRoutes = append(defaultRoutes, Route{
+				Handle: handlers,
+			})
+		}
 	}
+
+	// Specific host routes are evaluated first; default/IP fallback routes are evaluated last
+	caddyRoutes := append(specificRoutes, defaultRoutes...)
 
 	cfg := &CaddyConfig{
 		Admin: AdminConfig{

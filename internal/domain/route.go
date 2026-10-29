@@ -70,9 +70,8 @@ func (r *CaddyRoute) Validate() error {
 	if strings.TrimSpace(r.Name) == "" {
 		return fmt.Errorf("route name cannot be empty")
 	}
-	if len(r.Domains) == 0 {
-		return fmt.Errorf("at least one domain host is required")
-	}
+	// Note: Domains is optional. If empty or ["*"], this route acts as a default/catch-all
+	// listening directly on the VM/Host IP.
 	if len(r.ListenPorts) == 0 {
 		r.ListenPorts = []string{":80", ":443"}
 	}

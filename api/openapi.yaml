@@ -78,13 +78,14 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name, domains, targets]
+              required: [name, targets]
               properties:
                 name:
                   type: string
                   example: customer-portal-api
                 domains:
                   type: array
+                  description: Optional domain hosts. If omitted or empty, the route acts as a default catch-all listening directly on the VM/Host IP.
                   items:
                     type: string
                   example: ["api.example.com"]

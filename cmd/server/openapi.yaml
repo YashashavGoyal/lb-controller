@@ -78,13 +78,14 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name, domains, targets]
+              required: [name, targets]
               properties:
                 name:
                   type: string
                   example: customer-portal-api
                 domains:
                   type: array
+                  description: Optional domain hosts. If omitted or empty, the route acts as a default catch-all listening directly on the VM/Host IP.
                   items:
                     type: string
                   example: ["api.example.com"]
@@ -148,6 +149,63 @@ paths:
       responses:
         '200':
           description: Route details.
+        '404':
+          description: Route not found.
+
+    put:
+      summary: Update existing route and trigger atomic Caddy reload
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRouteRequest'
+      responses:
+        '200':
+          description: Route updated and Caddy reloaded successfully.
+        '400':
+          description: Caddy rejected configuration.
+        '404':
+          description: Route not found.
+        '422':
+          description: Validation error.
+
+    patch:
+      summary: Partial update of existing route fields
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                domains:
+                  type: array
+                  items:
+                    type: string
+                selection_policy:
+                  type: string
+                waf:
+                  type: object
+      responses:
+        '200':
+          description: Route patched and Caddy reloaded.
+        '400':
+          description: Caddy rejected configuration.
         '404':
           description: Route not found.
 

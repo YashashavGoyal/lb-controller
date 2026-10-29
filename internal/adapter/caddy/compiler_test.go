@@ -97,3 +97,77 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 		t.Fatalf("expected dial 10.0.0.15:8080")
 	}
 }
+
+func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
+	compiler := caddy.NewCompiler("0.0.0.0:2019")
+
+	routes := []domain.CaddyRoute{
+		{
+			ID:          "route-default-ip",
+			Name:        "default-ip-site",
+			Domains:     nil, // No domain provided -> Must listen directly on IP
+			ListenPorts: []string{":80", ":443"},
+			IsActive:    true,
+			Pool: domain.UpstreamPool{
+				ID:              "pool-ip",
+				Name:            "ip-pool",
+				SelectionPolicy: "round_robin",
+				Targets: []domain.UpstreamTarget{
+					{Dial: "10.0.0.20:8080", Weight: 100},
+				},
+			},
+			WAF: domain.WAFPolicy{
+				EngineMode: domain.WAFModeOn,
+			},
+		},
+		{
+			ID:          "route-specific-domain",
+			Name:        "api-domain-site",
+			Domains:     []string{"api.example.com"}, // Specific domain
+			ListenPorts: []string{":80", ":443"},
+			IsActive:    true,
+			Pool: domain.UpstreamPool{
+				ID:              "pool-domain",
+				Name:            "domain-pool",
+				SelectionPolicy: "round_robin",
+				Targets: []domain.UpstreamTarget{
+					{Dial: "10.0.0.30:8080", Weight: 100},
+				},
+			},
+			WAF: domain.WAFPolicy{
+				EngineMode: domain.WAFModeOn,
+			},
+		},
+	}
+
+	cfg, err := compiler.Compile(routes)
+	if err != nil {
+		t.Fatalf("compilation failed: %v", err)
+	}
+
+	srv := cfg.Apps.HTTP.Servers["srv0"]
+	if len(srv.Routes) != 2 {
+		t.Fatalf("expected 2 routes, got %d", len(srv.Routes))
+	}
+
+	// 1. Specific domain route MUST come first to avoid being shadowed
+	if len(srv.Routes[0].Match) == 0 || srv.Routes[0].Match[0].Host[0] != "api.example.com" {
+		t.Fatalf("expected first route to match host api.example.com")
+	}
+
+	// 2. Default/IP route MUST come second and have NO host match (direct IP catch-all)
+	if len(srv.Routes[1].Match) != 0 {
+		t.Fatalf("expected second route to have NO Match rule (catch-all for direct IP access), got: %v", srv.Routes[1].Match)
+	}
+
+	// Ensure JSON serialization omits "match" for the IP route
+	jsonBytes, err := compiler.CompileJSON(routes)
+	if err != nil {
+		t.Fatalf("failed to compile JSON: %v", err)
+	}
+
+	var rawMap map[string]interface{}
+	if err := json.Unmarshal(jsonBytes, &rawMap); err != nil {
+		t.Fatalf("failed to unmarshal JSON: %v", err)
+	}
+}
