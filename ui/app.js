@@ -688,7 +688,7 @@ async function submitRoute(e) {
       const err = await res.json().catch(() => ({}));
       const msg = err.detail || err.message || err.error || ('HTTP ' + res.status);
       toast('error', `${isEditing ? 'Update' : 'Deploy'} failed: ${msg}`);
-      if (res.status === 400) showAlert('Caddy rejected the config. DB transaction rolled back. Error: ' + msg);
+      if (res.status === 422 || res.status === 502) showAlert('Caddy did not apply the config, so nothing was changed. Error: ' + msg);
     }
   } catch (e) {
     toast('error', 'Request failed: ' + e.message);

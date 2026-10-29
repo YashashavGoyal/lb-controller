@@ -20,8 +20,18 @@ type HTTPApp struct {
 }
 
 type Server struct {
-	Listen []string `json:"listen"`
-	Routes []Route  `json:"routes"`
+	Listen                []string              `json:"listen"`
+	Routes                []Route               `json:"routes"`
+	TLSConnectionPolicies []TLSConnectionPolicy `json:"tls_connection_policies,omitempty"`
+	AutomaticHTTPS        *AutomaticHTTPS       `json:"automatic_https,omitempty"`
+}
+
+// TLSConnectionPolicy is left empty: Caddy's defaults plus automatic certificates.
+// One empty policy forces TLS on the listener even when no route has a hostname.
+type TLSConnectionPolicy struct{}
+
+type AutomaticHTTPS struct {
+	Disable bool `json:"disable,omitempty"`
 }
 
 type Route struct {
@@ -52,7 +62,8 @@ type LoadBalancing struct {
 }
 
 type SelectionPolicy struct {
-	Policy string `json:"policy"` // "round_robin" or "least_conn" or "ip_hash"
+	Policy  string `json:"policy"`            // see domain.SelectionPolicies
+	Weights []int  `json:"weights,omitempty"` // weighted_round_robin only, one per upstream
 }
 
 type Upstream struct {

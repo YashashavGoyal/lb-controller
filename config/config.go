@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -29,13 +30,16 @@ type ServerConfig struct {
 }
 
 type StorageConfig struct {
-	Driver      string
 	DatabaseURL string
 }
 
 type CaddyConfig struct {
-	AdminURL string
-	Timeout  time.Duration
+	AdminURL string // where the controller reaches the Caddy admin API
+	// AdminListen is the admin address written into every pushed config. It must stay
+	// reachable from the controller, or the next push locks the controller out.
+	AdminListen    string
+	Timeout        time.Duration
+	ResyncInterval time.Duration // how often to check Caddy for drift and re-push
 }
 
 func Load() (*Config, error) {
@@ -49,17 +53,18 @@ func Load() (*Config, error) {
 			WriteTimeout:    getEnvAsDuration("SERVER_WRITE_TIMEOUT", 15*time.Second),
 			IdleTimeout:     getEnvAsDuration("SERVER_IDLE_TIMEOUT", 60*time.Second),
 			ShutdownTimeout: getEnvAsDuration("SERVER_SHUTDOWN_TIMEOUT", 15*time.Second),
-			AllowedOrigins:  []string{"*"},
+			AllowedOrigins:  getEnvAsList("ALLOWED_ORIGINS", []string{"*"}),
 			RateLimitRPS:    getEnvAsFloat("RATE_LIMIT_RPS", 100.0),
 			RateLimitBurst:  getEnvAsInt("RATE_LIMIT_BURST", 200),
 		},
 		Storage: StorageConfig{
-			Driver:      getEnv("STORAGE_DRIVER", "postgres"),
 			DatabaseURL: getEnv("DATABASE_URL", ""),
 		},
 		Caddy: CaddyConfig{
-			AdminURL: getEnv("CADDY_ADMIN_URL", "http://127.0.0.1:2019"),
-			Timeout:  getEnvAsDuration("CADDY_TIMEOUT", 10*time.Second),
+			AdminURL:       getEnv("CADDY_ADMIN_URL", "http://127.0.0.1:2019"),
+			AdminListen:    getEnv("CADDY_ADMIN_LISTEN", "0.0.0.0:2019"),
+			Timeout:        getEnvAsDuration("CADDY_TIMEOUT", 10*time.Second),
+			ResyncInterval: getEnvAsDuration("CADDY_RESYNC_INTERVAL", 30*time.Second),
 		},
 	}
 
@@ -75,6 +80,20 @@ func getEnv(key, defaultVal string) string {
 		return val
 	}
 	return defaultVal
+}
+
+func getEnvAsList(key string, defaultVal []string) []string {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return defaultVal
+	}
+	var out []string
+	for _, item := range strings.Split(val, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func getEnvAsInt(key string, defaultVal int) int {

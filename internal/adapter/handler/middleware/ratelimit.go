@@ -1,49 +1,91 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
 	"sync"
 	"time"
 )
 
+const sweepInterval = time.Minute
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// RateLimiter is a per-client-IP token bucket.
+// It keys on the TCP peer address; X-Forwarded-For is not trusted.
 type RateLimiter struct {
-	mu     sync.Mutex
-	rps    float64
-	burst  int
-	tokens map[string]float64
-	last   map[string]time.Time
+	mu        sync.Mutex
+	rps       float64
+	burst     int
+	buckets   map[string]*bucket
+	lastSweep time.Time
+	now       func() time.Time
 }
 
 func NewRateLimiter(rps float64, burst int) *RateLimiter {
+	if rps <= 0 {
+		rps = 1
+	}
+	if burst < 1 {
+		burst = 1
+	}
 	return &RateLimiter{
-		rps:    rps,
-		burst:  burst,
-		tokens: make(map[string]float64),
-		last:   make(map[string]time.Time),
+		rps:       rps,
+		burst:     burst,
+		buckets:   make(map[string]*bucket),
+		lastSweep: time.Now(),
+		now:       time.Now,
+	}
+}
+
+// Allow takes one token for ip and reports whether the request may proceed.
+func (rl *RateLimiter) Allow(ip string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	now := rl.now()
+	rl.sweep(now)
+
+	b, ok := rl.buckets[ip]
+	if !ok {
+		b = &bucket{tokens: float64(rl.burst), last: now}
+		rl.buckets[ip] = b
+	}
+
+	b.tokens += now.Sub(b.last).Seconds() * rl.rps
+	if b.tokens > float64(rl.burst) {
+		b.tokens = float64(rl.burst)
+	}
+	b.last = now
+
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
+
+// sweep drops buckets that have refilled completely; a new bucket would be identical.
+func (rl *RateLimiter) sweep(now time.Time) {
+	if now.Sub(rl.lastSweep) < sweepInterval {
+		return
+	}
+	rl.lastSweep = now
+
+	refill := time.Duration(float64(rl.burst) / rl.rps * float64(time.Second))
+	for ip, b := range rl.buckets {
+		if now.Sub(b.last) > refill {
+			delete(rl.buckets, ip)
+		}
 	}
 }
 
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := r.RemoteAddr
-		rl.mu.Lock()
-		now := time.Now()
-
-		lastTime, exists := rl.last[ip]
-		if !exists {
-			rl.tokens[ip] = float64(rl.burst)
-			lastTime = now
-		}
-
-		elapsed := now.Sub(lastTime).Seconds()
-		rl.last[ip] = now
-		rl.tokens[ip] += elapsed * rl.rps
-		if rl.tokens[ip] > float64(rl.burst) {
-			rl.tokens[ip] = float64(rl.burst)
-		}
-
-		if rl.tokens[ip] < 1.0 {
-			rl.mu.Unlock()
+		if !rl.Allow(clientIP(r)) {
 			w.Header().Set("Retry-After", "1")
 			w.Header().Set("Content-Type", "application/problem+json")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -51,9 +93,14 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		rl.tokens[ip] -= 1.0
-		rl.mu.Unlock()
-
 		next.ServeHTTP(w, r)
 	})
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }

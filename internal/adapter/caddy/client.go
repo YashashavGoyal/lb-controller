@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/lb/control-plane/internal/domain"
 )
 
 type Client struct {
@@ -37,10 +39,11 @@ type CaddyErrorResponse struct {
 }
 
 // PushConfig pushes the compiled CaddyConfig JSON to http://<VM_IP>:2019/load.
+// A 4xx answer wraps domain.ErrConfigRejected; anything else wraps domain.ErrProviderFailure.
 func (c *Client) PushConfig(ctx context.Context, jsonData []byte) error {
 	url := fmt.Sprintf("%s/load", c.adminURL)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonData))
 	if err != nil {
 		return fmt.Errorf("failed to create caddy request: %w", err)
 	}
@@ -48,20 +51,36 @@ func (c *Client) PushConfig(ctx context.Context, jsonData []byte) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("caddy admin api unreachable at %s: %w", c.adminURL, err)
+		return fmt.Errorf("%w: caddy admin api unreachable at %s: %v", domain.ErrProviderFailure, c.adminURL, err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		respBytes, _ := io.ReadAll(resp.Body)
-		var caddyErr CaddyErrorResponse
-		if jsonErr := json.Unmarshal(respBytes, &caddyErr); jsonErr == nil && caddyErr.Error != "" {
-			return fmt.Errorf("caddy rejected config (status %d): %s (details: %s)", resp.StatusCode, caddyErr.Error, caddyErr.Details)
-		}
-		return fmt.Errorf("caddy rejected config (status %d): %s", resp.StatusCode, string(respBytes))
+	if resp.StatusCode == http.StatusOK {
+		return nil
 	}
 
-	return nil
+	kind := domain.ErrProviderFailure
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		kind = domain.ErrConfigRejected
+	}
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	var caddyErr CaddyErrorResponse
+	if jsonErr := json.Unmarshal(respBytes, &caddyErr); jsonErr == nil && caddyErr.Error != "" {
+		return fmt.Errorf("%w (status %d): %s", kind, resp.StatusCode, caddyErr.Error)
+	}
+	return fmt.Errorf("%w (status %d): %s", kind, resp.StatusCode, strings.TrimSpace(string(respBytes)))
+}
+
+// GetConfig returns the config Caddy is currently running.
+func (c *Client) GetConfig(ctx context.Context) ([]byte, error) {
+	status, body, err := c.DirectRequest(ctx, http.MethodGet, "/config/", nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrProviderFailure, err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("%w: caddy returned status %d for GET /config/", domain.ErrProviderFailure, status)
+	}
+	return body, nil
 }
 
 // Ping checks if Caddy Admin API is alive and reachable.
@@ -92,7 +111,7 @@ func (c *Client) DirectRequest(ctx context.Context, method, subPath string, body
 
 	var bodyReader io.Reader
 	if len(body) > 0 {
-		bodyReader = bytes.NewBuffer(body)
+		bodyReader = bytes.NewReader(body)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)

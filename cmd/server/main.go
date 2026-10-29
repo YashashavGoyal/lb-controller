@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,15 +10,14 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/lb/control-plane/api"
 	"github.com/lb/control-plane/config"
 	"github.com/lb/control-plane/internal/adapter/caddy"
 	"github.com/lb/control-plane/internal/adapter/handler"
 	"github.com/lb/control-plane/internal/adapter/repository/postgres"
 	"github.com/lb/control-plane/internal/usecase"
+	"github.com/lb/control-plane/ui"
 )
-
-//go:embed openapi.yaml
-var embeddedOpenAPISpec []byte
 
 func main() {
 	// 1. Initialize Structured JSON Logger
@@ -57,17 +55,21 @@ func main() {
 
 	// 4. Initialize Caddy Coraza Engine & Service
 	caddyClient := caddy.NewClient(cfg.Caddy.AdminURL, cfg.Caddy.Timeout)
-	caddyCompiler := caddy.NewCompiler("0.0.0.0:2019")
+	caddyCompiler := caddy.NewCompiler(cfg.Caddy.AdminListen)
 	routeService := usecase.NewCaddyService(pgRepo, caddyClient, caddyCompiler)
 	routeHandler := handler.NewCaddyHandler(routeService)
-	healthHandler := handler.NewHealthHandler()
+	healthHandler := handler.NewHealthHandler(routeService)
+
+	// Push the stored config now and whenever Caddy drifts (e.g. its pod restarted with the bootstrap config).
+	go routeService.RunReconciler(ctx, cfg.Caddy.ResyncInterval)
 
 	// 5. Build Router with Middlewares
 	router := handler.NewRouter(handler.RouterDependencies{
 		RouteHandler:  routeHandler,
 		HealthHandler: healthHandler,
 		Config:        cfg,
-		OpenAPISpec:   embeddedOpenAPISpec,
+		OpenAPISpec:   api.OpenAPISpec,
+		UI:            ui.FS,
 	})
 
 	srv := &http.Server{

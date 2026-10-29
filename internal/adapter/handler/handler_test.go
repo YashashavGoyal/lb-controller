@@ -7,6 +7,7 @@ import (
 
 	"github.com/lb/control-plane/config"
 	"github.com/lb/control-plane/internal/adapter/handler"
+	"github.com/lb/control-plane/ui"
 )
 
 func setupTestServer() http.Handler {
@@ -18,13 +19,14 @@ func setupTestServer() http.Handler {
 		},
 	}
 
-	healthHandler := handler.NewHealthHandler()
+	healthHandler := handler.NewHealthHandler(nil)
 
 	return handler.NewRouter(handler.RouterDependencies{
 		RouteHandler:  nil,
 		HealthHandler: healthHandler,
 		Config:        cfg,
 		OpenAPISpec:   []byte("openapi: 3.0.3\ninfo:\n  title: Test"),
+		UI:            ui.FS,
 	})
 }
 
@@ -78,5 +80,19 @@ func TestDocumentationEndpoints(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 from /openapi.yaml, got %d", rec.Code)
+	}
+}
+
+func TestDashboardServedFromEmbeddedFiles(t *testing.T) {
+	router := setupTestServer()
+
+	for _, path := range []string{"/", "/app.js", "/style.css", "/ui/index.html"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK && rec.Code != http.StatusMovedPermanently {
+			t.Fatalf("expected %s to be served, got %d", path, rec.Code)
+		}
 	}
 }
