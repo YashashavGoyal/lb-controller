@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lb/control-plane/internal/adapter/caddy"
@@ -18,7 +20,7 @@ import (
 )
 
 // applyTimeout bounds one change end to end. Once a change starts it runs to completion even if
-// the API client disconnects, so the database and Caddy are never left half-updated.
+// the API client disconnects, so a change is either fully published or not at all.
 const applyTimeout = 30 * time.Second
 
 type CaddyRepository interface {
@@ -27,15 +29,16 @@ type CaddyRepository interface {
 	GetRouteByID(ctx context.Context, id string) (*domain.CaddyRoute, error)
 	ListAllActiveRoutes(ctx context.Context) ([]domain.CaddyRoute, error)
 	DeleteRoute(ctx context.Context, id string) error
+	NextRevisionNumber(ctx context.Context) (int64, error)
 	SaveRevision(ctx context.Context, rev *domain.ConfigRevision) error
+	LatestRevision(ctx context.Context) (*domain.ConfigRevision, error)
 	ListRevisions(ctx context.Context, limit int) ([]domain.ConfigRevision, error)
 	Ping(ctx context.Context) error
 }
 
-type CaddyClient interface {
-	PushConfig(ctx context.Context, jsonData []byte) error
-	GetConfig(ctx context.Context) ([]byte, error)
-	Ping(ctx context.Context) error
+// ConfigValidator checks a compiled config the way a data-plane pod would load it.
+type ConfigValidator interface {
+	Validate(cfgJSON []byte) error
 }
 
 type CreateRouteRequest struct {
@@ -70,36 +73,33 @@ type WAFPatchRequest struct {
 	CustomDirectives *string               `json:"custom_directives,omitempty"`
 }
 
-// SyncStatus reports whether Caddy was running the desired config at the last check.
-type SyncStatus struct {
-	InSync    bool      `json:"in_sync"`
-	CheckedAt time.Time `json:"checked_at,omitempty"`
-	Error     string    `json:"error,omitempty"`
-}
-
 type CaddyService struct {
-	repo     CaddyRepository
-	client   CaddyClient
-	compiler *caddy.Compiler
+	repo      CaddyRepository
+	compiler  *caddy.Compiler
+	validator ConfigValidator
+	pods      *podTracker
 
-	// mu serializes every change and reconcile, so compile-then-push always sees the latest state.
+	// mu serializes every change, so each revision is compiled from the latest state.
 	// This assumes a single controller replica.
 	mu sync.Mutex
 
-	statusMu sync.RWMutex
-	status   SyncStatus
+	// current is the newest published revision, served to pods from memory.
+	current atomic.Pointer[domain.ConfigRevision]
 }
 
-func NewCaddyService(repo CaddyRepository, client CaddyClient, compiler *caddy.Compiler) *CaddyService {
+// NewCaddyService builds the service. pollInterval is how often pods fetch config;
+// it decides when a pod counts as stale.
+func NewCaddyService(repo CaddyRepository, compiler *caddy.Compiler, validator ConfigValidator, pollInterval time.Duration) *CaddyService {
 	return &CaddyService{
-		repo:     repo,
-		client:   client,
-		compiler: compiler,
+		repo:      repo,
+		compiler:  compiler,
+		validator: validator,
+		pods:      newPodTracker(pollInterval),
 	}
 }
 
-// CreateRoute validates and saves a route, then pushes the full config to Caddy.
-// The database change commits only if Caddy accepts the config.
+// CreateRoute validates and saves a route and publishes the new config revision.
+// Nothing is saved if the resulting config would not load in Caddy.
 func (s *CaddyService) CreateRoute(ctx context.Context, req CreateRouteRequest) (*domain.CaddyRoute, error) {
 	route, err := buildRoute(generateID("route"), req, nil)
 	if err != nil {
@@ -113,11 +113,11 @@ func (s *CaddyService) CreateRoute(ctx context.Context, req CreateRouteRequest) 
 		return nil, err
 	}
 
-	slog.Info("Applied Caddy config with Coraza WAF", "trigger", "create", "route_id", route.ID, "domains", route.Domains)
+	slog.Info("Published config", "trigger", "create", "route_id", route.ID, "domains", route.Domains)
 	return route, nil
 }
 
-// UpdateRoute replaces an existing route. If Caddy rejects the result, nothing changes.
+// UpdateRoute replaces an existing route. If the resulting config would not load, nothing changes.
 func (s *CaddyService) UpdateRoute(ctx context.Context, id string, req CreateRouteRequest) (*domain.CaddyRoute, error) {
 	return s.replaceRoute(ctx, "update", id, func(*domain.CaddyRoute) CreateRouteRequest { return req })
 }
@@ -148,7 +148,7 @@ func (s *CaddyService) replaceRoute(ctx context.Context, trigger, id string, nex
 		return nil, err
 	}
 
-	slog.Info("Applied Caddy config with Coraza WAF", "trigger", trigger, "route_id", id, "domains", updated.Domains)
+	slog.Info("Published config", "trigger", trigger, "route_id", id, "domains", updated.Domains)
 	return updated, nil
 }
 
@@ -206,7 +206,7 @@ func (s *CaddyService) ListRoutes(ctx context.Context) ([]domain.CaddyRoute, err
 	return s.repo.ListAllActiveRoutes(ctx)
 }
 
-// DeleteRoute removes a route and synchronizes Caddy. If Caddy rejects the result, the route stays.
+// DeleteRoute removes a route and publishes the new config revision.
 func (s *CaddyService) DeleteRoute(ctx context.Context, id string) error {
 	err := s.apply(ctx, "delete", "", func(ctx context.Context) error {
 		return s.repo.DeleteRoute(ctx, id)
@@ -214,11 +214,11 @@ func (s *CaddyService) DeleteRoute(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	slog.Info("Applied Caddy config with Coraza WAF", "trigger", "delete", "route_id", id)
+	slog.Info("Published config", "trigger", "delete", "route_id", id)
 	return nil
 }
 
-// ListRevisions returns recent config pushes, newest first.
+// ListRevisions returns recent published revisions, newest first.
 func (s *CaddyService) ListRevisions(ctx context.Context, limit int) ([]domain.ConfigRevision, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -226,99 +226,77 @@ func (s *CaddyService) ListRevisions(ctx context.Context, limit int) ([]domain.C
 	return s.repo.ListRevisions(ctx, limit)
 }
 
-// PreviewCaddyConfig returns the compiled Caddy JSON representation of current DB state.
+// PreviewCaddyConfig returns the config pods should be running: the newest published revision.
 func (s *CaddyService) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
-	return s.compileCurrentState(ctx)
+	if rev := s.current.Load(); rev != nil {
+		return []byte(rev.CompiledJSON), nil
+	}
+	return nil, fmt.Errorf("%w: no config has been published yet", domain.ErrNotFound)
 }
 
-// SyncAll forces recompilation and re-push of all active routes to Caddy.
-func (s *CaddyService) SyncAll(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
+// Init loads the newest published revision at startup. If none exists, or the stored routes
+// now compile differently (for example after a controller upgrade), it publishes a fresh one.
+func (s *CaddyService) Init(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, applyTimeout)
 	defer cancel()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	compiled, err := s.compileCurrentState(ctx)
-	if err != nil {
+	latest, err := s.repo.LatestRevision(ctx)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return err
 	}
-	pushErr := s.client.PushConfig(ctx, compiled)
-	s.recordRevision(ctx, "sync", compiled, pushErr)
-	s.setStatus(pushErr)
-	return pushErr
-}
+	if latest != nil {
+		// Serve the stored revision right away, even if a fresh one is needed below.
+		s.current.Store(latest)
 
-// Reconcile pushes the desired config if Caddy is running anything else,
-// for example after the Caddy pod restarted and loaded its bootstrap config.
-func (s *CaddyService) Reconcile(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	desired, err := s.compileCurrentState(ctx)
-	if err != nil {
-		return err
-	}
-
-	running, err := s.client.GetConfig(ctx)
-	if err != nil {
-		s.setStatus(err)
-		return err
-	}
-	if sameJSON(desired, running) {
-		s.setStatus(nil)
-		return nil
-	}
-
-	slog.Warn("Caddy config drifted from desired state, re-pushing")
-	pushErr := s.client.PushConfig(ctx, desired)
-	if pushErr == nil {
-		// Only successful re-pushes are recorded, so a down Caddy does not flood the revision log.
-		s.recordRevision(ctx, "reconcile", desired, nil)
-	}
-	s.setStatus(pushErr)
-	return pushErr
-}
-
-// RunReconciler reconciles once immediately and then every interval until ctx is done.
-func (s *CaddyService) RunReconciler(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		rctx, cancel := context.WithTimeout(ctx, applyTimeout)
-		if err := s.Reconcile(rctx); err != nil && ctx.Err() == nil {
-			slog.Error("Caddy reconcile failed", "error", err)
+		routes, err := s.repo.ListAllActiveRoutes(ctx)
+		if err != nil {
+			return err
 		}
-		cancel()
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+		recompiled, err := s.compiler.CompileJSON(routes, latest.RevisionNumber)
+		if err != nil {
+			return err
+		}
+		if sameJSON(recompiled, []byte(latest.CompiledJSON)) {
+			slog.Info("Serving published config", "revision", latest.RevisionNumber)
+			return nil
 		}
 	}
+
+	var published *domain.ConfigRevision
+	err = s.repo.WithTx(ctx, func(txCtx context.Context) error {
+		routes, err := s.repo.ListAllActiveRoutes(txCtx)
+		if err != nil {
+			return err
+		}
+		published, err = s.publish(txCtx, "startup", routes)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s.current.Store(published)
+	slog.Info("Published config", "trigger", "startup", "revision", published.RevisionNumber)
+	return nil
 }
 
-// Ready reports whether both the database and the Caddy admin API are reachable.
+// CurrentRevision returns the newest published revision, or nil before the first one.
+func (s *CaddyService) CurrentRevision() *domain.ConfigRevision {
+	return s.current.Load()
+}
+
+// Ready reports whether the database is reachable.
 func (s *CaddyService) Ready(ctx context.Context) error {
 	if err := s.repo.Ping(ctx); err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
-	if err := s.client.Ping(ctx); err != nil {
-		return fmt.Errorf("caddy admin api: %w", err)
-	}
 	return nil
 }
 
-func (s *CaddyService) SyncStatus() SyncStatus {
-	s.statusMu.RLock()
-	defer s.statusMu.RUnlock()
-	return s.status
-}
-
-// apply runs mutate, compiles the resulting state and pushes it to Caddy, all inside one
-// database transaction. The transaction commits only if Caddy accepts the config.
+// apply runs mutate, compiles the resulting state, validates it and saves it as a new
+// revision, all in one database transaction. Pods only ever see committed, valid revisions.
 // routeID names the route being written, for the duplicate-host check ("" for deletes).
 func (s *CaddyService) apply(ctx context.Context, trigger, routeID string, mutate func(ctx context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
@@ -327,7 +305,7 @@ func (s *CaddyService) apply(ctx context.Context, trigger, routeID string, mutat
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	pushed := false
+	var published *domain.ConfigRevision
 	err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
 		if err := mutate(txCtx); err != nil {
 			return err
@@ -340,64 +318,44 @@ func (s *CaddyService) apply(ctx context.Context, trigger, routeID string, mutat
 		if err := checkHostConflicts(routes, routeID); err != nil {
 			return err
 		}
-		compiled, err := s.compiler.CompileJSON(routes)
-		if err != nil {
-			return fmt.Errorf("compilation failed: %w", err)
-		}
-
-		pushErr := s.client.PushConfig(ctx, compiled)
-		s.recordRevision(ctx, trigger, compiled, pushErr)
-		if pushErr != nil {
-			slog.Error("Caddy did not apply configuration, rolling back", "trigger", trigger, "error", pushErr)
-			return pushErr
-		}
-		pushed = true
-		return nil
+		published, err = s.publish(txCtx, trigger, routes)
+		return err
 	})
-
-	if err != nil && pushed {
-		// Caddy took the new config but the commit failed. Mark drift; the reconciler restores the committed state.
-		slog.Error("Database commit failed after Caddy applied config", "trigger", trigger, "error", err)
-		s.setStatus(fmt.Errorf("commit failed after push: %w", err))
-	} else if pushed {
-		s.setStatus(nil)
+	if err != nil {
+		return err
 	}
-	return err
+
+	s.current.Store(published)
+	return nil
 }
 
-func (s *CaddyService) compileCurrentState(ctx context.Context) ([]byte, error) {
-	routes, err := s.repo.ListAllActiveRoutes(ctx)
+// publish compiles routes into the next revision, validates it and saves it inside txCtx.
+func (s *CaddyService) publish(txCtx context.Context, trigger string, routes []domain.CaddyRoute) (*domain.ConfigRevision, error) {
+	number, err := s.repo.NextRevisionNumber(txCtx)
 	if err != nil {
 		return nil, err
 	}
-	return s.compiler.CompileJSON(routes)
-}
-
-func (s *CaddyService) recordRevision(ctx context.Context, trigger string, compiled []byte, pushErr error) {
-	rev := &domain.ConfigRevision{
-		ID:           generateID("rev"),
-		Trigger:      trigger,
-		CompiledJSON: string(compiled),
-		CaddyStatus:  "APPLIED",
-		AppliedAt:    time.Now().UTC(),
-	}
-	if pushErr != nil {
-		rev.CaddyStatus = "REJECTED"
-		rev.CaddyError = pushErr.Error()
-	}
-	// ctx here never carries the transaction, so the revision survives a rollback.
-	if err := s.repo.SaveRevision(ctx, rev); err != nil {
-		slog.Error("Failed to record config revision", "trigger", trigger, "error", err)
-	}
-}
-
-func (s *CaddyService) setStatus(err error) {
-	s.statusMu.Lock()
-	defer s.statusMu.Unlock()
-	s.status = SyncStatus{InSync: err == nil, CheckedAt: time.Now().UTC()}
+	compiled, err := s.compiler.CompileJSON(routes, number)
 	if err != nil {
-		s.status.Error = err.Error()
+		return nil, fmt.Errorf("compilation failed: %w", err)
 	}
+	if err := s.validator.Validate(compiled); err != nil {
+		slog.Warn("Config failed validation, not publishing", "trigger", trigger, "error", err)
+		return nil, err
+	}
+
+	rev := &domain.ConfigRevision{
+		ID:             generateID("rev"),
+		RevisionNumber: number,
+		Trigger:        trigger,
+		CompiledJSON:   string(compiled),
+		CaddyStatus:    domain.RevisionPublished,
+		AppliedAt:      time.Now().UTC(),
+	}
+	if err := s.repo.SaveRevision(txCtx, rev); err != nil {
+		return nil, err
+	}
+	return rev, nil
 }
 
 // buildRoute turns a request into a normalized, validated route. existing is nil on create.

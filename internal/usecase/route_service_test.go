@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lb/control-plane/internal/adapter/caddy"
 	"github.com/lb/control-plane/internal/domain"
@@ -20,6 +21,7 @@ type fakeRepo struct {
 	mu        sync.Mutex
 	routes    map[string]domain.CaddyRoute
 	revisions []domain.ConfigRevision
+	nextRev   int64
 }
 
 func newFakeRepo() *fakeRepo {
@@ -35,15 +37,16 @@ func clone(r domain.CaddyRoute) domain.CaddyRoute {
 
 func (f *fakeRepo) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	f.mu.Lock()
-	snapshot := make(map[string]domain.CaddyRoute, len(f.routes))
+	routes := make(map[string]domain.CaddyRoute, len(f.routes))
 	for id, r := range f.routes {
-		snapshot[id] = clone(r)
+		routes[id] = clone(r)
 	}
+	revisions := append([]domain.ConfigRevision(nil), f.revisions...)
 	f.mu.Unlock()
 
 	if err := fn(ctx); err != nil {
 		f.mu.Lock()
-		f.routes = snapshot
+		f.routes, f.revisions = routes, revisions
 		f.mu.Unlock()
 		return err
 	}
@@ -91,11 +94,28 @@ func (f *fakeRepo) DeleteRoute(_ context.Context, id string) error {
 	return nil
 }
 
+func (f *fakeRepo) NextRevisionNumber(context.Context) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextRev++ // like a Postgres sequence: never reused, even after a rollback
+	return f.nextRev, nil
+}
+
 func (f *fakeRepo) SaveRevision(_ context.Context, rev *domain.ConfigRevision) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.revisions = append(f.revisions, *rev)
 	return nil
+}
+
+func (f *fakeRepo) LatestRevision(context.Context) (*domain.ConfigRevision, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.revisions) == 0 {
+		return nil, domain.ErrNotFound
+	}
+	rev := f.revisions[len(f.revisions)-1]
+	return &rev, nil
 }
 
 func (f *fakeRepo) ListRevisions(context.Context, int) ([]domain.ConfigRevision, error) {
@@ -104,37 +124,26 @@ func (f *fakeRepo) ListRevisions(context.Context, int) ([]domain.ConfigRevision,
 
 func (f *fakeRepo) Ping(context.Context) error { return nil }
 
-// fakeCaddy records pushes and rejects them while reject is set.
-type fakeCaddy struct {
-	mu      sync.Mutex
-	running []byte
-	pushes  int
-	reject  error
+// fakeValidator rejects every config while reject is set.
+type fakeValidator struct {
+	mu     sync.Mutex
+	reject error
+	calls  int
 }
 
-func (c *fakeCaddy) PushConfig(_ context.Context, cfg []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.reject != nil {
-		return c.reject
-	}
-	c.pushes++
-	c.running = append([]byte(nil), cfg...)
-	return nil
+func (v *fakeValidator) Validate([]byte) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.calls++
+	return v.reject
 }
 
-func (c *fakeCaddy) GetConfig(context.Context) ([]byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.running, nil
-}
+var settings = caddy.DataPlaneSettings{ConfigURL: "http://lb-controller:8080/api/v1/dataplane/config", PollInterval: 5 * time.Second}
 
-func (c *fakeCaddy) Ping(context.Context) error { return nil }
-
-func newService() (*usecase.CaddyService, *fakeRepo, *fakeCaddy) {
+func newService() (*usecase.CaddyService, *fakeRepo, *fakeValidator) {
 	repo := newFakeRepo()
-	client := &fakeCaddy{}
-	return usecase.NewCaddyService(repo, client, caddy.NewCompiler("")), repo, client
+	v := &fakeValidator{}
+	return usecase.NewCaddyService(repo, caddy.NewCompiler(settings), v, settings.PollInterval), repo, v
 }
 
 func validRequest(name, host string) usecase.CreateRouteRequest {
@@ -147,61 +156,76 @@ func validRequest(name, host string) usecase.CreateRouteRequest {
 
 func boolPtr(b bool) *bool { return &b }
 
-func TestCreateRoute_DefaultsCRSOn(t *testing.T) {
-	svc, _, _ := newService()
+func currentNumber(svc *usecase.CaddyService) int64 {
+	if rev := svc.CurrentRevision(); rev != nil {
+		return rev.RevisionNumber
+	}
+	return 0
+}
+
+func TestCreateRoute_PublishesRevision(t *testing.T) {
+	svc, repo, _ := newService()
 
 	route, err := svc.CreateRoute(context.Background(), validRequest("api", "API.Example.com"))
 	if err != nil {
 		t.Fatalf("create failed: %v", err)
 	}
-	if !route.WAF.EnableCRS {
-		t.Fatalf("expected OWASP CRS on by default")
-	}
-	if route.WAF.EngineMode != domain.WAFModeOn {
-		t.Fatalf("expected WAF mode On by default, got %s", route.WAF.EngineMode)
+	if !route.WAF.EnableCRS || route.WAF.EngineMode != domain.WAFModeOn {
+		t.Fatalf("expected WAF On with CRS by default, got %+v", route.WAF)
 	}
 	if route.Domains[0] != "api.example.com" {
 		t.Fatalf("expected domain lowercased, got %s", route.Domains[0])
 	}
+
+	rev := svc.CurrentRevision()
+	if rev == nil || rev.CaddyStatus != domain.RevisionPublished || len(repo.revisions) != 1 {
+		t.Fatalf("expected one published revision, got %+v", repo.revisions)
+	}
+	if !strings.Contains(rev.CompiledJSON, `"X-Config-Revision": [`) || !strings.Contains(rev.CompiledJSON, fmt.Sprintf(`"%d"`, rev.RevisionNumber)) {
+		t.Fatalf("expected the config to carry its own revision number")
+	}
 }
 
-func TestCreateRoute_RejectedPushRollsBack(t *testing.T) {
-	svc, repo, client := newService()
-	client.reject = fmt.Errorf("%w (status 400): bad directive", domain.ErrConfigRejected)
+func TestCreateRoute_InvalidConfigPublishesNothing(t *testing.T) {
+	svc, repo, v := newService()
+	v.reject = fmt.Errorf("%w: bad directive", domain.ErrConfigRejected)
 
 	_, err := svc.CreateRoute(context.Background(), validRequest("api", "api.example.com"))
 	if !errors.Is(err, domain.ErrConfigRejected) {
 		t.Fatalf("expected ErrConfigRejected, got %v", err)
 	}
-	if len(repo.routes) != 0 {
-		t.Fatalf("expected rollback to leave no routes, got %d", len(repo.routes))
+	if len(repo.routes) != 0 || len(repo.revisions) != 0 {
+		t.Fatalf("expected nothing saved, got %d routes and %d revisions", len(repo.routes), len(repo.revisions))
 	}
-	if len(repo.revisions) != 1 || repo.revisions[0].CaddyStatus != "REJECTED" {
-		t.Fatalf("expected one REJECTED revision, got %+v", repo.revisions)
+	if svc.CurrentRevision() != nil {
+		t.Fatalf("pods must not be offered a config that failed validation")
 	}
 }
 
-func TestUpdateAndDelete_RejectedPushKeepsOldState(t *testing.T) {
-	svc, repo, client := newService()
+func TestUpdateAndDelete_InvalidConfigKeepsOldState(t *testing.T) {
+	svc, repo, v := newService()
 	route, err := svc.CreateRoute(context.Background(), validRequest("api", "api.example.com"))
 	if err != nil {
 		t.Fatalf("create failed: %v", err)
 	}
+	before := currentNumber(svc)
 
-	client.reject = fmt.Errorf("%w: down", domain.ErrProviderFailure)
+	v.reject = fmt.Errorf("%w: bad", domain.ErrConfigRejected)
 
 	if _, err := svc.UpdateRoute(context.Background(), route.ID, validRequest("renamed", "other.example.com")); err == nil {
 		t.Fatalf("expected update to fail")
 	}
 	if got := repo.routes[route.ID].Name; got != "api" {
-		t.Fatalf("expected name to stay 'api' after rejected update, got %q", got)
+		t.Fatalf("expected name to stay 'api', got %q", got)
 	}
-
 	if err := svc.DeleteRoute(context.Background(), route.ID); err == nil {
 		t.Fatalf("expected delete to fail")
 	}
 	if _, ok := repo.routes[route.ID]; !ok {
-		t.Fatalf("expected route to survive rejected delete")
+		t.Fatalf("expected route to survive the failed delete")
+	}
+	if currentNumber(svc) != before {
+		t.Fatalf("expected pods to keep revision %d, now offered %d", before, currentNumber(svc))
 	}
 }
 
@@ -282,62 +306,89 @@ func TestCreateRoute_DuplicateHostConflicts(t *testing.T) {
 
 func TestCreateRoute_Validation(t *testing.T) {
 	cases := map[string]func(r *usecase.CreateRouteRequest){
-		"bad policy":        func(r *usecase.CreateRouteRequest) { r.SelectionPolicy = "fastest" },
-		"dial without port": func(r *usecase.CreateRouteRequest) { r.Targets[0].Dial = "10.0.0.1:" },
-		"negative weight":   func(r *usecase.CreateRouteRequest) { r.Targets[0].Weight = -5 },
-		"domain with path":  func(r *usecase.CreateRouteRequest) { r.Domains = []string{"api.example.com/v1"} },
-		"bad port":          func(r *usecase.CreateRouteRequest) { r.ListenPorts = []string{":99999"} },
-		"name too long":     func(r *usecase.CreateRouteRequest) { r.Name = strings.Repeat("a", 129) },
-		"bad waf mode":      func(r *usecase.CreateRouteRequest) { r.WAF.EngineMode = "Maybe" },
-		"duplicate target":  func(r *usecase.CreateRouteRequest) { r.Targets = append(r.Targets, r.Targets[0]) },
+		"bad policy":          func(r *usecase.CreateRouteRequest) { r.SelectionPolicy = "fastest" },
+		"dial without port":   func(r *usecase.CreateRouteRequest) { r.Targets[0].Dial = "10.0.0.1:" },
+		"negative weight":     func(r *usecase.CreateRouteRequest) { r.Targets[0].Weight = -5 },
+		"domain with path":    func(r *usecase.CreateRouteRequest) { r.Domains = []string{"api.example.com/v1"} },
+		"bad port":            func(r *usecase.CreateRouteRequest) { r.ListenPorts = []string{":99999"} },
+		"reserved healthport": func(r *usecase.CreateRouteRequest) { r.ListenPorts = []string{domain.HealthPort} },
+		"name too long":       func(r *usecase.CreateRouteRequest) { r.Name = strings.Repeat("a", 129) },
+		"bad waf mode":        func(r *usecase.CreateRouteRequest) { r.WAF.EngineMode = "Maybe" },
+		"duplicate target":    func(r *usecase.CreateRouteRequest) { r.Targets = append(r.Targets, r.Targets[0]) },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
-			svc, _, client := newService()
+			svc, _, v := newService()
 			req := validRequest("api", "api.example.com")
 			mutate(&req)
 			if _, err := svc.CreateRoute(context.Background(), req); !errors.Is(err, domain.ErrInvalidInput) {
 				t.Fatalf("expected ErrInvalidInput, got %v", err)
 			}
-			if client.pushes != 0 {
-				t.Fatalf("invalid input must not reach Caddy")
+			if v.calls != 0 {
+				t.Fatalf("invalid input must be rejected before compiling")
 			}
 		})
 	}
 }
 
-func TestReconcile_RepushesOnlyOnDrift(t *testing.T) {
-	svc, repo, client := newService()
-	if _, err := svc.CreateRoute(context.Background(), validRequest("api", "api.example.com")); err != nil {
-		t.Fatalf("create failed: %v", err)
-	}
-	pushes := client.pushes
+func TestInit_ReusesOrRepublishes(t *testing.T) {
+	ctx := context.Background()
 
-	if err := svc.Reconcile(context.Background()); err != nil {
-		t.Fatalf("reconcile failed: %v", err)
+	// Empty database: Init publishes a first revision so new pods have something to fetch.
+	svc, repo, _ := newService()
+	if err := svc.Init(ctx); err != nil {
+		t.Fatalf("init failed: %v", err)
 	}
-	if client.pushes != pushes {
-		t.Fatalf("expected no push when Caddy is in sync")
+	if len(repo.revisions) != 1 || svc.CurrentRevision() == nil {
+		t.Fatalf("expected a startup revision, got %d", len(repo.revisions))
 	}
 
-	// Simulate a Caddy restart onto its bootstrap config.
-	client.running = []byte(`{"admin":{"listen":"0.0.0.0:2019"},"apps":{"http":{"servers":{"bootstrap":{"listen":[":80"],"routes":[]}}}}}`)
-	if err := svc.Reconcile(context.Background()); err != nil {
-		t.Fatalf("reconcile failed: %v", err)
+	// Restart with the same routes and compiler: reuse the stored revision.
+	again := usecase.NewCaddyService(repo, caddy.NewCompiler(settings), &fakeValidator{}, settings.PollInterval)
+	if err := again.Init(ctx); err != nil {
+		t.Fatalf("init failed: %v", err)
 	}
-	if client.pushes != pushes+1 {
-		t.Fatalf("expected one re-push after drift")
+	if len(repo.revisions) != 1 {
+		t.Fatalf("expected the stored revision to be reused, got %d revisions", len(repo.revisions))
 	}
-	if !svc.SyncStatus().InSync {
-		t.Fatalf("expected in-sync status after re-push")
+
+	// Restart with a compiler that produces different output (e.g. a new poll interval): republish.
+	changed := caddy.DataPlaneSettings{ConfigURL: settings.ConfigURL, PollInterval: 2 * time.Second}
+	upgraded := usecase.NewCaddyService(repo, caddy.NewCompiler(changed), &fakeValidator{}, changed.PollInterval)
+	if err := upgraded.Init(ctx); err != nil {
+		t.Fatalf("init failed: %v", err)
 	}
-	if last := repo.revisions[len(repo.revisions)-1]; last.Trigger != "reconcile" {
-		t.Fatalf("expected a reconcile revision, got %q", last.Trigger)
+	if len(repo.revisions) != 2 || upgraded.CurrentRevision().Trigger != "startup" {
+		t.Fatalf("expected a fresh startup revision, got %d revisions", len(repo.revisions))
 	}
 }
 
-func TestConcurrentCreates_LastPushMatchesDatabase(t *testing.T) {
-	svc, repo, client := newService()
+func TestDataPlane_TracksPodRollout(t *testing.T) {
+	svc, _, _ := newService()
+	if _, err := svc.DataPlaneConfig("caddy-0", 0, "10.42.0.5:4000"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected no config before the first publish, got %v", err)
+	}
+
+	if _, err := svc.CreateRoute(context.Background(), validRequest("api", "api.example.com")); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	current := currentNumber(svc)
+
+	if _, err := svc.DataPlaneConfig("caddy-0", current, "10.42.0.5:4000"); err != nil {
+		t.Fatalf("fetch failed: %v", err)
+	}
+	if _, err := svc.DataPlaneConfig("caddy-1", current-1, "10.42.0.6:4000"); err != nil {
+		t.Fatalf("fetch failed: %v", err)
+	}
+
+	pods := svc.Pods()
+	if len(pods) != 2 || pods[0].State != usecase.PodCurrent || pods[1].State != usecase.PodUpdating {
+		t.Fatalf("expected caddy-0 current and caddy-1 updating, got %+v", pods)
+	}
+}
+
+func TestConcurrentCreates_RevisionsIncreaseAndMatchDatabase(t *testing.T) {
+	svc, repo, _ := newService()
 
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
@@ -353,9 +404,16 @@ func TestConcurrentCreates_LastPushMatchesDatabase(t *testing.T) {
 	}
 	wg.Wait()
 
+	for i := 1; i < len(repo.revisions); i++ {
+		if repo.revisions[i].RevisionNumber <= repo.revisions[i-1].RevisionNumber {
+			t.Fatalf("revision numbers must only increase")
+		}
+	}
+
+	rev := svc.CurrentRevision()
 	routes, _ := repo.ListAllActiveRoutes(context.Background())
-	want, _ := caddy.NewCompiler("").CompileJSON(routes)
-	if string(client.running) != string(want) {
-		t.Fatalf("Caddy is not running the config stored in the database")
+	want, _ := caddy.NewCompiler(settings).CompileJSON(routes, rev.RevisionNumber)
+	if rev.CompiledJSON != string(want) {
+		t.Fatalf("pods would be offered a config that does not match the database")
 	}
 }

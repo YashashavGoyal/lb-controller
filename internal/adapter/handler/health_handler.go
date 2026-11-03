@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lb/control-plane/internal/domain"
 	"github.com/lb/control-plane/internal/usecase"
 )
 
@@ -22,7 +23,8 @@ var (
 // ReadinessChecker is implemented by the route service.
 type ReadinessChecker interface {
 	Ready(ctx context.Context) error
-	SyncStatus() usecase.SyncStatus
+	CurrentRevision() *domain.ConfigRevision
+	Pods() []usecase.PodStatus
 }
 
 type HealthHandler struct {
@@ -48,7 +50,7 @@ func (h *HealthHandler) Liveness(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Readiness returns 503 unless the database and the Caddy admin API are reachable.
+// Readiness returns 503 unless the database is reachable.
 func (h *HealthHandler) Readiness(w http.ResponseWriter, r *http.Request) {
 	body := map[string]any{
 		"status":    "READY",
@@ -60,7 +62,9 @@ func (h *HealthHandler) Readiness(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body["caddy_sync"] = h.checker.SyncStatus()
+	if rev := h.checker.CurrentRevision(); rev != nil {
+		body["current_revision"] = rev.RevisionNumber
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
 	defer cancel()
@@ -86,13 +90,16 @@ func (h *HealthHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "lb_control_plane_requests_total %d\n\n", atomic.LoadUint64(&requestCount))
 
 	if h.checker != nil {
-		inSync := 0
-		if h.checker.SyncStatus().InSync {
-			inSync = 1
+		states := map[string]int{usecase.PodCurrent: 0, usecase.PodUpdating: 0, usecase.PodStale: 0}
+		for _, p := range h.checker.Pods() {
+			states[p.State]++
 		}
-		fmt.Fprintf(w, "# HELP lb_control_plane_caddy_in_sync Whether Caddy ran the desired config at the last check\n")
-		fmt.Fprintf(w, "# TYPE lb_control_plane_caddy_in_sync gauge\n")
-		fmt.Fprintf(w, "lb_control_plane_caddy_in_sync %d\n\n", inSync)
+		fmt.Fprintf(w, "# HELP lb_control_plane_dataplane_pods Data-plane pods by rollout state\n")
+		fmt.Fprintf(w, "# TYPE lb_control_plane_dataplane_pods gauge\n")
+		for _, state := range []string{usecase.PodCurrent, usecase.PodUpdating, usecase.PodStale} {
+			fmt.Fprintf(w, "lb_control_plane_dataplane_pods{state=%q} %d\n", state, states[state])
+		}
+		fmt.Fprintf(w, "\n")
 	}
 
 	fmt.Fprintf(w, "# HELP lb_control_plane_goroutines Number of active goroutines\n")

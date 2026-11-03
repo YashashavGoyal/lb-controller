@@ -7,8 +7,23 @@ type CaddyConfig struct {
 }
 
 type AdminConfig struct {
-	Listen        string `json:"listen"`
-	EnforceOrigin bool   `json:"enforce_origin"`
+	Listen        string           `json:"listen"`
+	EnforceOrigin bool             `json:"enforce_origin"`
+	Config        *AdminLoadConfig `json:"config,omitempty"`
+}
+
+// AdminLoadConfig makes Caddy pull its config from the controller every LoadDelay.
+// Each pulled config carries these settings again, which keeps the polling going.
+type AdminLoadConfig struct {
+	Load      HTTPLoader `json:"load"`
+	LoadDelay string     `json:"load_delay"`
+}
+
+type HTTPLoader struct {
+	Module  string              `json:"module"` // "http"
+	URL     string              `json:"url"`
+	Header  map[string][]string `json:"header,omitempty"`
+	Timeout string              `json:"timeout,omitempty"`
 }
 
 type AppsConfig struct {
@@ -40,7 +55,8 @@ type Route struct {
 }
 
 type MatchRule struct {
-	Host []string `json:"host"`
+	Host []string `json:"host,omitempty"`
+	Path []string `json:"path,omitempty"`
 }
 
 // 1. Coraza WAF Handler Struct
@@ -68,4 +84,11 @@ type SelectionPolicy struct {
 
 type Upstream struct {
 	Dial string `json:"dial"` // e.g. "10.0.0.15:80"
+}
+
+// StaticResponseHandler answers directly without proxying.
+type StaticResponseHandler struct {
+	Handler    string `json:"handler"` // Value: "static_response"
+	StatusCode int    `json:"status_code"`
+	Body       string `json:"body,omitempty"`
 }

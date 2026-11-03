@@ -104,7 +104,7 @@ func (h *CaddyHandler) DeleteRoute(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Preview handles GET /api/v1/routes/preview
+// Preview handles GET /api/v1/routes/preview: the config pods should be running.
 func (h *CaddyHandler) Preview(w http.ResponseWriter, r *http.Request) {
 	jsonData, err := h.service.PreviewCaddyConfig(r.Context())
 	if err != nil {
@@ -115,19 +115,6 @@ func (h *CaddyHandler) Preview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(jsonData)
-}
-
-// Sync handles POST /api/v1/routes/sync
-func (h *CaddyHandler) Sync(w http.ResponseWriter, r *http.Request) {
-	if err := h.service.SyncAll(r.Context()); err != nil {
-		writeServiceError(w, r, err)
-		return
-	}
-
-	JSON(w, http.StatusOK, map[string]string{
-		"status":  "synchronized",
-		"message": "Caddy data plane successfully reloaded with active routes and WAF rules",
-	})
 }
 
 // ListRevisions handles GET /api/v1/revisions?limit=N

@@ -20,6 +20,9 @@ const (
 // HTTPSPort is the only listener that terminates TLS until listeners get their own TLS settings.
 const HTTPSPort = ":443"
 
+// HealthPort is reserved for the data-plane readiness check and cannot be used by routes.
+const HealthPort = ":9180"
+
 const (
 	maxNameLength = 128
 	minWeight     = 1
@@ -171,6 +174,9 @@ func (r *CaddyRoute) Validate() error {
 		if err != nil || n < 1 || n > 65535 {
 			return fmt.Errorf("invalid listen port: %s (must be :1 to :65535)", p)
 		}
+		if p == HealthPort {
+			return fmt.Errorf("listen port %s is reserved for the data-plane health check", p)
+		}
 		if seenPorts[p] {
 			return fmt.Errorf("duplicate listen port: %s", p)
 		}
@@ -243,13 +249,16 @@ func isSelectionPolicy(p string) bool {
 	return false
 }
 
-// ConfigRevision tracks deployed Caddy configuration revisions.
+// RevisionPublished marks a validated config that data-plane pods may fetch.
+const RevisionPublished = "PUBLISHED"
+
+// ConfigRevision is one validated, numbered config. Pods fetch the newest published one.
 type ConfigRevision struct {
 	ID             string    `json:"id"`
 	RevisionNumber int64     `json:"revision_number"`
-	Trigger        string    `json:"trigger"` // "create", "update", "delete", "sync", "reconcile"
+	Trigger        string    `json:"trigger"` // "create", "update", "patch", "delete", "startup"
 	CompiledJSON   string    `json:"compiled_json,omitempty"`
-	CaddyStatus    string    `json:"caddy_status"` // "APPLIED", "REJECTED"
+	CaddyStatus    string    `json:"caddy_status"` // "PUBLISHED"; older rows may be "APPLIED" or "REJECTED"
 	CaddyError     string    `json:"caddy_error,omitempty"`
-	AppliedAt      time.Time `json:"applied_at"`
+	AppliedAt      time.Time `json:"applied_at"` // when it was published
 }

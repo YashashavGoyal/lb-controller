@@ -53,23 +53,31 @@ func main() {
 	defer pgRepo.Close()
 	slog.Info("Connected to Neon PostgreSQL and verified tables.")
 
-	// 4. Initialize Caddy Coraza Engine & Service
-	caddyClient := caddy.NewClient(cfg.Caddy.AdminURL, cfg.Caddy.Timeout)
-	caddyCompiler := caddy.NewCompiler(cfg.Caddy.AdminListen)
-	routeService := usecase.NewCaddyService(pgRepo, caddyClient, caddyCompiler)
-	routeHandler := handler.NewCaddyHandler(routeService)
-	healthHandler := handler.NewHealthHandler(routeService)
+	// 4. Initialize Caddy config compiler, validator & service
+	caddyCompiler := caddy.NewCompiler(caddy.DataPlaneSettings{
+		ConfigURL:    cfg.DataPlane.ConfigURL,
+		PollInterval: cfg.DataPlane.PollInterval,
+	})
+	routeService := usecase.NewCaddyService(pgRepo, caddyCompiler, caddy.NewValidator(), cfg.DataPlane.PollInterval)
 
-	// Push the stored config now and whenever Caddy drifts (e.g. its pod restarted with the bootstrap config).
-	go routeService.RunReconciler(ctx, cfg.Caddy.ResyncInterval)
+	// Serve the newest published revision; publish a fresh one if the routes now compile differently.
+	// On failure, keep running so the bad route can be fixed through the API.
+	if err := routeService.Init(ctx); err != nil {
+		slog.Error("Could not publish config at startup; pods keep their current config until a valid one is published", "error", err)
+	}
+
+	routeHandler := handler.NewCaddyHandler(routeService)
+	dataPlaneHandler := handler.NewDataPlaneHandler(routeService, cfg.DataPlane.Token)
+	healthHandler := handler.NewHealthHandler(routeService)
 
 	// 5. Build Router with Middlewares
 	router := handler.NewRouter(handler.RouterDependencies{
-		RouteHandler:  routeHandler,
-		HealthHandler: healthHandler,
-		Config:        cfg,
-		OpenAPISpec:   api.OpenAPISpec,
-		UI:            ui.FS,
+		RouteHandler:     routeHandler,
+		DataPlaneHandler: dataPlaneHandler,
+		HealthHandler:    healthHandler,
+		Config:           cfg,
+		OpenAPISpec:      api.OpenAPISpec,
+		UI:               ui.FS,
 	})
 
 	srv := &http.Server{

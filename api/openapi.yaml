@@ -7,8 +7,9 @@ info:
     and Real-Time Coraza WAF (OWASP CRS & SecLang) on Rocky Linux 10 VMs running Caddy.
 
     Every change runs in one database transaction: the controller saves the change, compiles
-    the full Caddy config, and pushes it to Caddy (:2019/load). The transaction commits only
-    if Caddy accepts the config, so a rejected change leaves nothing behind.
+    the full Caddy config, validates it with the same Caddy + Coraza code the pods run, and
+    saves it as a numbered revision. Caddy pods fetch the newest revision every few seconds
+    from /api/v1/dataplane/config. A config that would not load is rejected and nothing is saved.
   contact:
     name: Cloud Infrastructure & Platform Team
     email: platform-eng@corp.internal
@@ -41,7 +42,7 @@ paths:
   /readyz:
     get:
       summary: Readiness probe
-      description: Returns 200 READY only if the database and the Caddy Admin API are reachable.
+      description: Returns 200 READY only if the database is reachable.
       responses:
         '200':
           description: Service is ready
@@ -50,7 +51,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Readiness'
         '503':
-          description: The database or Caddy is unreachable.
+          description: The database is unreachable.
           content:
             application/json:
               schema:
@@ -92,8 +93,6 @@ paths:
           $ref: '#/components/responses/TooLarge'
         '422':
           $ref: '#/components/responses/Rejected'
-        '502':
-          $ref: '#/components/responses/CaddyUnavailable'
 
     get:
       summary: List all active routes
@@ -152,8 +151,6 @@ paths:
           $ref: '#/components/responses/Conflict'
         '422':
           $ref: '#/components/responses/Rejected'
-        '502':
-          $ref: '#/components/responses/CaddyUnavailable'
 
     patch:
       summary: Change some fields of a route
@@ -182,11 +179,9 @@ paths:
           $ref: '#/components/responses/Conflict'
         '422':
           $ref: '#/components/responses/Rejected'
-        '502':
-          $ref: '#/components/responses/CaddyUnavailable'
 
     delete:
-      summary: Delete route and re-push Caddy config
+      summary: Delete route and publish a new revision
       responses:
         '204':
           description: Route deleted and Caddy reloaded.
@@ -194,13 +189,11 @@ paths:
           $ref: '#/components/responses/NotFound'
         '422':
           $ref: '#/components/responses/Rejected'
-        '502':
-          $ref: '#/components/responses/CaddyUnavailable'
 
   /api/v1/routes/preview:
     get:
       summary: Preview compiled Caddy JSON configuration
-      description: Returns the full JSON payload that is pushed to Caddy's :2019/load endpoint.
+      description: Returns the newest published revision, which is what pods fetch.
       responses:
         '200':
           description: Compiled Caddy JSON configuration.
@@ -209,24 +202,68 @@ paths:
               schema:
                 type: object
 
-  /api/v1/routes/sync:
-    post:
-      summary: Force re-sync all active routes to Caddy
+  /api/v1/dataplane/config:
+    get:
+      summary: Config for Caddy data-plane pods
       description: |
-        The controller also does this on its own: at startup and every CADDY_RESYNC_INTERVAL
-        it compares Caddy's running config with the stored one and re-pushes on any difference.
+        Caddy's http config loader calls this every poll interval and skips the reload when the
+        body is unchanged. Returns the newest published revision; gzip if the pod accepts it.
+      parameters:
+        - name: Authorization
+          in: header
+          required: true
+          schema:
+            type: string
+            example: Bearer <DATAPLANE_TOKEN>
+        - name: X-Pod-Name
+          in: header
+          schema:
+            type: string
+            example: caddy-0
+        - name: X-Config-Revision
+          in: header
+          description: Revision the pod is running now (0 for the bootstrap config).
+          schema:
+            type: integer
       responses:
         '200':
-          description: Caddy reloaded successfully.
-        '422':
-          $ref: '#/components/responses/Rejected'
-        '502':
-          $ref: '#/components/responses/CaddyUnavailable'
+          description: Caddy JSON config of the newest revision.
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: Missing or wrong data-plane token.
+        '503':
+          description: No revision has been published yet; the pod keeps its current config.
+
+  /api/v1/dataplane/pods:
+    get:
+      summary: Rollout status of every data-plane pod
+      description: Pods seen in the last hour. A pod is stale when it has not fetched for 3 poll intervals.
+      responses:
+        '200':
+          description: Pod status.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  current_revision:
+                    type: integer
+                  updated:
+                    type: integer
+                  total:
+                    type: integer
+                  pods:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Pod'
 
   /api/v1/revisions:
     get:
-      summary: List recent config pushes
-      description: Newest first. Records every create, update, patch, delete and sync, and every successful drift re-push.
+      summary: List recent published revisions
+      description: Newest first. One revision per successful create, update, patch or delete, plus startup republishes.
       parameters:
         - name: limit
           in: query
@@ -285,18 +322,11 @@ components:
           schema:
             $ref: '#/components/schemas/Problem'
     Rejected:
-      description: Validation failed, or Caddy rejected the config (e.g. invalid SecLang). Nothing was changed.
+      description: Validation failed, or the config would not load in Caddy (e.g. invalid SecLang). Nothing was changed.
       content:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
-    CaddyUnavailable:
-      description: The Caddy Admin API could not be reached. Nothing was changed.
-      content:
-        application/problem+json:
-          schema:
-            $ref: '#/components/schemas/Problem'
-
   schemas:
     Target:
       type: object
@@ -438,10 +468,10 @@ components:
           type: integer
         trigger:
           type: string
-          enum: [create, update, patch, delete, sync, reconcile]
+          enum: [create, update, patch, delete, startup]
         caddy_status:
           type: string
-          enum: [APPLIED, REJECTED]
+          enum: [PUBLISHED]
         caddy_error:
           type: string
         applied_at:
@@ -458,16 +488,24 @@ components:
           type: string
         error:
           type: string
-        caddy_sync:
-          type: object
-          properties:
-            in_sync:
-              type: boolean
-            checked_at:
-              type: string
-              format: date-time
-            error:
-              type: string
+        current_revision:
+          type: integer
+
+    Pod:
+      type: object
+      properties:
+        name:
+          type: string
+        revision:
+          type: integer
+        last_seen:
+          type: string
+          format: date-time
+        remote_addr:
+          type: string
+        state:
+          type: string
+          enum: [current, updating, stale]
 
     Problem:
       type: object

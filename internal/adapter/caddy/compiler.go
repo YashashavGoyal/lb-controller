@@ -3,22 +3,40 @@ package caddy
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lb/control-plane/internal/domain"
 )
 
-const httpPort = ":80"
+const (
+	httpPort = ":80"
 
-type Compiler struct {
-	adminListen string
+	// The admin API only listens inside the pod; nothing outside ever calls it.
+	adminListen = "localhost:2019"
+
+	// RevisionHeader tells the controller which revision a pod is running. Each config sends
+	// its own revision number, so a pod that failed to load a newer one keeps reporting the old.
+	RevisionHeader = "X-Config-Revision"
+	PodNameHeader  = "X-Pod-Name"
+)
+
+// DataPlaneSettings tells pods where and how often to fetch their config.
+type DataPlaneSettings struct {
+	ConfigURL    string        // e.g. http://lb-controller:8080/api/v1/dataplane/config
+	PollInterval time.Duration // how often each pod asks for a new config
 }
 
-func NewCompiler(adminListen string) *Compiler {
-	if adminListen == "" {
-		adminListen = "0.0.0.0:2019"
+type Compiler struct {
+	dataPlane DataPlaneSettings
+}
+
+func NewCompiler(dataPlane DataPlaneSettings) *Compiler {
+	if dataPlane.PollInterval <= 0 {
+		dataPlane.PollInterval = 5 * time.Second
 	}
-	return &Compiler{adminListen: adminListen}
+	return &Compiler{dataPlane: dataPlane}
 }
 
 // portRoutes collects the Caddy routes served on one listen port.
@@ -27,9 +45,9 @@ type portRoutes struct {
 	catchAll []Route // no host match, evaluated last
 }
 
-// Compile translates domain routes into the strongly-typed CaddyConfig structure.
+// Compile translates domain routes into the strongly-typed CaddyConfig structure for one revision.
 // Each listen port becomes its own Caddy server so a route only answers on the ports it asked for.
-func (c *Compiler) Compile(routes []domain.CaddyRoute) (*CaddyConfig, error) {
+func (c *Compiler) Compile(routes []domain.CaddyRoute, revision int64) (*CaddyConfig, error) {
 	byPort := make(map[string]*portRoutes)
 
 	for _, r := range routes {
@@ -81,11 +99,13 @@ func (c *Compiler) Compile(routes []domain.CaddyRoute) (*CaddyConfig, error) {
 		}
 		servers["srv_"+strings.TrimPrefix(port, ":")] = srv
 	}
+	servers["health"] = healthServer()
 
 	cfg := &CaddyConfig{
 		Admin: AdminConfig{
-			Listen:        c.adminListen,
+			Listen:        adminListen,
 			EnforceOrigin: false,
+			Config:        c.loadConfig(revision),
 		},
 		Apps: AppsConfig{
 			HTTP: HTTPApp{
@@ -95,6 +115,36 @@ func (c *Compiler) Compile(routes []domain.CaddyRoute) (*CaddyConfig, error) {
 	}
 
 	return cfg, nil
+}
+
+func (c *Compiler) loadConfig(revision int64) *AdminLoadConfig {
+	return &AdminLoadConfig{
+		Load: HTTPLoader{
+			Module: "http",
+			URL:    c.dataPlane.ConfigURL,
+			Header: map[string][]string{
+				// Caddy fills {env.*} in when it sends the request, so the token never lands in the config.
+				"Authorization": {"Bearer {env.DATAPLANE_TOKEN}"},
+				PodNameHeader:   {"{env.POD_NAME}"},
+				RevisionHeader:  {strconv.FormatInt(revision, 10)},
+			},
+			Timeout: c.dataPlane.PollInterval.String(),
+		},
+		LoadDelay: c.dataPlane.PollInterval.String(),
+	}
+}
+
+// healthServer answers on domain.HealthPort only once a real config is loaded. The bootstrap
+// config has no such server, so Kubernetes keeps a fresh pod out of traffic until it has fetched one.
+func healthServer() Server {
+	return Server{
+		Listen: []string{domain.HealthPort},
+		Routes: []Route{{
+			Match:  []MatchRule{{Path: []string{"/healthz"}}},
+			Handle: []interface{}{StaticResponseHandler{Handler: "static_response", StatusCode: 200, Body: "ok"}},
+		}},
+		AutomaticHTTPS: &AutomaticHTTPS{Disable: true},
+	}
 }
 
 func compileWAF(w domain.WAFPolicy) *WAFHandler {
@@ -148,9 +198,9 @@ func compileReverseProxy(pool domain.UpstreamPool) ReverseProxyHandler {
 	}
 }
 
-// CompileJSON produces formatted JSON string for /load endpoint.
-func (c *Compiler) CompileJSON(routes []domain.CaddyRoute) ([]byte, error) {
-	cfg, err := c.Compile(routes)
+// CompileJSON produces the JSON config for one revision.
+func (c *Compiler) CompileJSON(routes []domain.CaddyRoute, revision int64) ([]byte, error) {
+	cfg, err := c.Compile(routes, revision)
 	if err != nil {
 		return nil, err
 	}

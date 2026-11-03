@@ -12,9 +12,9 @@ import (
 
 // Config holds runtime configuration for the control plane.
 type Config struct {
-	Server  ServerConfig
-	Storage StorageConfig
-	Caddy   CaddyConfig
+	Server    ServerConfig
+	Storage   StorageConfig
+	DataPlane DataPlaneConfig
 }
 
 type ServerConfig struct {
@@ -33,13 +33,11 @@ type StorageConfig struct {
 	DatabaseURL string
 }
 
-type CaddyConfig struct {
-	AdminURL string // where the controller reaches the Caddy admin API
-	// AdminListen is the admin address written into every pushed config. It must stay
-	// reachable from the controller, or the next push locks the controller out.
-	AdminListen    string
-	Timeout        time.Duration
-	ResyncInterval time.Duration // how often to check Caddy for drift and re-push
+// DataPlaneConfig controls how Caddy pods fetch their config from the controller.
+type DataPlaneConfig struct {
+	ConfigURL    string        // URL the pods call, written into every config
+	Token        string        // shared secret the pods send; required
+	PollInterval time.Duration // how often each pod asks for a new config
 }
 
 func Load() (*Config, error) {
@@ -60,14 +58,16 @@ func Load() (*Config, error) {
 		Storage: StorageConfig{
 			DatabaseURL: getEnv("DATABASE_URL", ""),
 		},
-		Caddy: CaddyConfig{
-			AdminURL:       getEnv("CADDY_ADMIN_URL", "http://127.0.0.1:2019"),
-			AdminListen:    getEnv("CADDY_ADMIN_LISTEN", "0.0.0.0:2019"),
-			Timeout:        getEnvAsDuration("CADDY_TIMEOUT", 10*time.Second),
-			ResyncInterval: getEnvAsDuration("CADDY_RESYNC_INTERVAL", 30*time.Second),
+		DataPlane: DataPlaneConfig{
+			ConfigURL:    getEnv("DATAPLANE_CONFIG_URL", "http://lb-controller:8080/api/v1/dataplane/config"),
+			Token:        getEnv("DATAPLANE_TOKEN", ""),
+			PollInterval: getEnvAsDuration("DATAPLANE_POLL_INTERVAL", 5*time.Second),
 		},
 	}
 
+	if cfg.DataPlane.Token == "" {
+		return nil, fmt.Errorf("DATAPLANE_TOKEN is required: Caddy pods send it to fetch their config")
+	}
 	return cfg, nil
 }
 

@@ -10,11 +10,12 @@ import (
 )
 
 type RouterDependencies struct {
-	RouteHandler  *CaddyHandler
-	HealthHandler *HealthHandler
-	Config        *config.Config
-	OpenAPISpec   []byte
-	UI            fs.FS // dashboard files; nil disables the dashboard
+	RouteHandler     *CaddyHandler
+	DataPlaneHandler *DataPlaneHandler
+	HealthHandler    *HealthHandler
+	Config           *config.Config
+	OpenAPISpec      []byte
+	UI               fs.FS // dashboard files; nil disables the dashboard
 }
 
 func NewRouter(deps RouterDependencies) http.Handler {
@@ -35,7 +36,6 @@ func NewRouter(deps RouterDependencies) http.Handler {
 		mux.HandleFunc("GET /api/v1/routes/{id}", deps.RouteHandler.GetRoute)
 		mux.HandleFunc("DELETE /api/v1/routes/{id}", deps.RouteHandler.DeleteRoute)
 		mux.HandleFunc("GET /api/v1/routes/preview", deps.RouteHandler.Preview)
-		mux.HandleFunc("POST /api/v1/routes/sync", deps.RouteHandler.Sync)
 		mux.HandleFunc("GET /api/v1/revisions", deps.RouteHandler.ListRevisions)
 
 		// Legacy aliases for backward compatibility
@@ -46,7 +46,12 @@ func NewRouter(deps RouterDependencies) http.Handler {
 		mux.HandleFunc("GET /api/v1/caddy/routes/{id}", deps.RouteHandler.GetRoute)
 		mux.HandleFunc("DELETE /api/v1/caddy/routes/{id}", deps.RouteHandler.DeleteRoute)
 		mux.HandleFunc("GET /api/v1/caddy/preview", deps.RouteHandler.Preview)
-		mux.HandleFunc("POST /api/v1/caddy/sync", deps.RouteHandler.Sync)
+	}
+
+	// Data plane: Caddy pods fetch their config here.
+	if deps.DataPlaneHandler != nil {
+		mux.HandleFunc("GET /api/v1/dataplane/config", deps.DataPlaneHandler.Config)
+		mux.HandleFunc("GET /api/v1/dataplane/pods", deps.DataPlaneHandler.Pods)
 	}
 
 	// OpenAPI Spec & Documentation

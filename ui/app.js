@@ -1,7 +1,7 @@
 /* ============================================================
    LB Control Plane — Dashboard JavaScript
    Talks to: GET/POST/DELETE /api/v1/routes, /healthz, /readyz,
-             /metrics, /api/v1/routes/preview, /api/v1/routes/sync
+             /metrics, /api/v1/routes/preview, /api/v1/dataplane/pods
    ============================================================ */
 
 'use strict';
@@ -341,7 +341,7 @@ async function deleteRoute(id, name) {
   try {
     const res = await apiFetch('/api/v1/routes/' + id, { method: 'DELETE' });
     if (res.ok || res.status === 204) {
-      toast('success', `Route "${name}" deleted. Caddy reloaded.`);
+      toast('success', `Route "${name}" deleted. Pods pick it up within a few seconds.`);
       loadRoutes();
     } else {
       const err = await res.json().catch(() => ({}));
@@ -352,22 +352,33 @@ async function deleteRoute(id, name) {
   }
 }
 
-// ===== SYNC CADDY =====
-async function syncCaddy() {
+// ===== POD STATUS =====
+// Caddy pods pull their config every few seconds; this shows how far a change has rolled out.
+async function checkPods() {
   const btn = document.getElementById('sync-btn');
   if (btn) btn.classList.add('syncing');
-  toast('info', 'Syncing all routes to Caddy VM...');
 
   try {
-    const res = await apiFetch('/api/v1/routes/sync', { method: 'POST' });
-    if (res.ok) {
-      toast('success', 'Caddy re-synced successfully! ✓');
-    } else {
+    const res = await apiFetch('/api/v1/dataplane/pods');
+    if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      toast('error', `Sync failed: ${err.detail || err.message || 'Caddy Admin API error'}`);
+      toast('error', `Pod status failed: ${err.detail || res.status}`);
+      return;
+    }
+    const data = await res.json();
+    if (data.total === 0) {
+      toast('info', `Rev ${data.current_revision} published · no pods have checked in yet`);
+      return;
+    }
+    const stale = data.pods.filter(p => p.state === 'stale').map(p => p.name);
+    const summary = `Rev ${data.current_revision} · ${data.updated}/${data.total} pods updated`;
+    if (stale.length > 0) {
+      toast('error', `${summary} · stale: ${stale.join(', ')}`);
+    } else {
+      toast(data.updated === data.total ? 'success' : 'info', summary);
     }
   } catch (e) {
-    toast('error', 'Sync failed: ' + e.message);
+    toast('error', 'Pod status failed: ' + e.message);
   } finally {
     if (btn) btn.classList.remove('syncing');
   }
@@ -382,7 +393,7 @@ async function quickPatchWAF(id, mode) {
       body: JSON.stringify({ waf: { engine_mode: mode } }),
     });
     if (res.ok) {
-      toast('success', `WAF set to ${mode} & Caddy reloaded! ✓`);
+      toast('success', `WAF set to ${mode}. Pods pick it up within a few seconds ✓`);
       loadRoutes();
     } else {
       const err = await res.json().catch(() => ({}));
@@ -677,7 +688,7 @@ async function submitRoute(e) {
     });
 
     if (res.ok || res.status === 200 || res.status === 201) {
-      toast('success', `Route "${name}" ${isEditing ? 'updated' : 'deployed'} and Caddy reloaded! ✓`);
+      toast('success', `Route "${name}" ${isEditing ? 'updated' : 'deployed'}. Pods pick it up within a few seconds ✓`);
       closeCreateRouteModal();
       document.getElementById('create-route-form').reset();
       document.getElementById('targets-list').innerHTML = '';
@@ -688,7 +699,7 @@ async function submitRoute(e) {
       const err = await res.json().catch(() => ({}));
       const msg = err.detail || err.message || err.error || ('HTTP ' + res.status);
       toast('error', `${isEditing ? 'Update' : 'Deploy'} failed: ${msg}`);
-      if (res.status === 422 || res.status === 502) showAlert('Caddy did not apply the config, so nothing was changed. Error: ' + msg);
+      if (res.status === 422) showAlert('The config would not load in Caddy, so nothing was changed. Error: ' + msg);
     }
   } catch (e) {
     toast('error', 'Request failed: ' + e.message);
