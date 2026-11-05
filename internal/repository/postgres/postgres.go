@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -50,8 +51,9 @@ func NewRepository(ctx context.Context, databaseURL string) (*Repository, error)
 	}
 
 	repo := &Repository{pool: pool}
-	if err := repo.migrate(ctx); err != nil {
-		return nil, fmt.Errorf("failed to auto-migrate database tables: %w", err)
+	if err := repo.checkSchema(ctx); err != nil {
+		pool.Close()
+		return nil, err
 	}
 
 	return repo, nil
@@ -67,16 +69,27 @@ func (r *Repository) Ping(ctx context.Context) error {
 	return r.pool.Ping(ctx)
 }
 
-// migrate applies every embedded up migration; they are all idempotent.
-func (r *Repository) migrate(ctx context.Context) error {
-	scripts, err := migrations.Up()
+// checkSchema fails unless cmd/migrate has brought the database to the version this build needs.
+// The server never migrates by itself.
+func (r *Repository) checkSchema(ctx context.Context) error {
+	want, err := migrations.Latest()
 	if err != nil {
 		return err
 	}
-	for _, sql := range scripts {
-		if _, err := r.pool.Exec(ctx, sql); err != nil {
-			return err
-		}
+
+	var version int64
+	var dirty bool
+	err = r.pool.QueryRow(ctx, `SELECT version, dirty FROM schema_migrations LIMIT 1`).Scan(&version, &dirty)
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.As(err, &pgErr) && pgErr.Code == "42P01", errors.Is(err, pgx.ErrNoRows): // 42P01: undefined_table
+		return fmt.Errorf("database has no schema version: run `migrate up` first")
+	case err != nil:
+		return fmt.Errorf("failed to read schema version: %w", err)
+	case dirty:
+		return fmt.Errorf("schema version %d is dirty (a migration failed part-way): fix it by hand, then run `migrate force %d`", version, version)
+	case version < int64(want):
+		return fmt.Errorf("database schema is at version %d but this build needs %d: run `migrate up`", version, want)
 	}
 	return nil
 }

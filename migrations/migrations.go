@@ -1,30 +1,34 @@
+// Package migrations holds the versioned SQL schema migrations. They are embedded in the
+// binaries and applied by cmd/migrate; the server only checks the schema version.
 package migrations
 
 import (
 	"embed"
+	"fmt"
 	"io/fs"
-	"sort"
+	"strconv"
+	"strings"
 )
 
-//go:embed *.up.sql
-var upFS embed.FS
+// FS holds every NNNNNN_name.up.sql and NNNNNN_name.down.sql file.
+//
+//go:embed *.sql
+var FS embed.FS
 
-// Up returns every up migration in version order. Each one is idempotent,
-// so the full list is safe to run on every startup.
-func Up() ([]string, error) {
-	names, err := fs.Glob(upFS, "*.up.sql")
+// Latest returns the highest migration version: the schema version this build needs.
+func Latest() (uint, error) {
+	names, err := fs.Glob(FS, "*.up.sql")
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	sort.Strings(names)
-
-	scripts := make([]string, 0, len(names))
+	var latest uint
 	for _, name := range names {
-		b, err := upFS.ReadFile(name)
+		prefix, _, _ := strings.Cut(name, "_")
+		v, err := strconv.ParseUint(prefix, 10, 32)
 		if err != nil {
-			return nil, err
+			return 0, fmt.Errorf("migration %s: version prefix is not a number", name)
 		}
-		scripts = append(scripts, string(b))
+		latest = max(latest, uint(v))
 	}
-	return scripts, nil
+	return latest, nil
 }

@@ -34,7 +34,7 @@ An industrial-grade, production-ready Control Plane for orchestrating Layer 7 Lo
 - **Pull-Based Rollout**: Pods fetch the newest revision every `DATAPLANE_POLL_INTERVAL` (default 5s). New and restarted pods configure themselves; Caddy reloads in memory without dropping connections, and skips the reload when nothing changed.
 - **Survives Controller Outages**: Each pod saves its last good config and starts from it (`caddy run --resume`), so traffic keeps flowing while the controller or database is down.
 - **Rollout Visibility**: `GET /api/v1/dataplane/pods` shows which revision each pod runs and flags pods that stopped fetching.
-- **Neon Cloud Persistence**: Database schema auto-migrates via versioned SQL files on startup.
+- **Neon Cloud Persistence**: Versioned SQL migrations are applied by a separate `migrate` command; the server refuses to start on an outdated schema.
 - **Interactive Documentation**: Swagger UI at `/docs`, with raw OpenAPI 3.0 specification at `/openapi.yaml`.
 
 ---
@@ -94,19 +94,28 @@ Copy `.env.example` to `.env` and fill in your values:
 cp .env.example .env
 ```
 
-### 2. Run Locally
+### 2. Migrate the Database
+```bash
+make migrate                    # apply pending migrations (go run ./cmd/migrate up)
+make migrate ARGS=version       # show the schema version
+make migrate ARGS="down 1"      # roll back the last migration
+```
+
+The server does not migrate by itself; it checks the schema version at startup and exits if it is behind. Run migrations once per release, before the server rolls out (in Kubernetes, a Job running `/lb-migrate up` from the same image). On Neon, point `DATABASE_URL` at the direct host (without `-pooler`) when migrating: the command holds a session lock so two runs cannot overlap, and the pooler cannot keep one.
+
+### 3. Run Locally
 ```bash
 go run ./cmd/server
 ```
 
 Open `http://localhost:8080/docs` to interact with the API via Swagger UI.
 
-### 3. Run Tests
+### 4. Run Tests
 ```bash
 go test ./...
 ```
 
 The Postgres integration test writes rows, so it only runs when `TEST_DATABASE_URL` points at a throwaway database. It never reads `DATABASE_URL`.
 
-### 4. Data-Plane Token
+### 5. Data-Plane Token
 Caddy pods authenticate with `DATAPLANE_TOKEN` when fetching config. Set the same value in the controller and in the pods' Secret. The Caddy admin API (2019) only listens on localhost inside each pod, so it never needs a firewall opening.
