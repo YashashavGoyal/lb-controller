@@ -1,4 +1,4 @@
-package usecase
+package service
 
 import (
 	"fmt"
@@ -82,25 +82,42 @@ func (t *podTracker) list(currentRevision int64) []PodStatus {
 	return out
 }
 
-// DataPlaneConfig records that a pod asked for config and returns the newest revision.
+// DataPlaneService serves the published config to Caddy pods and tracks their rollout state.
+type DataPlaneService struct {
+	revisions RevisionSource
+	pods      *podTracker
+}
+
+// NewDataPlaneService builds the service. pollInterval is how often pods fetch config;
+// it decides when a pod counts as stale.
+func NewDataPlaneService(revisions RevisionSource, pollInterval time.Duration) *DataPlaneService {
+	return &DataPlaneService{revisions: revisions, pods: newPodTracker(pollInterval)}
+}
+
+// Config records that a pod asked for config and returns the newest revision.
 // runningRevision is the revision the pod reports it is running (0 for the bootstrap config).
-func (s *CaddyService) DataPlaneConfig(podName string, runningRevision int64, remoteAddr string) (*domain.ConfigRevision, error) {
+func (s *DataPlaneService) Config(podName string, runningRevision int64, remoteAddr string) (*domain.ConfigRevision, error) {
 	if podName == "" {
 		podName = remoteAddr
 	}
 	s.pods.seen(podName, runningRevision, remoteAddr)
 
-	rev := s.current.Load()
+	rev := s.revisions.CurrentRevision()
 	if rev == nil {
 		return nil, fmt.Errorf("%w: no config has been published yet", domain.ErrNotFound)
 	}
 	return rev, nil
 }
 
+// CurrentRevision returns the newest published revision, or nil before the first one.
+func (s *DataPlaneService) CurrentRevision() *domain.ConfigRevision {
+	return s.revisions.CurrentRevision()
+}
+
 // Pods returns every pod seen in the last hour with its rollout state.
-func (s *CaddyService) Pods() []PodStatus {
+func (s *DataPlaneService) Pods() []PodStatus {
 	var current int64
-	if rev := s.current.Load(); rev != nil {
+	if rev := s.revisions.CurrentRevision(); rev != nil {
 		current = rev.RevisionNumber
 	}
 	return s.pods.list(current)

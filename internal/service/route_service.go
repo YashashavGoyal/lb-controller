@@ -1,4 +1,4 @@
-package usecase
+package service
 
 import (
 	"bytes"
@@ -15,69 +15,20 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/internal/domain"
+	"github.com/lb/control-plane/internal/repository"
 )
 
 // applyTimeout bounds one change end to end. Once a change starts it runs to completion even if
 // the API client disconnects, so a change is either fully published or not at all.
 const applyTimeout = 30 * time.Second
 
-type CaddyRepository interface {
-	WithTx(ctx context.Context, fn func(ctx context.Context) error) error
-	SaveRoute(ctx context.Context, route *domain.CaddyRoute) error
-	GetRouteByID(ctx context.Context, id string) (*domain.CaddyRoute, error)
-	ListActiveRoutes(ctx context.Context) ([]domain.CaddyRoute, error)
-	DeleteRoute(ctx context.Context, id string) error
-	NextRevisionNumber(ctx context.Context) (int64, error)
-	SaveRevision(ctx context.Context, rev *domain.ConfigRevision) error
-	LatestRevision(ctx context.Context) (*domain.ConfigRevision, error)
-	ListRevisions(ctx context.Context, limit int) ([]domain.ConfigRevision, error)
-	Ping(ctx context.Context) error
-}
-
-// ConfigValidator checks a compiled config the way a data-plane pod would load it.
-type ConfigValidator interface {
-	Validate(cfgJSON []byte) error
-}
-
-type CreateRouteRequest struct {
-	Name            string                  `json:"name"`
-	Domains         []string                `json:"domains"`
-	ListenPorts     []string                `json:"listen_ports,omitempty"`
-	SelectionPolicy string                  `json:"selection_policy"` // see domain.SelectionPolicies
-	Targets         []domain.UpstreamTarget `json:"targets"`
-	WAF             WAFConfigRequest        `json:"waf"`
-}
-
-type WAFConfigRequest struct {
-	EngineMode       domain.WAFEngineMode `json:"engine_mode"`          // "On", "DetectionOnly", "Off"
-	EnableCRS        *bool                `json:"enable_crs,omitempty"` // OWASP CRS toggle, defaults to true
-	CustomDirectives string               `json:"custom_directives"`    // Raw SecLang rules
-}
-
-// PatchRouteRequest changes only the fields that are present. An empty "domains" list
-// turns the route into a catch-all.
-type PatchRouteRequest struct {
-	Name            *string                  `json:"name,omitempty"`
-	Domains         *[]string                `json:"domains,omitempty"`
-	ListenPorts     *[]string                `json:"listen_ports,omitempty"`
-	SelectionPolicy *string                  `json:"selection_policy,omitempty"`
-	Targets         *[]domain.UpstreamTarget `json:"targets,omitempty"`
-	WAF             *WAFPatchRequest         `json:"waf,omitempty"`
-}
-
-type WAFPatchRequest struct {
-	EngineMode       *domain.WAFEngineMode `json:"engine_mode,omitempty"`
-	EnableCRS        *bool                 `json:"enable_crs,omitempty"`
-	CustomDirectives *string               `json:"custom_directives,omitempty"`
-}
-
-type CaddyService struct {
-	repo      CaddyRepository
-	compiler  *caddy.Compiler
+// RouteService owns the route lifecycle: every change is validated, compiled into a new
+// config revision and published atomically with the data it was compiled from.
+type RouteService struct {
+	repo      repository.Repository
+	compiler  ConfigCompiler
 	validator ConfigValidator
-	pods      *podTracker
 
 	// mu serializes every change, so each revision is compiled from the latest state.
 	// This assumes a single controller replica.
@@ -87,20 +38,17 @@ type CaddyService struct {
 	current atomic.Pointer[domain.ConfigRevision]
 }
 
-// NewCaddyService builds the service. pollInterval is how often pods fetch config;
-// it decides when a pod counts as stale.
-func NewCaddyService(repo CaddyRepository, compiler *caddy.Compiler, validator ConfigValidator, pollInterval time.Duration) *CaddyService {
-	return &CaddyService{
+func NewRouteService(repo repository.Repository, compiler ConfigCompiler, validator ConfigValidator) *RouteService {
+	return &RouteService{
 		repo:      repo,
 		compiler:  compiler,
 		validator: validator,
-		pods:      newPodTracker(pollInterval),
 	}
 }
 
 // CreateRoute validates and saves a route and publishes the new config revision.
 // Nothing is saved if the resulting config would not load in Caddy.
-func (s *CaddyService) CreateRoute(ctx context.Context, req CreateRouteRequest) (*domain.CaddyRoute, error) {
+func (s *RouteService) CreateRoute(ctx context.Context, req CreateRouteRequest) (*domain.CaddyRoute, error) {
 	route, err := buildRoute(generateID("route"), req, nil)
 	if err != nil {
 		return nil, err
@@ -118,12 +66,12 @@ func (s *CaddyService) CreateRoute(ctx context.Context, req CreateRouteRequest) 
 }
 
 // UpdateRoute replaces an existing route. If the resulting config would not load, nothing changes.
-func (s *CaddyService) UpdateRoute(ctx context.Context, id string, req CreateRouteRequest) (*domain.CaddyRoute, error) {
+func (s *RouteService) UpdateRoute(ctx context.Context, id string, req CreateRouteRequest) (*domain.CaddyRoute, error) {
 	return s.replaceRoute(ctx, "update", id, func(*domain.CaddyRoute) CreateRouteRequest { return req })
 }
 
 // PatchRoute changes only the fields present in req, merging with the stored route.
-func (s *CaddyService) PatchRoute(ctx context.Context, id string, req PatchRouteRequest) (*domain.CaddyRoute, error) {
+func (s *RouteService) PatchRoute(ctx context.Context, id string, req PatchRouteRequest) (*domain.CaddyRoute, error) {
 	return s.replaceRoute(ctx, "patch", id, func(existing *domain.CaddyRoute) CreateRouteRequest {
 		return mergePatch(existing, req)
 	})
@@ -131,7 +79,7 @@ func (s *CaddyService) PatchRoute(ctx context.Context, id string, req PatchRoute
 
 // replaceRoute reads the stored route and writes its replacement in the same transaction,
 // so concurrent updates cannot overwrite each other with stale data.
-func (s *CaddyService) replaceRoute(ctx context.Context, trigger, id string, next func(existing *domain.CaddyRoute) CreateRouteRequest) (*domain.CaddyRoute, error) {
+func (s *RouteService) replaceRoute(ctx context.Context, trigger, id string, next func(existing *domain.CaddyRoute) CreateRouteRequest) (*domain.CaddyRoute, error) {
 	var updated *domain.CaddyRoute
 	err := s.apply(ctx, trigger, id, func(ctx context.Context) error {
 		existing, err := s.repo.GetRouteByID(ctx, id)
@@ -197,17 +145,17 @@ func mergePatch(existing *domain.CaddyRoute, req PatchRouteRequest) CreateRouteR
 }
 
 // GetRoute returns a single route by ID.
-func (s *CaddyService) GetRoute(ctx context.Context, id string) (*domain.CaddyRoute, error) {
+func (s *RouteService) GetRoute(ctx context.Context, id string) (*domain.CaddyRoute, error) {
 	return s.repo.GetRouteByID(ctx, id)
 }
 
 // ListRoutes returns all active configured routes.
-func (s *CaddyService) ListRoutes(ctx context.Context) ([]domain.CaddyRoute, error) {
+func (s *RouteService) ListRoutes(ctx context.Context) ([]domain.CaddyRoute, error) {
 	return s.repo.ListActiveRoutes(ctx)
 }
 
 // DeleteRoute removes a route and publishes the new config revision.
-func (s *CaddyService) DeleteRoute(ctx context.Context, id string) error {
+func (s *RouteService) DeleteRoute(ctx context.Context, id string) error {
 	err := s.apply(ctx, "delete", "", func(ctx context.Context) error {
 		return s.repo.DeleteRoute(ctx, id)
 	})
@@ -219,7 +167,7 @@ func (s *CaddyService) DeleteRoute(ctx context.Context, id string) error {
 }
 
 // ListRevisions returns recent published revisions, newest first.
-func (s *CaddyService) ListRevisions(ctx context.Context, limit int) ([]domain.ConfigRevision, error) {
+func (s *RouteService) ListRevisions(ctx context.Context, limit int) ([]domain.ConfigRevision, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -227,7 +175,7 @@ func (s *CaddyService) ListRevisions(ctx context.Context, limit int) ([]domain.C
 }
 
 // PreviewCaddyConfig returns the config pods should be running: the newest published revision.
-func (s *CaddyService) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
+func (s *RouteService) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
 	if rev := s.current.Load(); rev != nil {
 		return []byte(rev.CompiledJSON), nil
 	}
@@ -236,7 +184,7 @@ func (s *CaddyService) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
 
 // Init loads the newest published revision at startup. If none exists, or the stored routes
 // now compile differently (for example after a controller upgrade), it publishes a fresh one.
-func (s *CaddyService) Init(ctx context.Context) error {
+func (s *RouteService) Init(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, applyTimeout)
 	defer cancel()
 
@@ -283,22 +231,14 @@ func (s *CaddyService) Init(ctx context.Context) error {
 }
 
 // CurrentRevision returns the newest published revision, or nil before the first one.
-func (s *CaddyService) CurrentRevision() *domain.ConfigRevision {
+func (s *RouteService) CurrentRevision() *domain.ConfigRevision {
 	return s.current.Load()
-}
-
-// Ready reports whether the database is reachable.
-func (s *CaddyService) Ready(ctx context.Context) error {
-	if err := s.repo.Ping(ctx); err != nil {
-		return fmt.Errorf("database: %w", err)
-	}
-	return nil
 }
 
 // apply runs mutate, compiles the resulting state, validates it and saves it as a new
 // revision, all in one database transaction. Pods only ever see committed, valid revisions.
 // routeID names the route being written, for the duplicate-host check ("" for deletes).
-func (s *CaddyService) apply(ctx context.Context, trigger, routeID string, mutate func(ctx context.Context) error) error {
+func (s *RouteService) apply(ctx context.Context, trigger, routeID string, mutate func(ctx context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
 	defer cancel()
 
@@ -330,7 +270,7 @@ func (s *CaddyService) apply(ctx context.Context, trigger, routeID string, mutat
 }
 
 // publish compiles routes into the next revision, validates it and saves it inside txCtx.
-func (s *CaddyService) publish(txCtx context.Context, trigger string, routes []domain.CaddyRoute) (*domain.ConfigRevision, error) {
+func (s *RouteService) publish(txCtx context.Context, trigger string, routes []domain.CaddyRoute) (*domain.ConfigRevision, error) {
 	number, err := s.repo.NextRevisionNumber(txCtx)
 	if err != nil {
 		return nil, err

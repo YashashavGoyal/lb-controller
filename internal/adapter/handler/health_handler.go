@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/lb/control-plane/internal/domain"
-	"github.com/lb/control-plane/internal/usecase"
+	"github.com/lb/control-plane/internal/service"
 )
 
 const readinessTimeout = 3 * time.Second
@@ -24,7 +24,7 @@ var (
 type ReadinessChecker interface {
 	Ready(ctx context.Context) error
 	CurrentRevision() *domain.ConfigRevision
-	Pods() []usecase.PodStatus
+	Pods() []service.PodStatus
 }
 
 type HealthHandler struct {
@@ -90,13 +90,13 @@ func (h *HealthHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "lb_control_plane_requests_total %d\n\n", atomic.LoadUint64(&requestCount))
 
 	if h.checker != nil {
-		states := map[string]int{usecase.PodCurrent: 0, usecase.PodUpdating: 0, usecase.PodStale: 0}
+		states := map[string]int{service.PodCurrent: 0, service.PodUpdating: 0, service.PodStale: 0}
 		for _, p := range h.checker.Pods() {
 			states[p.State]++
 		}
 		fmt.Fprintf(w, "# HELP lb_control_plane_dataplane_pods Data-plane pods by rollout state\n")
 		fmt.Fprintf(w, "# TYPE lb_control_plane_dataplane_pods gauge\n")
-		for _, state := range []string{usecase.PodCurrent, usecase.PodUpdating, usecase.PodStale} {
+		for _, state := range []string{service.PodCurrent, service.PodUpdating, service.PodStale} {
 			fmt.Fprintf(w, "lb_control_plane_dataplane_pods{state=%q} %d\n", state, states[state])
 		}
 		fmt.Fprintf(w, "\n")

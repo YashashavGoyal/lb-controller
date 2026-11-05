@@ -15,7 +15,7 @@ import (
 	"github.com/lb/control-plane/internal/adapter/handler"
 	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/internal/repository/postgres"
-	"github.com/lb/control-plane/internal/usecase"
+	"github.com/lb/control-plane/internal/service"
 	"github.com/lb/control-plane/ui"
 )
 
@@ -58,7 +58,9 @@ func main() {
 		ConfigURL:    cfg.DataPlane.ConfigURL,
 		PollInterval: cfg.DataPlane.PollInterval,
 	})
-	routeService := usecase.NewCaddyService(pgRepo, caddyCompiler, caddy.NewValidator(), cfg.DataPlane.PollInterval)
+	routeService := service.NewRouteService(pgRepo, caddyCompiler, caddy.NewValidator())
+	dataPlaneService := service.NewDataPlaneService(routeService, cfg.DataPlane.PollInterval)
+	healthService := service.NewHealthService(pgRepo, dataPlaneService)
 
 	// Serve the newest published revision; publish a fresh one if the routes now compile differently.
 	// On failure, keep running so the bad route can be fixed through the API.
@@ -67,8 +69,8 @@ func main() {
 	}
 
 	routeHandler := handler.NewCaddyHandler(routeService)
-	dataPlaneHandler := handler.NewDataPlaneHandler(routeService, cfg.DataPlane.Token)
-	healthHandler := handler.NewHealthHandler(routeService)
+	dataPlaneHandler := handler.NewDataPlaneHandler(dataPlaneService, cfg.DataPlane.Token)
+	healthHandler := handler.NewHealthHandler(healthService)
 
 	// 5. Build Router with Middlewares
 	router := handler.NewRouter(handler.RouterDependencies{

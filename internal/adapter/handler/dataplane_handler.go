@@ -10,17 +10,17 @@ import (
 
 	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/internal/domain"
-	"github.com/lb/control-plane/internal/usecase"
+	"github.com/lb/control-plane/internal/service"
 )
 
 // DataPlaneHandler serves config to the Caddy pods. It is separate from the user-facing
 // API and has its own token, because the config will carry TLS private keys.
 type DataPlaneHandler struct {
-	service *usecase.CaddyService
+	service *service.DataPlaneService
 	token   string
 }
 
-func NewDataPlaneHandler(service *usecase.CaddyService, token string) *DataPlaneHandler {
+func NewDataPlaneHandler(service *service.DataPlaneService, token string) *DataPlaneHandler {
 	return &DataPlaneHandler{service: service, token: token}
 }
 
@@ -33,7 +33,7 @@ func (h *DataPlaneHandler) Config(w http.ResponseWriter, r *http.Request) {
 	}
 
 	running, _ := strconv.ParseInt(r.Header.Get(caddy.RevisionHeader), 10, 64)
-	rev, err := h.service.DataPlaneConfig(r.Header.Get(caddy.PodNameHeader), running, r.RemoteAddr)
+	rev, err := h.service.Config(r.Header.Get(caddy.PodNameHeader), running, r.RemoteAddr)
 	if errors.Is(err, domain.ErrNotFound) {
 		// Caddy treats this as a failed fetch and retries next interval, keeping its current config.
 		ErrorJSON(w, r, http.StatusServiceUnavailable, "No Config Published", err.Error(), nil)
@@ -65,7 +65,7 @@ func (h *DataPlaneHandler) Pods(w http.ResponseWriter, r *http.Request) {
 	}
 	updated := 0
 	for _, p := range pods {
-		if p.State == usecase.PodCurrent {
+		if p.State == service.PodCurrent {
 			updated++
 		}
 	}

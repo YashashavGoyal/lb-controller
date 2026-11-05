@@ -8,22 +8,22 @@ import (
 	"strconv"
 
 	"github.com/lb/control-plane/internal/domain"
-	"github.com/lb/control-plane/internal/usecase"
+	"github.com/lb/control-plane/internal/service"
 )
 
 const maxBodyBytes = 1 << 20
 
 type CaddyHandler struct {
-	service *usecase.CaddyService
+	service *service.RouteService
 }
 
-func NewCaddyHandler(service *usecase.CaddyService) *CaddyHandler {
+func NewCaddyHandler(service *service.RouteService) *CaddyHandler {
 	return &CaddyHandler{service: service}
 }
 
 // CreateRoute handles POST /api/v1/routes
 func (h *CaddyHandler) CreateRoute(w http.ResponseWriter, r *http.Request) {
-	var req usecase.CreateRouteRequest
+	var req service.CreateRouteRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
@@ -39,7 +39,7 @@ func (h *CaddyHandler) CreateRoute(w http.ResponseWriter, r *http.Request) {
 
 // UpdateRoute handles PUT /api/v1/routes/{id}
 func (h *CaddyHandler) UpdateRoute(w http.ResponseWriter, r *http.Request) {
-	var req usecase.CreateRouteRequest
+	var req service.CreateRouteRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
@@ -55,7 +55,7 @@ func (h *CaddyHandler) UpdateRoute(w http.ResponseWriter, r *http.Request) {
 
 // PatchRoute handles PATCH /api/v1/routes/{id}
 func (h *CaddyHandler) PatchRoute(w http.ResponseWriter, r *http.Request) {
-	var req usecase.PatchRouteRequest
+	var req service.PatchRouteRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
