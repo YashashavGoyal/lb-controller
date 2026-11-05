@@ -26,6 +26,14 @@ func (r *Repository) SaveRevision(ctx context.Context, rev *domain.ConfigRevisio
 	return err
 }
 
+// LatestRevisionNumber returns the newest published revision number, or 0 if there is none.
+func (r *Repository) LatestRevisionNumber(ctx context.Context) (int64, error) {
+	var n int64
+	err := r.db(ctx).QueryRow(ctx, `SELECT COALESCE(MAX(revision_number), 0) FROM config_revisions WHERE caddy_status = $1`,
+		domain.RevisionPublished).Scan(&n)
+	return n, err
+}
+
 // LatestRevision returns the newest published revision, including its config.
 // Rows from the old push model (APPLIED/REJECTED) are ignored: their configs cannot poll.
 func (r *Repository) LatestRevision(ctx context.Context) (*domain.ConfigRevision, error) {

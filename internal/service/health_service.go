@@ -26,12 +26,12 @@ func (s *HealthService) Ready(ctx context.Context) error {
 	return nil
 }
 
-// CurrentRevision returns the newest published revision, or nil before the first one.
+// CurrentRevision returns the newest revision this instance has in memory, or nil before the first one.
 func (s *HealthService) CurrentRevision() *domain.ConfigRevision {
-	return s.dataPlane.CurrentRevision()
+	return s.dataPlane.revisions.CurrentRevision()
 }
 
 // Pods returns the data-plane pods with their rollout state.
-func (s *HealthService) Pods() []PodStatus {
-	return s.dataPlane.Pods()
+func (s *HealthService) Pods(ctx context.Context) ([]PodStatus, error) {
+	return s.dataPlane.Pods(ctx)
 }

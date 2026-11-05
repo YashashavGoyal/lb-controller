@@ -1,12 +1,14 @@
 package service
 
 import (
+	"context"
 	"fmt"
-	"sort"
-	"sync"
+	"log/slog"
+	"net"
 	"time"
 
 	"github.com/lb/control-plane/internal/domain"
+	"github.com/lb/control-plane/internal/repository"
 )
 
 // A pod that has not fetched for staleAfterPolls poll intervals is stale: it is down, cut off,
@@ -14,6 +16,9 @@ import (
 const (
 	staleAfterPolls = 3
 	forgetAfter     = time.Hour
+
+	// podSaveTimeout bounds recording a pod's fetch, so a slow database never delays its config.
+	podSaveTimeout = time.Second
 )
 
 // Pod states shown in the API and UI.
@@ -32,77 +37,46 @@ type PodStatus struct {
 	State      string    `json:"state"`
 }
 
-type podTracker struct {
-	mu         sync.Mutex
-	staleAfter time.Duration
-	pods       map[string]PodStatus
-	now        func() time.Time
-}
-
-func newPodTracker(pollInterval time.Duration) *podTracker {
-	if pollInterval <= 0 {
-		pollInterval = 5 * time.Second
-	}
-	return &podTracker{
-		staleAfter: staleAfterPolls * pollInterval,
-		pods:       make(map[string]PodStatus),
-		now:        time.Now,
-	}
-}
-
-func (t *podTracker) seen(name string, revision int64, remoteAddr string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.pods[name] = PodStatus{Name: name, Revision: revision, LastSeen: t.now().UTC(), RemoteAddr: remoteAddr}
-}
-
-func (t *podTracker) list(currentRevision int64) []PodStatus {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	now := t.now()
-	out := make([]PodStatus, 0, len(t.pods))
-	for name, p := range t.pods {
-		age := now.Sub(p.LastSeen)
-		if age > forgetAfter {
-			delete(t.pods, name)
-			continue
-		}
-		switch {
-		case age > t.staleAfter:
-			p.State = PodStale
-		case p.Revision < currentRevision:
-			p.State = PodUpdating
-		default:
-			p.State = PodCurrent
-		}
-		out = append(out, p)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
 // DataPlaneService serves the published config to Caddy pods and tracks their rollout state.
+// Pod status lives in the database, so every controller instance reports the same pods.
 type DataPlaneService struct {
-	revisions RevisionSource
-	pods      *podTracker
+	revisions  RevisionSource
+	pods       repository.PodRepository
+	staleAfter time.Duration
+	now        func() time.Time
 }
 
 // NewDataPlaneService builds the service. pollInterval is how often pods fetch config;
 // it decides when a pod counts as stale.
-func NewDataPlaneService(revisions RevisionSource, pollInterval time.Duration) *DataPlaneService {
-	return &DataPlaneService{revisions: revisions, pods: newPodTracker(pollInterval)}
+func NewDataPlaneService(revisions RevisionSource, pods repository.PodRepository, pollInterval time.Duration) *DataPlaneService {
+	if pollInterval <= 0 {
+		pollInterval = 5 * time.Second
+	}
+	return &DataPlaneService{
+		revisions:  revisions,
+		pods:       pods,
+		staleAfter: staleAfterPolls * pollInterval,
+		now:        time.Now,
+	}
 }
 
-// Config records that a pod asked for config and returns the newest revision.
-// runningRevision is the revision the pod reports it is running (0 for the bootstrap config).
-func (s *DataPlaneService) Config(podName string, runningRevision int64, remoteAddr string) (*domain.ConfigRevision, error) {
+// Config records that a pod asked for config and returns the newest revision, never one older
+// than runningRevision, the revision the pod reports it is running (0 for the bootstrap config).
+func (s *DataPlaneService) Config(ctx context.Context, podName string, runningRevision int64, remoteAddr string) (*domain.ConfigRevision, error) {
 	if podName == "" {
-		podName = remoteAddr
+		podName = hostOnly(remoteAddr)
 	}
-	s.pods.seen(podName, runningRevision, remoteAddr)
+	saveCtx, cancel := context.WithTimeout(ctx, podSaveTimeout)
+	defer cancel()
+	pod := domain.DataPlanePod{Name: podName, Revision: runningRevision, RemoteAddr: remoteAddr, LastSeen: s.now().UTC()}
+	if err := s.pods.SavePod(saveCtx, pod); err != nil {
+		slog.Warn("Could not record pod status", "pod", podName, "error", err)
+	}
 
-	rev := s.revisions.CurrentRevision()
+	rev, err := s.revisions.LatestRevision(ctx, runningRevision)
+	if err != nil {
+		return nil, err
+	}
 	if rev == nil {
 		return nil, fmt.Errorf("%w: no config has been published yet", domain.ErrNotFound)
 	}
@@ -110,15 +84,46 @@ func (s *DataPlaneService) Config(podName string, runningRevision int64, remoteA
 }
 
 // CurrentRevision returns the newest published revision, or nil before the first one.
-func (s *DataPlaneService) CurrentRevision() *domain.ConfigRevision {
-	return s.revisions.CurrentRevision()
+func (s *DataPlaneService) CurrentRevision(ctx context.Context) (*domain.ConfigRevision, error) {
+	return s.revisions.LatestRevision(ctx, 0)
 }
 
 // Pods returns every pod seen in the last hour with its rollout state.
-func (s *DataPlaneService) Pods() []PodStatus {
+func (s *DataPlaneService) Pods(ctx context.Context) ([]PodStatus, error) {
+	now := s.now()
+	if err := s.pods.DeletePodsSeenBefore(ctx, now.Add(-forgetAfter)); err != nil {
+		slog.Warn("Could not forget old pods", "error", err)
+	}
+	stored, err := s.pods.ListPods(ctx, now.Add(-forgetAfter))
+	if err != nil {
+		return nil, err
+	}
+
 	var current int64
-	if rev := s.revisions.CurrentRevision(); rev != nil {
+	if rev, err := s.revisions.LatestRevision(ctx, 0); err == nil && rev != nil {
 		current = rev.RevisionNumber
 	}
-	return s.pods.list(current)
+
+	out := make([]PodStatus, 0, len(stored))
+	for _, p := range stored {
+		st := PodStatus{Name: p.Name, Revision: p.Revision, LastSeen: p.LastSeen.UTC(), RemoteAddr: p.RemoteAddr}
+		switch {
+		case now.Sub(p.LastSeen) > s.staleAfter:
+			st.State = PodStale
+		case p.Revision < current:
+			st.State = PodUpdating
+		default:
+			st.State = PodCurrent
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+// hostOnly drops the port, so a pod without a name keeps one row however many connections it opens.
+func hostOnly(remoteAddr string) string {
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		return host
+	}
+	return remoteAddr
 }

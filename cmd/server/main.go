@@ -61,7 +61,7 @@ func main() {
 		PollInterval: cfg.DataPlane.PollInterval,
 	})
 	routeService := service.NewRouteService(pgRepo, caddyCompiler, caddy.NewValidator())
-	dataPlaneService := service.NewDataPlaneService(routeService, cfg.DataPlane.PollInterval)
+	dataPlaneService := service.NewDataPlaneService(routeService, pgRepo, cfg.DataPlane.PollInterval)
 	healthService := service.NewHealthService(pgRepo, dataPlaneService)
 
 	// Serve the newest published revision; publish a fresh one if the routes now compile differently.

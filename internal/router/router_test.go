@@ -1,6 +1,7 @@
 package router_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,11 +21,13 @@ const testToken = "test-dataplane-token"
 // fakeDataPlane serves one fixed revision.
 type fakeDataPlane struct{}
 
-func (fakeDataPlane) Config(string, int64, string) (*domain.ConfigRevision, error) {
+func (fakeDataPlane) Config(context.Context, string, int64, string) (*domain.ConfigRevision, error) {
 	return &domain.ConfigRevision{RevisionNumber: 7, CompiledJSON: `{"apps":{}}`}, nil
 }
-func (fakeDataPlane) CurrentRevision() *domain.ConfigRevision { return nil }
-func (fakeDataPlane) Pods() []service.PodStatus               { return nil }
+func (fakeDataPlane) CurrentRevision(context.Context) (*domain.ConfigRevision, error) {
+	return nil, nil
+}
+func (fakeDataPlane) Pods(context.Context) ([]service.PodStatus, error) { return nil, nil }
 
 func setupTestServer() http.Handler {
 	cfg := &config.Config{

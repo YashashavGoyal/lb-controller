@@ -1,6 +1,10 @@
 package service
 
-import "github.com/lb/control-plane/internal/domain"
+import (
+	"context"
+
+	"github.com/lb/control-plane/internal/domain"
+)
 
 // ConfigCompiler turns the active routes into a data-plane config document.
 type ConfigCompiler interface {
@@ -14,5 +18,9 @@ type ConfigValidator interface {
 
 // RevisionSource exposes the newest published config revision.
 type RevisionSource interface {
+	// CurrentRevision is the newest revision held in memory.
 	CurrentRevision() *domain.ConfigRevision
+	// LatestRevision also picks up revisions other controller instances published,
+	// and never returns one older than atLeast if the database has it.
+	LatestRevision(ctx context.Context, atLeast int64) (*domain.ConfigRevision, error)
 }
