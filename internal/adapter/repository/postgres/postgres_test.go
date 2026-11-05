@@ -6,16 +6,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/joho/godotenv"
 	"github.com/lb/control-plane/internal/adapter/repository/postgres"
 	"github.com/lb/control-plane/internal/domain"
 )
 
 func TestPostgresRepository_NeonIntegration(t *testing.T) {
-	_ = godotenv.Load("../../../../.env")
-	dbURL := os.Getenv("DATABASE_URL")
+	// Deliberately not DATABASE_URL: this test writes rows and must never touch the real database.
+	dbURL := os.Getenv("TEST_DATABASE_URL")
 	if dbURL == "" {
-		t.Skip("DATABASE_URL not set, skipping Neon live test")
+		t.Skip("TEST_DATABASE_URL not set, skipping live database test")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

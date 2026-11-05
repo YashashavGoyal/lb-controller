@@ -4,13 +4,19 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lb/control-plane/internal/adapter/caddy"
 	"github.com/lb/control-plane/internal/domain"
 )
 
+var testSettings = caddy.DataPlaneSettings{
+	ConfigURL:    "http://lb-controller:8080/api/v1/dataplane/config",
+	PollInterval: 5 * time.Second,
+}
+
 func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
-	compiler := caddy.NewCompiler("0.0.0.0:2019")
+	compiler := caddy.NewCompiler(testSettings)
 
 	routes := []domain.CaddyRoute{
 		{
@@ -36,7 +42,7 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 		},
 	}
 
-	jsonData, err := compiler.CompileJSON(routes)
+	jsonData, err := compiler.CompileJSON(routes, 42)
 	if err != nil {
 		t.Fatalf("compilation failed: %v", err)
 	}
@@ -49,18 +55,42 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 		t.Fatalf("failed to parse compiled JSON: %v", err)
 	}
 
-	// 1. Check Admin listen port
-	if parsed.Admin.Listen != "0.0.0.0:2019" {
-		t.Fatalf("expected admin listen 0.0.0.0:2019, got %s", parsed.Admin.Listen)
+	// 1. Admin API stays inside the pod, and the config tells Caddy to keep pulling
+	if parsed.Admin.Listen != "localhost:2019" {
+		t.Fatalf("expected admin listen localhost:2019, got %s", parsed.Admin.Listen)
+	}
+	load := parsed.Admin.Config
+	if load == nil || load.Load.Module != "http" || load.Load.URL != testSettings.ConfigURL || load.LoadDelay != "5s" {
+		t.Fatalf("expected an http config loader polling every 5s, got %+v", load)
+	}
+	if got := load.Load.Header[caddy.RevisionHeader]; len(got) != 1 || got[0] != "42" {
+		t.Fatalf("expected the config to report its own revision 42, got %v", got)
+	}
+	if got := load.Load.Header["Authorization"]; len(got) != 1 || got[0] != "Bearer {env.DATAPLANE_TOKEN}" {
+		t.Fatalf("expected the token to come from the pod environment, got %v", got)
 	}
 
-	// 2. Check Server routes
-	srv, exists := parsed.Apps.HTTP.Servers["srv0"]
-	if !exists {
-		t.Fatalf("expected server 'srv0'")
+	// 2. Check one server per listen port plus the health server, TLS forced on :443 only
+	if len(parsed.Apps.HTTP.Servers) != 3 {
+		t.Fatalf("expected servers for :80, :443 and health, got %d", len(parsed.Apps.HTTP.Servers))
 	}
-	if len(srv.Routes) != 1 {
-		t.Fatalf("expected 1 route, got %d", len(srv.Routes))
+	if h := parsed.Apps.HTTP.Servers["health"]; len(h.Listen) != 1 || h.Listen[0] != domain.HealthPort {
+		t.Fatalf("expected the health server on %s, got %+v", domain.HealthPort, h)
+	}
+	for _, name := range []string{"srv_80", "srv_443"} {
+		srv, exists := parsed.Apps.HTTP.Servers[name]
+		if !exists {
+			t.Fatalf("expected server %q", name)
+		}
+		if len(srv.Routes) != 1 {
+			t.Fatalf("%s: expected 1 route, got %d", name, len(srv.Routes))
+		}
+	}
+	if len(parsed.Apps.HTTP.Servers["srv_443"].TLSConnectionPolicies) != 1 {
+		t.Fatalf("expected :443 to force TLS")
+	}
+	if len(parsed.Apps.HTTP.Servers["srv_80"].TLSConnectionPolicies) != 0 {
+		t.Fatalf("expected :80 to stay plain HTTP")
 	}
 
 	// 3. Check WAF directives exist in JSON
@@ -99,7 +129,7 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 }
 
 func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
-	compiler := caddy.NewCompiler("0.0.0.0:2019")
+	compiler := caddy.NewCompiler(testSettings)
 
 	routes := []domain.CaddyRoute{
 		{
@@ -140,12 +170,12 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 		},
 	}
 
-	cfg, err := compiler.Compile(routes)
+	cfg, err := compiler.Compile(routes, 1)
 	if err != nil {
 		t.Fatalf("compilation failed: %v", err)
 	}
 
-	srv := cfg.Apps.HTTP.Servers["srv0"]
+	srv := cfg.Apps.HTTP.Servers["srv_80"]
 	if len(srv.Routes) != 2 {
 		t.Fatalf("expected 2 routes, got %d", len(srv.Routes))
 	}
@@ -160,8 +190,14 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 		t.Fatalf("expected second route to have NO Match rule (catch-all for direct IP access), got: %v", srv.Routes[1].Match)
 	}
 
+	// 3. A catch-all has no hostname to get a certificate for, so it stays off :443
+	tlsSrv := cfg.Apps.HTTP.Servers["srv_443"]
+	if len(tlsSrv.Routes) != 1 || len(tlsSrv.Routes[0].Match) == 0 {
+		t.Fatalf("expected only the domain route on :443, got %+v", tlsSrv.Routes)
+	}
+
 	// Ensure JSON serialization omits "match" for the IP route
-	jsonBytes, err := compiler.CompileJSON(routes)
+	jsonBytes, err := compiler.CompileJSON(routes, 1)
 	if err != nil {
 		t.Fatalf("failed to compile JSON: %v", err)
 	}
@@ -169,5 +205,61 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 	var rawMap map[string]interface{}
 	if err := json.Unmarshal(jsonBytes, &rawMap); err != nil {
 		t.Fatalf("failed to unmarshal JSON: %v", err)
+	}
+}
+
+func TestCompiler_WeightsAndCustomPorts(t *testing.T) {
+	compiler := caddy.NewCompiler(testSettings)
+
+	routes := []domain.CaddyRoute{
+		{
+			ID:          "route-weighted",
+			Name:        "weighted",
+			Domains:     []string{"app.example.com"},
+			ListenPorts: []string{":8080"},
+			IsActive:    true,
+			Pool: domain.UpstreamPool{
+				SelectionPolicy: "weighted_round_robin",
+				Targets: []domain.UpstreamTarget{
+					{Dial: "10.0.0.1:80", Weight: 90},
+					{Dial: "10.0.0.2:80", Weight: 10},
+				},
+			},
+			WAF: domain.WAFPolicy{EngineMode: domain.WAFModeOff},
+		},
+		{
+			ID:          "route-inactive",
+			Name:        "inactive",
+			Domains:     []string{"old.example.com"},
+			ListenPorts: []string{":9090"},
+			IsActive:    false,
+			Pool:        domain.UpstreamPool{Targets: []domain.UpstreamTarget{{Dial: "10.0.0.3:80", Weight: 100}}},
+		},
+	}
+
+	cfg, err := compiler.Compile(routes, 1)
+	if err != nil {
+		t.Fatalf("compilation failed: %v", err)
+	}
+
+	if len(cfg.Apps.HTTP.Servers) != 2 {
+		t.Fatalf("expected only the :8080 and health servers, got %d servers", len(cfg.Apps.HTTP.Servers))
+	}
+	srv, ok := cfg.Apps.HTTP.Servers["srv_8080"]
+	if !ok {
+		t.Fatalf("expected server srv_8080")
+	}
+	if srv.AutomaticHTTPS == nil || !srv.AutomaticHTTPS.Disable {
+		t.Fatalf("expected automatic HTTPS disabled on a custom port")
+	}
+
+	handlers := srv.Routes[0].Handle
+	if len(handlers) != 1 {
+		t.Fatalf("expected WAF Off to leave only reverse_proxy, got %d handlers", len(handlers))
+	}
+	rp := handlers[0].(caddy.ReverseProxyHandler)
+	got := rp.LoadBalancing.SelectionPolicy.Weights
+	if len(got) != 2 || got[0] != 90 || got[1] != 10 {
+		t.Fatalf("expected weights [90 10], got %v", got)
 	}
 }

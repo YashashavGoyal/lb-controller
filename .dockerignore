@@ -1,0 +1,10 @@
+# Secrets and local build output must never enter the build context.
+.env
+.env.local
+bin/
+*.exe
+coverage.*
+.git/
+.idea/
+.vscode/
+docs/

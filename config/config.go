@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -11,9 +12,9 @@ import (
 
 // Config holds runtime configuration for the control plane.
 type Config struct {
-	Server  ServerConfig
-	Storage StorageConfig
-	Caddy   CaddyConfig
+	Server    ServerConfig
+	Storage   StorageConfig
+	DataPlane DataPlaneConfig
 }
 
 type ServerConfig struct {
@@ -29,13 +30,14 @@ type ServerConfig struct {
 }
 
 type StorageConfig struct {
-	Driver      string
 	DatabaseURL string
 }
 
-type CaddyConfig struct {
-	AdminURL string
-	Timeout  time.Duration
+// DataPlaneConfig controls how Caddy pods fetch their config from the controller.
+type DataPlaneConfig struct {
+	ConfigURL    string        // URL the pods call, written into every config
+	Token        string        // shared secret the pods send; required
+	PollInterval time.Duration // how often each pod asks for a new config
 }
 
 func Load() (*Config, error) {
@@ -49,20 +51,23 @@ func Load() (*Config, error) {
 			WriteTimeout:    getEnvAsDuration("SERVER_WRITE_TIMEOUT", 15*time.Second),
 			IdleTimeout:     getEnvAsDuration("SERVER_IDLE_TIMEOUT", 60*time.Second),
 			ShutdownTimeout: getEnvAsDuration("SERVER_SHUTDOWN_TIMEOUT", 15*time.Second),
-			AllowedOrigins:  []string{"*"},
+			AllowedOrigins:  getEnvAsList("ALLOWED_ORIGINS", []string{"*"}),
 			RateLimitRPS:    getEnvAsFloat("RATE_LIMIT_RPS", 100.0),
 			RateLimitBurst:  getEnvAsInt("RATE_LIMIT_BURST", 200),
 		},
 		Storage: StorageConfig{
-			Driver:      getEnv("STORAGE_DRIVER", "postgres"),
 			DatabaseURL: getEnv("DATABASE_URL", ""),
 		},
-		Caddy: CaddyConfig{
-			AdminURL: getEnv("CADDY_ADMIN_URL", "http://127.0.0.1:2019"),
-			Timeout:  getEnvAsDuration("CADDY_TIMEOUT", 10*time.Second),
+		DataPlane: DataPlaneConfig{
+			ConfigURL:    getEnv("DATAPLANE_CONFIG_URL", "http://lb-controller:8080/api/v1/dataplane/config"),
+			Token:        getEnv("DATAPLANE_TOKEN", ""),
+			PollInterval: getEnvAsDuration("DATAPLANE_POLL_INTERVAL", 5*time.Second),
 		},
 	}
 
+	if cfg.DataPlane.Token == "" {
+		return nil, fmt.Errorf("DATAPLANE_TOKEN is required: Caddy pods send it to fetch their config")
+	}
 	return cfg, nil
 }
 
@@ -75,6 +80,20 @@ func getEnv(key, defaultVal string) string {
 		return val
 	}
 	return defaultVal
+}
+
+func getEnvAsList(key string, defaultVal []string) []string {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return defaultVal
+	}
+	var out []string
+	for _, item := range strings.Split(val, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func getEnvAsInt(key string, defaultVal int) int {

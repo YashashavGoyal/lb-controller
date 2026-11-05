@@ -2,18 +2,20 @@ package handler
 
 import (
 	"fmt"
+	"io/fs"
 	"net/http"
-	"os"
 
 	"github.com/lb/control-plane/config"
 	"github.com/lb/control-plane/internal/adapter/handler/middleware"
 )
 
 type RouterDependencies struct {
-	RouteHandler  *CaddyHandler
-	HealthHandler *HealthHandler
-	Config        *config.Config
-	OpenAPISpec   []byte
+	RouteHandler     *CaddyHandler
+	DataPlaneHandler *DataPlaneHandler
+	HealthHandler    *HealthHandler
+	Config           *config.Config
+	OpenAPISpec      []byte
+	UI               fs.FS // dashboard files; nil disables the dashboard
 }
 
 func NewRouter(deps RouterDependencies) http.Handler {
@@ -34,7 +36,7 @@ func NewRouter(deps RouterDependencies) http.Handler {
 		mux.HandleFunc("GET /api/v1/routes/{id}", deps.RouteHandler.GetRoute)
 		mux.HandleFunc("DELETE /api/v1/routes/{id}", deps.RouteHandler.DeleteRoute)
 		mux.HandleFunc("GET /api/v1/routes/preview", deps.RouteHandler.Preview)
-		mux.HandleFunc("POST /api/v1/routes/sync", deps.RouteHandler.Sync)
+		mux.HandleFunc("GET /api/v1/revisions", deps.RouteHandler.ListRevisions)
 
 		// Legacy aliases for backward compatibility
 		mux.HandleFunc("POST /api/v1/caddy/routes", deps.RouteHandler.CreateRoute)
@@ -44,22 +46,18 @@ func NewRouter(deps RouterDependencies) http.Handler {
 		mux.HandleFunc("GET /api/v1/caddy/routes/{id}", deps.RouteHandler.GetRoute)
 		mux.HandleFunc("DELETE /api/v1/caddy/routes/{id}", deps.RouteHandler.DeleteRoute)
 		mux.HandleFunc("GET /api/v1/caddy/preview", deps.RouteHandler.Preview)
-		mux.HandleFunc("POST /api/v1/caddy/sync", deps.RouteHandler.Sync)
+	}
+
+	// Data plane: Caddy pods fetch their config here.
+	if deps.DataPlaneHandler != nil {
+		mux.HandleFunc("GET /api/v1/dataplane/config", deps.DataPlaneHandler.Config)
+		mux.HandleFunc("GET /api/v1/dataplane/pods", deps.DataPlaneHandler.Pods)
 	}
 
 	// OpenAPI Spec & Documentation
 	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
-		if len(deps.OpenAPISpec) > 0 {
-			_, _ = w.Write(deps.OpenAPISpec)
-			return
-		}
-		data, err := os.ReadFile("api/openapi.yaml")
-		if err != nil {
-			http.Error(w, "openapi specification not found", http.StatusNotFound)
-			return
-		}
-		_, _ = w.Write(data)
+		_, _ = w.Write(deps.OpenAPISpec)
 	})
 
 	mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
@@ -68,19 +66,12 @@ func NewRouter(deps RouterDependencies) http.Handler {
 	})
 
 	// UI Dashboard Serving (Serves Dashboard directly at http://localhost:8080/)
-	uiDir := "ui"
-	if _, err := os.Stat(uiDir); err == nil {
-		fs := http.FileServer(http.Dir(uiDir))
-		mux.Handle("GET /ui/", http.StripPrefix("/ui", fs))
-		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFile(w, r, "ui/index.html")
-		})
-		mux.HandleFunc("GET /app.js", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFile(w, r, "ui/app.js")
-		})
-		mux.HandleFunc("GET /style.css", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFile(w, r, "ui/style.css")
-		})
+	if deps.UI != nil {
+		fileServer := http.FileServerFS(deps.UI)
+		mux.Handle("GET /ui/", http.StripPrefix("/ui", fileServer))
+		mux.Handle("GET /{$}", fileServer)
+		mux.Handle("GET /app.js", fileServer)
+		mux.Handle("GET /style.css", fileServer)
 	}
 
 	// Global Middleware Pipeline
@@ -92,6 +83,7 @@ func NewRouter(deps RouterDependencies) http.Handler {
 	var handler http.Handler = mux
 	handler = rl.Middleware(handler)
 	handler = corsMiddleware(handler)
+	handler = CountRequests(handler)
 	handler = middleware.Logger(handler)
 	handler = middleware.RequestID(handler)
 	handler = middleware.Recovery(handler)

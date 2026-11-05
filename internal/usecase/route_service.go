@@ -1,280 +1,160 @@
 package usecase
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lb/control-plane/internal/adapter/caddy"
 	"github.com/lb/control-plane/internal/domain"
 )
 
+// applyTimeout bounds one change end to end. Once a change starts it runs to completion even if
+// the API client disconnects, so a change is either fully published or not at all.
+const applyTimeout = 30 * time.Second
+
 type CaddyRepository interface {
+	WithTx(ctx context.Context, fn func(ctx context.Context) error) error
 	SaveRouteWithTx(ctx context.Context, route *domain.CaddyRoute) error
 	GetRouteByID(ctx context.Context, id string) (*domain.CaddyRoute, error)
 	ListAllActiveRoutes(ctx context.Context) ([]domain.CaddyRoute, error)
 	DeleteRoute(ctx context.Context, id string) error
+	NextRevisionNumber(ctx context.Context) (int64, error)
 	SaveRevision(ctx context.Context, rev *domain.ConfigRevision) error
+	LatestRevision(ctx context.Context) (*domain.ConfigRevision, error)
+	ListRevisions(ctx context.Context, limit int) ([]domain.ConfigRevision, error)
+	Ping(ctx context.Context) error
 }
 
-type CaddyClient interface {
-	PushConfig(ctx context.Context, jsonData []byte) error
-	Ping(ctx context.Context) error
-	DirectRequest(ctx context.Context, method, subPath string, body []byte) (int, []byte, error)
+// ConfigValidator checks a compiled config the way a data-plane pod would load it.
+type ConfigValidator interface {
+	Validate(cfgJSON []byte) error
 }
 
 type CreateRouteRequest struct {
 	Name            string                  `json:"name"`
 	Domains         []string                `json:"domains"`
 	ListenPorts     []string                `json:"listen_ports,omitempty"`
-	SelectionPolicy string                  `json:"selection_policy"` // "round_robin", "least_conn", "ip_hash"
+	SelectionPolicy string                  `json:"selection_policy"` // see domain.SelectionPolicies
 	Targets         []domain.UpstreamTarget `json:"targets"`
 	WAF             WAFConfigRequest        `json:"waf"`
 }
 
-type PatchRouteRequest struct {
-	Name            *string                 `json:"name,omitempty"`
-	Domains         []string                `json:"domains,omitempty"`
-	ListenPorts     []string                `json:"listen_ports,omitempty"`
-	SelectionPolicy *string                 `json:"selection_policy,omitempty"`
-	Targets         []domain.UpstreamTarget `json:"targets,omitempty"`
-	WAF             *WAFConfigRequest       `json:"waf,omitempty"`
+type WAFConfigRequest struct {
+	EngineMode       domain.WAFEngineMode `json:"engine_mode"`          // "On", "DetectionOnly", "Off"
+	EnableCRS        *bool                `json:"enable_crs,omitempty"` // OWASP CRS toggle, defaults to true
+	CustomDirectives string               `json:"custom_directives"`    // Raw SecLang rules
 }
 
-type WAFConfigRequest struct {
-	EngineMode       domain.WAFEngineMode `json:"engine_mode"`      // "On", "DetectionOnly", "Off"
-	EnableCRS        bool                 `json:"enable_crs"`        // OWASP CRS toggle
-	CustomDirectives string               `json:"custom_directives"` // Raw SecLang rules
+// PatchRouteRequest changes only the fields that are present. An empty "domains" list
+// turns the route into a catch-all.
+type PatchRouteRequest struct {
+	Name            *string                  `json:"name,omitempty"`
+	Domains         *[]string                `json:"domains,omitempty"`
+	ListenPorts     *[]string                `json:"listen_ports,omitempty"`
+	SelectionPolicy *string                  `json:"selection_policy,omitempty"`
+	Targets         *[]domain.UpstreamTarget `json:"targets,omitempty"`
+	WAF             *WAFPatchRequest         `json:"waf,omitempty"`
+}
+
+type WAFPatchRequest struct {
+	EngineMode       *domain.WAFEngineMode `json:"engine_mode,omitempty"`
+	EnableCRS        *bool                 `json:"enable_crs,omitempty"`
+	CustomDirectives *string               `json:"custom_directives,omitempty"`
 }
 
 type CaddyService struct {
-	repo     CaddyRepository
-	client   CaddyClient
-	compiler *caddy.Compiler
+	repo      CaddyRepository
+	compiler  *caddy.Compiler
+	validator ConfigValidator
+	pods      *podTracker
+
+	// mu serializes every change, so each revision is compiled from the latest state.
+	// This assumes a single controller replica.
+	mu sync.Mutex
+
+	// current is the newest published revision, served to pods from memory.
+	current atomic.Pointer[domain.ConfigRevision]
 }
 
-func NewCaddyService(repo CaddyRepository, client CaddyClient, compiler *caddy.Compiler) *CaddyService {
+// NewCaddyService builds the service. pollInterval is how often pods fetch config;
+// it decides when a pod counts as stale.
+func NewCaddyService(repo CaddyRepository, compiler *caddy.Compiler, validator ConfigValidator, pollInterval time.Duration) *CaddyService {
 	return &CaddyService{
-		repo:     repo,
-		client:   client,
-		compiler: compiler,
+		repo:      repo,
+		compiler:  compiler,
+		validator: validator,
+		pods:      newPodTracker(pollInterval),
 	}
 }
 
-// CreateRoute validates, persists to Neon DB, compiles Caddy JSON, and pushes to Caddy.
-// If Caddy rejects the payload, rolls back state and returns Caddy's exact error string.
+// CreateRoute validates and saves a route and publishes the new config revision.
+// Nothing is saved if the resulting config would not load in Caddy.
 func (s *CaddyService) CreateRoute(ctx context.Context, req CreateRouteRequest) (*domain.CaddyRoute, error) {
-	routeID := generateID("route")
-	poolID := generateID("pool")
-	wafID := generateID("waf")
-
-	for i := range req.Targets {
-		if req.Targets[i].ID == "" {
-			req.Targets[i].ID = generateID("tgt")
-		}
-		if req.Targets[i].Weight == 0 {
-			req.Targets[i].Weight = 100
-		}
-		req.Targets[i].PoolID = poolID
-	}
-
-	if req.SelectionPolicy == "" {
-		req.SelectionPolicy = "round_robin"
-	}
-	if len(req.ListenPorts) == 0 {
-		req.ListenPorts = []string{":80", ":443"}
-	}
-	if req.WAF.EngineMode == "" {
-		req.WAF.EngineMode = domain.WAFModeOn
-	}
-
-	route := &domain.CaddyRoute{
-		ID:          routeID,
-		Name:        req.Name,
-		Domains:     req.Domains,
-		ListenPorts: req.ListenPorts,
-		IsActive:    true,
-		Pool: domain.UpstreamPool{
-			ID:              poolID,
-			RouteID:         routeID,
-			Name:            fmt.Sprintf("%s-pool", req.Name),
-			SelectionPolicy: req.SelectionPolicy,
-			Targets:         req.Targets,
-		},
-		WAF: domain.WAFPolicy{
-			ID:               wafID,
-			RouteID:          routeID,
-			EngineMode:       req.WAF.EngineMode,
-			EnableCRS:        req.WAF.EnableCRS,
-			CustomDirectives: req.WAF.CustomDirectives,
-			CreatedAt:        time.Now().UTC(),
-			UpdatedAt:        time.Now().UTC(),
-		},
-		CreatedAt: time.Now().UTC(),
-		UpdatedAt: time.Now().UTC(),
-	}
-
-	// 1. Domain Validation
-	if err := route.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
-	}
-
-	// 2. Save inside DB Transaction
-	if err := s.repo.SaveRouteWithTx(ctx, route); err != nil {
-		return nil, fmt.Errorf("database transaction failed: %w", err)
-	}
-
-	// 3. In-Memory Compilation: serialize all active routes into Caddy JSON
-	compiledJSON, err := s.compileCurrentState(ctx)
+	route, err := buildRoute(generateID("route"), req, nil)
 	if err != nil {
-		_ = s.repo.DeleteRoute(ctx, route.ID) // Rollback
-		return nil, fmt.Errorf("compilation failed: %w", err)
+		return nil, err
 	}
 
-	// 4. Atomic Push to Caddy Admin API
-	pushErr := s.client.PushConfig(ctx, compiledJSON)
-	revision := &domain.ConfigRevision{
-		ID:           generateID("rev"),
-		CompiledJSON: string(compiledJSON),
-		AppliedAt:    time.Now().UTC(),
+	err = s.apply(ctx, "create", route.ID, func(ctx context.Context) error {
+		return s.repo.SaveRouteWithTx(ctx, route)
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	if pushErr != nil {
-		// Roll back DB record!
-		slog.Error("Caddy rejected configuration. Rolling back DB transaction...", "error", pushErr)
-		_ = s.repo.DeleteRoute(ctx, route.ID)
-
-		revision.CaddyStatus = "REJECTED"
-		revision.CaddyError = pushErr.Error()
-		_ = s.repo.SaveRevision(ctx, revision)
-
-		return nil, fmt.Errorf("caddy sync rejected: %w", pushErr)
-	}
-
-	revision.CaddyStatus = "APPLIED"
-	_ = s.repo.SaveRevision(ctx, revision)
-	slog.Info("Successfully applied dynamic Caddy config with Coraza WAF", "route_id", route.ID, "domains", route.Domains)
-
+	slog.Info("Published config", "trigger", "create", "route_id", route.ID, "domains", route.Domains)
 	return route, nil
 }
 
-// UpdateRoute updates an existing route, validates, saves to DB, compiles Caddy JSON, and pushes to Caddy.
-// If Caddy rejects, rolls back to the previous route state.
+// UpdateRoute replaces an existing route. If the resulting config would not load, nothing changes.
 func (s *CaddyService) UpdateRoute(ctx context.Context, id string, req CreateRouteRequest) (*domain.CaddyRoute, error) {
-	existing, err := s.repo.GetRouteByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-
-	poolID := existing.Pool.ID
-	if poolID == "" {
-		poolID = generateID("pool")
-	}
-	wafID := existing.WAF.ID
-	if wafID == "" {
-		wafID = generateID("waf")
-	}
-
-	for i := range req.Targets {
-		if req.Targets[i].ID == "" {
-			req.Targets[i].ID = generateID("tgt")
-		}
-		if req.Targets[i].Weight == 0 {
-			req.Targets[i].Weight = 100
-		}
-		req.Targets[i].PoolID = poolID
-	}
-
-	if req.SelectionPolicy == "" {
-		req.SelectionPolicy = "round_robin"
-	}
-	if len(req.ListenPorts) == 0 {
-		req.ListenPorts = []string{":80", ":443"}
-	}
-	if req.WAF.EngineMode == "" {
-		req.WAF.EngineMode = domain.WAFModeOn
-	}
-
-	updatedRoute := &domain.CaddyRoute{
-		ID:          id,
-		Name:        req.Name,
-		Domains:     req.Domains,
-		ListenPorts: req.ListenPorts,
-		IsActive:    true,
-		Pool: domain.UpstreamPool{
-			ID:              poolID,
-			RouteID:         id,
-			Name:            fmt.Sprintf("%s-pool", req.Name),
-			SelectionPolicy: req.SelectionPolicy,
-			Targets:         req.Targets,
-		},
-		WAF: domain.WAFPolicy{
-			ID:               wafID,
-			RouteID:          id,
-			EngineMode:       req.WAF.EngineMode,
-			EnableCRS:        req.WAF.EnableCRS,
-			CustomDirectives: req.WAF.CustomDirectives,
-			CreatedAt:        existing.WAF.CreatedAt,
-			UpdatedAt:        time.Now().UTC(),
-		},
-		CreatedAt: existing.CreatedAt,
-		UpdatedAt: time.Now().UTC(),
-	}
-
-	if err := updatedRoute.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
-	}
-
-	// 1. Save inside DB Transaction
-	if err := s.repo.SaveRouteWithTx(ctx, updatedRoute); err != nil {
-		return nil, fmt.Errorf("database update failed: %w", err)
-	}
-
-	// 2. In-Memory Compilation: serialize all active routes into Caddy JSON
-	compiledJSON, err := s.compileCurrentState(ctx)
-	if err != nil {
-		_ = s.repo.SaveRouteWithTx(ctx, existing) // Rollback to original
-		return nil, fmt.Errorf("compilation failed: %w", err)
-	}
-
-	// 3. Atomic Push to Caddy Admin API
-	pushErr := s.client.PushConfig(ctx, compiledJSON)
-	revision := &domain.ConfigRevision{
-		ID:           generateID("rev"),
-		CompiledJSON: string(compiledJSON),
-		AppliedAt:    time.Now().UTC(),
-	}
-
-	if pushErr != nil {
-		slog.Error("Caddy rejected updated configuration. Rolling back DB transaction...", "error", pushErr)
-		_ = s.repo.SaveRouteWithTx(ctx, existing) // Rollback to original
-
-		revision.CaddyStatus = "REJECTED"
-		revision.CaddyError = pushErr.Error()
-		_ = s.repo.SaveRevision(ctx, revision)
-
-		return nil, fmt.Errorf("caddy sync rejected: %w", pushErr)
-	}
-
-	revision.CaddyStatus = "APPLIED"
-	_ = s.repo.SaveRevision(ctx, revision)
-	slog.Info("Successfully updated dynamic Caddy config with Coraza WAF", "route_id", updatedRoute.ID, "domains", updatedRoute.Domains)
-
-	return updatedRoute, nil
+	return s.replaceRoute(ctx, "update", id, func(*domain.CaddyRoute) CreateRouteRequest { return req })
 }
 
-// PatchRoute performs a partial update on a route, merging with existing state.
+// PatchRoute changes only the fields present in req, merging with the stored route.
 func (s *CaddyService) PatchRoute(ctx context.Context, id string, req PatchRouteRequest) (*domain.CaddyRoute, error) {
-	existing, err := s.repo.GetRouteByID(ctx, id)
+	return s.replaceRoute(ctx, "patch", id, func(existing *domain.CaddyRoute) CreateRouteRequest {
+		return mergePatch(existing, req)
+	})
+}
+
+// replaceRoute reads the stored route and writes its replacement in the same transaction,
+// so concurrent updates cannot overwrite each other with stale data.
+func (s *CaddyService) replaceRoute(ctx context.Context, trigger, id string, next func(existing *domain.CaddyRoute) CreateRouteRequest) (*domain.CaddyRoute, error) {
+	var updated *domain.CaddyRoute
+	err := s.apply(ctx, trigger, id, func(ctx context.Context) error {
+		existing, err := s.repo.GetRouteByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		updated, err = buildRoute(id, next(existing), existing)
+		if err != nil {
+			return err
+		}
+		return s.repo.SaveRouteWithTx(ctx, updated)
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	updateReq := CreateRouteRequest{
+	slog.Info("Published config", "trigger", trigger, "route_id", id, "domains", updated.Domains)
+	return updated, nil
+}
+
+func mergePatch(existing *domain.CaddyRoute, req PatchRouteRequest) CreateRouteRequest {
+	enableCRS := existing.WAF.EnableCRS
+	merged := CreateRouteRequest{
 		Name:            existing.Name,
 		Domains:         existing.Domains,
 		ListenPorts:     existing.ListenPorts,
@@ -282,40 +162,38 @@ func (s *CaddyService) PatchRoute(ctx context.Context, id string, req PatchRoute
 		Targets:         existing.Pool.Targets,
 		WAF: WAFConfigRequest{
 			EngineMode:       existing.WAF.EngineMode,
-			EnableCRS:        existing.WAF.EnableCRS,
+			EnableCRS:        &enableCRS,
 			CustomDirectives: existing.WAF.CustomDirectives,
 		},
 	}
 
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		updateReq.Name = *req.Name
+	if req.Name != nil {
+		merged.Name = *req.Name
 	}
-	if len(req.Domains) > 0 {
-		updateReq.Domains = req.Domains
+	if req.Domains != nil {
+		merged.Domains = *req.Domains
 	}
-	if len(req.ListenPorts) > 0 {
-		updateReq.ListenPorts = req.ListenPorts
+	if req.ListenPorts != nil {
+		merged.ListenPorts = *req.ListenPorts
 	}
-	if req.SelectionPolicy != nil && strings.TrimSpace(*req.SelectionPolicy) != "" {
-		updateReq.SelectionPolicy = *req.SelectionPolicy
+	if req.SelectionPolicy != nil {
+		merged.SelectionPolicy = *req.SelectionPolicy
 	}
-	if len(req.Targets) > 0 {
-		updateReq.Targets = req.Targets
+	if req.Targets != nil {
+		merged.Targets = *req.Targets
 	}
 	if req.WAF != nil {
-		if req.WAF.EngineMode != "" {
-			updateReq.WAF.EngineMode = req.WAF.EngineMode
+		if req.WAF.EngineMode != nil {
+			merged.WAF.EngineMode = *req.WAF.EngineMode
 		}
-		updateReq.WAF.EnableCRS = req.WAF.EnableCRS
-		updateReq.WAF.CustomDirectives = req.WAF.CustomDirectives
+		if req.WAF.EnableCRS != nil {
+			merged.WAF.EnableCRS = req.WAF.EnableCRS
+		}
+		if req.WAF.CustomDirectives != nil {
+			merged.WAF.CustomDirectives = *req.WAF.CustomDirectives
+		}
 	}
-
-	return s.UpdateRoute(ctx, id, updateReq)
-}
-
-// DirectCaddyRequest forwards raw requests (GET, POST, PUT, PATCH, DELETE) straight to Caddy Admin API.
-func (s *CaddyService) DirectCaddyRequest(ctx context.Context, method, subPath string, body []byte) (int, []byte, error) {
-	return s.client.DirectRequest(ctx, method, subPath, body)
+	return merged
 }
 
 // GetRoute returns a single route by ID.
@@ -328,52 +206,245 @@ func (s *CaddyService) ListRoutes(ctx context.Context) ([]domain.CaddyRoute, err
 	return s.repo.ListAllActiveRoutes(ctx)
 }
 
-// DeleteRoute removes a route and synchronizes Caddy.
+// DeleteRoute removes a route and publishes the new config revision.
 func (s *CaddyService) DeleteRoute(ctx context.Context, id string) error {
-	route, err := s.repo.GetRouteByID(ctx, id)
+	err := s.apply(ctx, "delete", "", func(ctx context.Context) error {
+		return s.repo.DeleteRoute(ctx, id)
+	})
 	if err != nil {
 		return err
 	}
-
-	if err := s.repo.DeleteRoute(ctx, id); err != nil {
-		return err
-	}
-
-	compiledJSON, err := s.compileCurrentState(ctx)
-	if err != nil {
-		// Restore if compile fails
-		_ = s.repo.SaveRouteWithTx(ctx, route)
-		return err
-	}
-
-	if err := s.client.PushConfig(ctx, compiledJSON); err != nil {
-		_ = s.repo.SaveRouteWithTx(ctx, route) // Rollback delete
-		return fmt.Errorf("caddy teardown rejected: %w", err)
-	}
-
+	slog.Info("Published config", "trigger", "delete", "route_id", id)
 	return nil
 }
 
-// PreviewCaddyConfig returns the compiled Caddy JSON representation of current DB state.
-func (s *CaddyService) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
-	return s.compileCurrentState(ctx)
+// ListRevisions returns recent published revisions, newest first.
+func (s *CaddyService) ListRevisions(ctx context.Context, limit int) ([]domain.ConfigRevision, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	return s.repo.ListRevisions(ctx, limit)
 }
 
-// SyncAll forces recompilation and re-push of all active routes to Caddy.
-func (s *CaddyService) SyncAll(ctx context.Context) error {
-	compiledJSON, err := s.compileCurrentState(ctx)
+// PreviewCaddyConfig returns the config pods should be running: the newest published revision.
+func (s *CaddyService) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
+	if rev := s.current.Load(); rev != nil {
+		return []byte(rev.CompiledJSON), nil
+	}
+	return nil, fmt.Errorf("%w: no config has been published yet", domain.ErrNotFound)
+}
+
+// Init loads the newest published revision at startup. If none exists, or the stored routes
+// now compile differently (for example after a controller upgrade), it publishes a fresh one.
+func (s *CaddyService) Init(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, applyTimeout)
+	defer cancel()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	latest, err := s.repo.LatestRevision(ctx)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return err
+	}
+	if latest != nil {
+		// Serve the stored revision right away, even if a fresh one is needed below.
+		s.current.Store(latest)
+
+		routes, err := s.repo.ListAllActiveRoutes(ctx)
+		if err != nil {
+			return err
+		}
+		recompiled, err := s.compiler.CompileJSON(routes, latest.RevisionNumber)
+		if err != nil {
+			return err
+		}
+		if sameJSON(recompiled, []byte(latest.CompiledJSON)) {
+			slog.Info("Serving published config", "revision", latest.RevisionNumber)
+			return nil
+		}
+	}
+
+	var published *domain.ConfigRevision
+	err = s.repo.WithTx(ctx, func(txCtx context.Context) error {
+		routes, err := s.repo.ListAllActiveRoutes(txCtx)
+		if err != nil {
+			return err
+		}
+		published, err = s.publish(txCtx, "startup", routes)
+		return err
+	})
 	if err != nil {
 		return err
 	}
-	return s.client.PushConfig(ctx, compiledJSON)
+	s.current.Store(published)
+	slog.Info("Published config", "trigger", "startup", "revision", published.RevisionNumber)
+	return nil
 }
 
-func (s *CaddyService) compileCurrentState(ctx context.Context) ([]byte, error) {
-	routes, err := s.repo.ListAllActiveRoutes(ctx)
+// CurrentRevision returns the newest published revision, or nil before the first one.
+func (s *CaddyService) CurrentRevision() *domain.ConfigRevision {
+	return s.current.Load()
+}
+
+// Ready reports whether the database is reachable.
+func (s *CaddyService) Ready(ctx context.Context) error {
+	if err := s.repo.Ping(ctx); err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	return nil
+}
+
+// apply runs mutate, compiles the resulting state, validates it and saves it as a new
+// revision, all in one database transaction. Pods only ever see committed, valid revisions.
+// routeID names the route being written, for the duplicate-host check ("" for deletes).
+func (s *CaddyService) apply(ctx context.Context, trigger, routeID string, mutate func(ctx context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
+	defer cancel()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var published *domain.ConfigRevision
+	err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
+		if err := mutate(txCtx); err != nil {
+			return err
+		}
+
+		routes, err := s.repo.ListAllActiveRoutes(txCtx)
+		if err != nil {
+			return err
+		}
+		if err := checkHostConflicts(routes, routeID); err != nil {
+			return err
+		}
+		published, err = s.publish(txCtx, trigger, routes)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	s.current.Store(published)
+	return nil
+}
+
+// publish compiles routes into the next revision, validates it and saves it inside txCtx.
+func (s *CaddyService) publish(txCtx context.Context, trigger string, routes []domain.CaddyRoute) (*domain.ConfigRevision, error) {
+	number, err := s.repo.NextRevisionNumber(txCtx)
 	if err != nil {
 		return nil, err
 	}
-	return s.compiler.CompileJSON(routes)
+	compiled, err := s.compiler.CompileJSON(routes, number)
+	if err != nil {
+		return nil, fmt.Errorf("compilation failed: %w", err)
+	}
+	if err := s.validator.Validate(compiled); err != nil {
+		slog.Warn("Config failed validation, not publishing", "trigger", trigger, "error", err)
+		return nil, err
+	}
+
+	rev := &domain.ConfigRevision{
+		ID:             generateID("rev"),
+		RevisionNumber: number,
+		Trigger:        trigger,
+		CompiledJSON:   string(compiled),
+		CaddyStatus:    domain.RevisionPublished,
+		AppliedAt:      time.Now().UTC(),
+	}
+	if err := s.repo.SaveRevision(txCtx, rev); err != nil {
+		return nil, err
+	}
+	return rev, nil
+}
+
+// buildRoute turns a request into a normalized, validated route. existing is nil on create.
+func buildRoute(id string, req CreateRouteRequest, existing *domain.CaddyRoute) (*domain.CaddyRoute, error) {
+	now := time.Now().UTC()
+	route := &domain.CaddyRoute{
+		ID:          id,
+		Name:        req.Name,
+		Domains:     req.Domains,
+		ListenPorts: req.ListenPorts,
+		IsActive:    true,
+		Pool: domain.UpstreamPool{
+			ID:              generateID("pool"),
+			RouteID:         id,
+			SelectionPolicy: strings.TrimSpace(req.SelectionPolicy),
+			Targets:         append([]domain.UpstreamTarget(nil), req.Targets...),
+		},
+		WAF: domain.WAFPolicy{
+			ID:               generateID("waf"),
+			RouteID:          id,
+			EngineMode:       req.WAF.EngineMode,
+			EnableCRS:        req.WAF.EnableCRS == nil || *req.WAF.EnableCRS,
+			CustomDirectives: req.WAF.CustomDirectives,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	if existing != nil {
+		route.IsActive = existing.IsActive
+		route.CreatedAt = existing.CreatedAt
+		route.WAF.CreatedAt = existing.WAF.CreatedAt
+		if existing.Pool.ID != "" {
+			route.Pool.ID = existing.Pool.ID
+		}
+		if existing.WAF.ID != "" {
+			route.WAF.ID = existing.WAF.ID
+		}
+	}
+
+	route.Normalize()
+	route.Pool.Name = fmt.Sprintf("%s-pool", route.Name)
+	for i := range route.Pool.Targets {
+		if route.Pool.Targets[i].ID == "" {
+			route.Pool.Targets[i].ID = generateID("tgt")
+		}
+		route.Pool.Targets[i].PoolID = route.Pool.ID
+	}
+
+	if err := route.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", domain.ErrInvalidInput, err)
+	}
+	return route, nil
+}
+
+// checkHostConflicts fails if routeID claims a host and port that another active route already serves.
+func checkHostConflicts(routes []domain.CaddyRoute, routeID string) error {
+	if routeID == "" {
+		return nil
+	}
+	owner := make(map[string]domain.CaddyRoute)
+	for _, r := range routes {
+		for _, key := range r.HostKeys() {
+			prev, taken := owner[key]
+			if taken && (prev.ID == routeID || r.ID == routeID) {
+				other := prev
+				if prev.ID == routeID {
+					other = r
+				}
+				return fmt.Errorf("%w: %s is already served by route %q (%s)", domain.ErrConflict, key, other.Name, other.ID)
+			}
+			owner[key] = r
+		}
+	}
+	return nil
+}
+
+// sameJSON compares two JSON documents structurally, ignoring formatting and key order.
+func sameJSON(a, b []byte) bool {
+	var va, vb any
+	if err := json.NewDecoder(bytes.NewReader(a)).Decode(&va); err != nil {
+		return false
+	}
+	if err := json.NewDecoder(bytes.NewReader(b)).Decode(&vb); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(va, vb)
 }
 
 func generateID(prefix string) string {

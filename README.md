@@ -7,43 +7,33 @@ An industrial-grade, production-ready Control Plane for orchestrating Layer 7 Lo
 ## 1. System Architecture
 
 ```text
-[ Frontend / API Client ]
-            │
-            ▼  HTTPS / REST JSON
+[ Web console / API client ]
+            │  REST JSON
+            ▼
 ┌────────────────────────────────────────────────────────┐
-│             GO CONTROL PLANE SERVER                    │
-│                                                        │
+│             GO CONTROL PLANE (lb-controller)           │
 │  [Middlewares: RateLimit, CORS, RequestID, Recovery]   │
-│                          │                             │
 │  [REST Handlers & RFC 7807 Problem Details]            │
-│                          │                             │
-│  [Neon PostgreSQL ACID Transaction (State Storage)]    │
-│                          │                             │
-│  [In-Memory Caddy & Coraza WAF JSON Compiler]          │
-│                          │                             │
-│  [Atomic Push & Rollback Client]                       │
+│  [Compile → validate with built-in Caddy + Coraza]     │
+│  [Save as numbered revision in one DB transaction]     │
 └──────────────────────────┬─────────────────────────────┘
-                           │
-                           ▼  POST http://<ROCKY_VM_IP>:2019/load
-              ┌──────────────────────────┐
-              │  ROCKY LINUX 10 VM (K3s) │
-              │                          │
-              │   Caddy + Coraza WAF     │
-              │  (`http.handlers.waf`)   │
-              │   hostNetwork: true      │
-              │   Ports: 80, 443, 2019   │
+                           ▲  GET /api/v1/dataplane/config  (every 5s, data-plane token)
+              ┌────────────┴─────────────┐
+              │  VM (K3s)                │
+              │  caddy-0   caddy-1       │  Caddy + Coraza WAF, admin API on localhost only
+              │  80 / 443 via K3s LB     │  last good config saved on disk (--resume)
               └────────────┬─────────────┘
-                           │
              ┌─────────────┴─────────────┐
              ▼                           ▼
       Backend Pod / VM            Backend Pod / VM
-      (10.0.0.15:8080)            (10.0.0.16:8080)
 ```
 
 ### Production Guarantees
-- **Atomic 0-Downtime Reloads**: Caddy applies routing and WAF changes in memory via port `2019` without process restarts or dropping active TCP connections.
-- **Transactional Rollback**: If a user submits an invalid SecLang rule or malformed upstream, Caddy rejects the payload with HTTP 400. The Go control plane catches the error and immediately **rolls back the database transaction**.
-- **Real-Time WAF**: Every inbound request is evaluated by Coraza WAF against OWASP Top 10 exploits (SQLi, XSS, RCE, LFI) before being proxied to backend targets.
+- **Validated Before Publishing**: Every change is compiled and checked with the same Caddy + Coraza code the pods run. An invalid SecLang rule returns 422 and nothing is saved.
+- **Atomic Revisions**: The change and its new config revision are saved in one database transaction. Pods only ever fetch committed, valid revisions.
+- **Pull-Based Rollout**: Pods fetch the newest revision every `DATAPLANE_POLL_INTERVAL` (default 5s). New and restarted pods configure themselves; Caddy reloads in memory without dropping connections, and skips the reload when nothing changed.
+- **Survives Controller Outages**: Each pod saves its last good config and starts from it (`caddy run --resume`), so traffic keeps flowing while the controller or database is down.
+- **Rollout Visibility**: `GET /api/v1/dataplane/pods` shows which revision each pod runs and flags pods that stopped fetching.
 - **Neon Cloud Persistence**: Database schema auto-migrates via versioned SQL files on startup.
 - **Interactive Documentation**: Swagger UI at `/docs`, with raw OpenAPI 3.0 specification at `/openapi.yaml`.
 
@@ -56,11 +46,15 @@ An industrial-grade, production-ready Control Plane for orchestrating Layer 7 Lo
 | `POST` | `/api/v1/routes` | Create or update route + upstream pool + Coraza WAF policy |
 | `GET` | `/api/v1/routes` | List all active routes and their configurations |
 | `GET` | `/api/v1/routes/{id}` | Get specific route by ID |
-| `DELETE`| `/api/v1/routes/{id}` | Delete route and trigger atomic Caddy reload |
-| `GET` | `/api/v1/routes/preview` | Preview compiled Caddy JSON configuration |
-| `POST` | `/api/v1/routes/sync` | Force full re-sync of all routes to Caddy VM |
+| `PUT` | `/api/v1/routes/{id}` | Replace a route |
+| `PATCH` | `/api/v1/routes/{id}` | Change only the fields sent (e.g. just `waf.engine_mode`) |
+| `DELETE`| `/api/v1/routes/{id}` | Delete route and publish a new revision |
+| `GET` | `/api/v1/routes/preview` | The config pods should be running (newest revision) |
+| `GET` | `/api/v1/revisions` | Recent published config revisions |
+| `GET` | `/api/v1/dataplane/config` | Caddy pods fetch their config here (data-plane token) |
+| `GET` | `/api/v1/dataplane/pods` | Which revision each pod runs, and stale pods |
 | `GET` | `/healthz` | Kubernetes Liveness Probe |
-| `GET` | `/readyz` | Kubernetes Readiness Probe |
+| `GET` | `/readyz` | Kubernetes Readiness Probe (503 unless the DB is reachable) |
 | `GET` | `/metrics` | Prometheus metrics target |
 | `GET` | `/docs` | Interactive Swagger UI |
 | `GET` | `/openapi.yaml` | Raw OpenAPI 3.0 specification |
@@ -111,3 +105,8 @@ Open `http://localhost:8080/docs` to interact with the API via Swagger UI.
 ```bash
 go test ./...
 ```
+
+The Postgres integration test writes rows, so it only runs when `TEST_DATABASE_URL` points at a throwaway database. It never reads `DATABASE_URL`.
+
+### 4. Data-Plane Token
+Caddy pods authenticate with `DATAPLANE_TOKEN` when fetching config. Set the same value in the controller and in the pods' Secret. The Caddy admin API (2019) only listens on localhost inside each pod, so it never needs a firewall opening.
