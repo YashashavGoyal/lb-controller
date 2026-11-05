@@ -5,105 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/lb/control-plane/internal/domain"
-	"github.com/lb/control-plane/migrations"
 )
 
-// querier is satisfied by both *pgxpool.Pool and pgx.Tx, so every method works inside or outside WithTx.
-type querier interface {
-	Begin(ctx context.Context) (pgx.Tx, error)
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
-type txKey struct{}
-
-type Repository struct {
-	pool *pgxpool.Pool
-}
-
-func NewRepository(ctx context.Context, databaseURL string) (*Repository, error) {
-	config, err := pgxpool.ParseConfig(databaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid database url: %w", err)
-	}
-
-	config.MaxConns = 10
-	config.MinConns = 2
-	config.MaxConnLifetime = 30 * time.Minute
-	config.MaxConnIdleTime = 5 * time.Minute
-
-	pool, err := pgxpool.NewWithConfig(ctx, config)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create postgres connection pool: %w", err)
-	}
-
-	if err := pool.Ping(ctx); err != nil {
-		return nil, fmt.Errorf("failed to ping neon postgres: %w", err)
-	}
-
-	repo := &Repository{pool: pool}
-	if err := repo.migrate(ctx); err != nil {
-		return nil, fmt.Errorf("failed to auto-migrate database tables: %w", err)
-	}
-
-	return repo, nil
-}
-
-func (r *Repository) Close() {
-	if r.pool != nil {
-		r.pool.Close()
-	}
-}
-
-func (r *Repository) Ping(ctx context.Context) error {
-	return r.pool.Ping(ctx)
-}
-
-// migrate applies every embedded up migration; they are all idempotent.
-func (r *Repository) migrate(ctx context.Context) error {
-	scripts, err := migrations.Up()
-	if err != nil {
-		return err
-	}
-	for _, sql := range scripts {
-		if _, err := r.pool.Exec(ctx, sql); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// WithTx runs fn in one database transaction. Repository calls made with the ctx passed
-// to fn join that transaction. It commits only if fn returns nil.
-func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	tx, err := r.db(ctx).Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-
-	if err := fn(context.WithValue(ctx, txKey{}, tx)); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
-
-func (r *Repository) db(ctx context.Context) querier {
-	if tx, ok := ctx.Value(txKey{}).(pgx.Tx); ok {
-		return tx
-	}
-	return r.pool
-}
-
-// SaveRouteWithTx saves a route, pool, targets, and WAF policy atomically.
-func (r *Repository) SaveRouteWithTx(ctx context.Context, route *domain.CaddyRoute) error {
+// SaveRoute saves a route, pool, targets, and WAF policy atomically.
+func (r *Repository) SaveRoute(ctx context.Context, route *domain.CaddyRoute) error {
 	tx, err := r.db(ctx).Begin(ctx)
 	if err != nil {
 		return err
@@ -239,8 +147,8 @@ func (r *Repository) loadTargets(ctx context.Context, routes []domain.CaddyRoute
 	return rows.Err()
 }
 
-// ListAllActiveRoutes returns all routes currently configured to compile into Caddy JSON.
-func (r *Repository) ListAllActiveRoutes(ctx context.Context) ([]domain.CaddyRoute, error) {
+// ListActiveRoutes returns all routes currently configured to compile into Caddy JSON.
+func (r *Repository) ListActiveRoutes(ctx context.Context) ([]domain.CaddyRoute, error) {
 	rows, err := r.db(ctx).Query(ctx, selectRoutes+` WHERE r.is_active = TRUE ORDER BY r.created_at ASC, r.id ASC`)
 	if err != nil {
 		return nil, err
@@ -293,66 +201,4 @@ func (r *Repository) DeleteRoute(ctx context.Context, id string) error {
 		return domain.ErrNotFound
 	}
 	return nil
-}
-
-// NextRevisionNumber reserves the next revision number, so a config can carry its own
-// number before it is saved. Numbers from rolled-back transactions are skipped.
-func (r *Repository) NextRevisionNumber(ctx context.Context) (int64, error) {
-	var n int64
-	err := r.db(ctx).QueryRow(ctx, `SELECT nextval(pg_get_serial_sequence('config_revisions', 'revision_number'))`).Scan(&n)
-	return n, err
-}
-
-// SaveRevision stores a published config revision.
-func (r *Repository) SaveRevision(ctx context.Context, rev *domain.ConfigRevision) error {
-	query := `
-		INSERT INTO config_revisions (id, revision_number, trigger, compiled_json, caddy_status, caddy_error, applied_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7);
-	`
-	_, err := r.db(ctx).Exec(ctx, query, rev.ID, rev.RevisionNumber, rev.Trigger, rev.CompiledJSON, rev.CaddyStatus, rev.CaddyError, rev.AppliedAt)
-	return err
-}
-
-// LatestRevision returns the newest published revision, including its config.
-// Rows from the old push model (APPLIED/REJECTED) are ignored: their configs cannot poll.
-func (r *Repository) LatestRevision(ctx context.Context) (*domain.ConfigRevision, error) {
-	var rev domain.ConfigRevision
-	err := r.db(ctx).QueryRow(ctx, `
-		SELECT id, revision_number, trigger, compiled_json, caddy_status, COALESCE(caddy_error, ''), applied_at
-		FROM config_revisions
-		WHERE caddy_status = $1
-		ORDER BY revision_number DESC
-		LIMIT 1
-	`, domain.RevisionPublished).Scan(&rev.ID, &rev.RevisionNumber, &rev.Trigger, &rev.CompiledJSON, &rev.CaddyStatus, &rev.CaddyError, &rev.AppliedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, domain.ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &rev, nil
-}
-
-// ListRevisions returns the most recent revisions, newest first, without their compiled JSON.
-func (r *Repository) ListRevisions(ctx context.Context, limit int) ([]domain.ConfigRevision, error) {
-	rows, err := r.db(ctx).Query(ctx, `
-		SELECT id, revision_number, trigger, caddy_status, COALESCE(caddy_error, ''), applied_at
-		FROM config_revisions
-		ORDER BY revision_number DESC
-		LIMIT $1
-	`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	revs := []domain.ConfigRevision{}
-	for rows.Next() {
-		var rev domain.ConfigRevision
-		if err := rows.Scan(&rev.ID, &rev.RevisionNumber, &rev.Trigger, &rev.CaddyStatus, &rev.CaddyError, &rev.AppliedAt); err != nil {
-			return nil, err
-		}
-		revs = append(revs, rev)
-	}
-	return revs, rows.Err()
 }

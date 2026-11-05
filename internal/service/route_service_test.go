@@ -1,4 +1,4 @@
-package usecase_test
+package service_test
 
 import (
 	"context"
@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lb/control-plane/internal/adapter/caddy"
+	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/internal/domain"
-	"github.com/lb/control-plane/internal/usecase"
+	"github.com/lb/control-plane/internal/service"
 )
 
 // fakeRepo is an in-memory repository whose WithTx restores a snapshot when fn fails.
@@ -53,7 +53,7 @@ func (f *fakeRepo) WithTx(ctx context.Context, fn func(ctx context.Context) erro
 	return nil
 }
 
-func (f *fakeRepo) SaveRouteWithTx(_ context.Context, r *domain.CaddyRoute) error {
+func (f *fakeRepo) SaveRoute(_ context.Context, r *domain.CaddyRoute) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.routes[r.ID] = clone(*r)
@@ -71,7 +71,7 @@ func (f *fakeRepo) GetRouteByID(_ context.Context, id string) (*domain.CaddyRout
 	return &c, nil
 }
 
-func (f *fakeRepo) ListAllActiveRoutes(context.Context) ([]domain.CaddyRoute, error) {
+func (f *fakeRepo) ListActiveRoutes(context.Context) ([]domain.CaddyRoute, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := []domain.CaddyRoute{}
@@ -140,14 +140,14 @@ func (v *fakeValidator) Validate([]byte) error {
 
 var settings = caddy.DataPlaneSettings{ConfigURL: "http://lb-controller:8080/api/v1/dataplane/config", PollInterval: 5 * time.Second}
 
-func newService() (*usecase.CaddyService, *fakeRepo, *fakeValidator) {
+func newService() (*service.RouteService, *fakeRepo, *fakeValidator) {
 	repo := newFakeRepo()
 	v := &fakeValidator{}
-	return usecase.NewCaddyService(repo, caddy.NewCompiler(settings), v, settings.PollInterval), repo, v
+	return service.NewRouteService(repo, caddy.NewCompiler(settings), v), repo, v
 }
 
-func validRequest(name, host string) usecase.CreateRouteRequest {
-	return usecase.CreateRouteRequest{
+func validRequest(name, host string) service.CreateRouteRequest {
+	return service.CreateRouteRequest{
 		Name:    name,
 		Domains: []string{host},
 		Targets: []domain.UpstreamTarget{{Dial: "10.0.0.15:8080"}},
@@ -156,7 +156,7 @@ func validRequest(name, host string) usecase.CreateRouteRequest {
 
 func boolPtr(b bool) *bool { return &b }
 
-func currentNumber(svc *usecase.CaddyService) int64 {
+func currentNumber(svc *service.RouteService) int64 {
 	if rev := svc.CurrentRevision(); rev != nil {
 		return rev.RevisionNumber
 	}
@@ -239,7 +239,7 @@ func TestPatchRoute_EngineModeKeepsCRSAndDirectives(t *testing.T) {
 	}
 
 	// The dashboard's WAF-mode dropdown sends exactly this.
-	var patch usecase.PatchRouteRequest
+	var patch service.PatchRouteRequest
 	if err := json.Unmarshal([]byte(`{"waf":{"engine_mode":"DetectionOnly"}}`), &patch); err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestPatchRoute_EmptyDomainsMakesCatchAll(t *testing.T) {
 		t.Fatalf("create failed: %v", err)
 	}
 
-	var patch usecase.PatchRouteRequest
+	var patch service.PatchRouteRequest
 	if err := json.Unmarshal([]byte(`{"domains":[]}`), &patch); err != nil {
 		t.Fatal(err)
 	}
@@ -305,16 +305,16 @@ func TestCreateRoute_DuplicateHostConflicts(t *testing.T) {
 }
 
 func TestCreateRoute_Validation(t *testing.T) {
-	cases := map[string]func(r *usecase.CreateRouteRequest){
-		"bad policy":          func(r *usecase.CreateRouteRequest) { r.SelectionPolicy = "fastest" },
-		"dial without port":   func(r *usecase.CreateRouteRequest) { r.Targets[0].Dial = "10.0.0.1:" },
-		"negative weight":     func(r *usecase.CreateRouteRequest) { r.Targets[0].Weight = -5 },
-		"domain with path":    func(r *usecase.CreateRouteRequest) { r.Domains = []string{"api.example.com/v1"} },
-		"bad port":            func(r *usecase.CreateRouteRequest) { r.ListenPorts = []string{":99999"} },
-		"reserved healthport": func(r *usecase.CreateRouteRequest) { r.ListenPorts = []string{domain.HealthPort} },
-		"name too long":       func(r *usecase.CreateRouteRequest) { r.Name = strings.Repeat("a", 129) },
-		"bad waf mode":        func(r *usecase.CreateRouteRequest) { r.WAF.EngineMode = "Maybe" },
-		"duplicate target":    func(r *usecase.CreateRouteRequest) { r.Targets = append(r.Targets, r.Targets[0]) },
+	cases := map[string]func(r *service.CreateRouteRequest){
+		"bad policy":          func(r *service.CreateRouteRequest) { r.SelectionPolicy = "fastest" },
+		"dial without port":   func(r *service.CreateRouteRequest) { r.Targets[0].Dial = "10.0.0.1:" },
+		"negative weight":     func(r *service.CreateRouteRequest) { r.Targets[0].Weight = -5 },
+		"domain with path":    func(r *service.CreateRouteRequest) { r.Domains = []string{"api.example.com/v1"} },
+		"bad port":            func(r *service.CreateRouteRequest) { r.ListenPorts = []string{":99999"} },
+		"reserved healthport": func(r *service.CreateRouteRequest) { r.ListenPorts = []string{domain.HealthPort} },
+		"name too long":       func(r *service.CreateRouteRequest) { r.Name = strings.Repeat("a", 129) },
+		"bad waf mode":        func(r *service.CreateRouteRequest) { r.WAF.EngineMode = "Maybe" },
+		"duplicate target":    func(r *service.CreateRouteRequest) { r.Targets = append(r.Targets, r.Targets[0]) },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -344,7 +344,7 @@ func TestInit_ReusesOrRepublishes(t *testing.T) {
 	}
 
 	// Restart with the same routes and compiler: reuse the stored revision.
-	again := usecase.NewCaddyService(repo, caddy.NewCompiler(settings), &fakeValidator{}, settings.PollInterval)
+	again := service.NewRouteService(repo, caddy.NewCompiler(settings), &fakeValidator{})
 	if err := again.Init(ctx); err != nil {
 		t.Fatalf("init failed: %v", err)
 	}
@@ -354,7 +354,7 @@ func TestInit_ReusesOrRepublishes(t *testing.T) {
 
 	// Restart with a compiler that produces different output (e.g. a new poll interval): republish.
 	changed := caddy.DataPlaneSettings{ConfigURL: settings.ConfigURL, PollInterval: 2 * time.Second}
-	upgraded := usecase.NewCaddyService(repo, caddy.NewCompiler(changed), &fakeValidator{}, changed.PollInterval)
+	upgraded := service.NewRouteService(repo, caddy.NewCompiler(changed), &fakeValidator{})
 	if err := upgraded.Init(ctx); err != nil {
 		t.Fatalf("init failed: %v", err)
 	}
@@ -365,7 +365,8 @@ func TestInit_ReusesOrRepublishes(t *testing.T) {
 
 func TestDataPlane_TracksPodRollout(t *testing.T) {
 	svc, _, _ := newService()
-	if _, err := svc.DataPlaneConfig("caddy-0", 0, "10.42.0.5:4000"); !errors.Is(err, domain.ErrNotFound) {
+	dp := service.NewDataPlaneService(svc, settings.PollInterval)
+	if _, err := dp.Config("caddy-0", 0, "10.42.0.5:4000"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected no config before the first publish, got %v", err)
 	}
 
@@ -374,15 +375,15 @@ func TestDataPlane_TracksPodRollout(t *testing.T) {
 	}
 	current := currentNumber(svc)
 
-	if _, err := svc.DataPlaneConfig("caddy-0", current, "10.42.0.5:4000"); err != nil {
+	if _, err := dp.Config("caddy-0", current, "10.42.0.5:4000"); err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}
-	if _, err := svc.DataPlaneConfig("caddy-1", current-1, "10.42.0.6:4000"); err != nil {
+	if _, err := dp.Config("caddy-1", current-1, "10.42.0.6:4000"); err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}
 
-	pods := svc.Pods()
-	if len(pods) != 2 || pods[0].State != usecase.PodCurrent || pods[1].State != usecase.PodUpdating {
+	pods := dp.Pods()
+	if len(pods) != 2 || pods[0].State != service.PodCurrent || pods[1].State != service.PodUpdating {
 		t.Fatalf("expected caddy-0 current and caddy-1 updating, got %+v", pods)
 	}
 }
@@ -411,7 +412,7 @@ func TestConcurrentCreates_RevisionsIncreaseAndMatchDatabase(t *testing.T) {
 	}
 
 	rev := svc.CurrentRevision()
-	routes, _ := repo.ListAllActiveRoutes(context.Background())
+	routes, _ := repo.ListActiveRoutes(context.Background())
 	want, _ := caddy.NewCompiler(settings).CompileJSON(routes, rev.RevisionNumber)
 	if rev.CompiledJSON != string(want) {
 		t.Fatalf("pods would be offered a config that does not match the database")
