@@ -49,11 +49,11 @@ func main() {
 	slog.Info("Connecting to Neon PostgreSQL...")
 	pgRepo, err := postgres.NewRepository(ctx, cfg.Storage.DatabaseURL)
 	if err != nil {
-		slog.Error("Could not connect to Neon PostgreSQL", "error", err)
+		slog.Error("Database is not usable", "error", err)
 		os.Exit(1)
 	}
 	defer pgRepo.Close()
-	slog.Info("Connected to Neon PostgreSQL and verified tables.")
+	slog.Info("Connected to Neon PostgreSQL; schema version is current.")
 
 	// 4. Service layer (business logic) on top of the repository layer
 	caddyCompiler := caddy.NewCompiler(caddy.DataPlaneSettings{

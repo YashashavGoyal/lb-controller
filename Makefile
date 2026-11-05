@@ -1,4 +1,4 @@
-.PHONY: all build test run clean lint docker-build
+.PHONY: all build test run migrate clean lint docker-build
 
 APP_NAME = lb-controller
 BIN_DIR = bin
@@ -18,6 +18,11 @@ coverage:
 
 run:
 	go run ./cmd/server
+
+# Schema migrations: make migrate (up), or e.g. make migrate ARGS="down 1" / ARGS=version
+ARGS ?= up
+migrate:
+	go run ./cmd/migrate $(ARGS)
 
 clean:
 	rm -rf $(BIN_DIR) coverage.out coverage.html
