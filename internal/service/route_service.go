@@ -23,6 +23,14 @@ import (
 // the API client disconnects, so a change is either fully published or not at all.
 const applyTimeout = 30 * time.Second
 
+// revisionCheckInterval is how often an instance asks the database whether another instance
+// published a newer revision. revisionCheckTimeout bounds that check, so pods are still served
+// from memory quickly while the database is down.
+const (
+	revisionCheckInterval = time.Second
+	revisionCheckTimeout  = 2 * time.Second
+)
+
 // RouteService owns the route lifecycle: every change is validated, compiled into a new
 // config revision and published atomically with the data it was compiled from.
 type RouteService struct {
@@ -30,12 +38,15 @@ type RouteService struct {
 	compiler  ConfigCompiler
 	validator ConfigValidator
 
-	// mu serializes every change, so each revision is compiled from the latest state.
-	// This assumes a single controller replica.
+	// mu serializes changes within this instance. Across instances, every change also takes the
+	// database change lock (repo.LockChanges), so each revision is compiled from the latest state.
 	mu sync.Mutex
 
-	// current is the newest published revision, served to pods from memory.
-	current atomic.Pointer[domain.ConfigRevision]
+	// current is the newest published revision this instance knows of, served to pods from memory.
+	// It only ever moves forward; LatestRevision refreshes it from the database.
+	current   atomic.Pointer[domain.ConfigRevision]
+	checkedAt atomic.Int64 // unix nanos of the last database check for a newer revision
+	refreshMu sync.Mutex   // one database check at a time
 }
 
 func NewRouteService(repo repository.Repository, compiler ConfigCompiler, validator ConfigValidator) *RouteService {
@@ -176,14 +187,19 @@ func (s *RouteService) ListRevisions(ctx context.Context, limit int) ([]domain.C
 
 // PreviewCaddyConfig returns the config pods should be running: the newest published revision.
 func (s *RouteService) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
-	if rev := s.current.Load(); rev != nil {
-		return []byte(rev.CompiledJSON), nil
+	rev, err := s.LatestRevision(ctx, 0)
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("%w: no config has been published yet", domain.ErrNotFound)
+	if rev == nil {
+		return nil, fmt.Errorf("%w: no config has been published yet", domain.ErrNotFound)
+	}
+	return []byte(rev.CompiledJSON), nil
 }
 
 // Init loads the newest published revision at startup. If none exists, or the stored routes
 // now compile differently (for example after a controller upgrade), it publishes a fresh one.
+// It holds the change lock, so instances starting together publish at most one fresh revision.
 func (s *RouteService) Init(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, applyTimeout)
 	defer cancel()
@@ -191,48 +207,111 @@ func (s *RouteService) Init(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	latest, err := s.repo.LatestRevision(ctx)
-	if err != nil && !errors.Is(err, domain.ErrNotFound) {
-		return err
-	}
-	if latest != nil {
-		// Serve the stored revision right away, even if a fresh one is needed below.
-		s.current.Store(latest)
-
-		routes, err := s.repo.ListActiveRoutes(ctx)
-		if err != nil {
+	var rev *domain.ConfigRevision
+	reused := false
+	err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
+		if err := s.repo.LockChanges(txCtx); err != nil {
 			return err
 		}
-		recompiled, err := s.compiler.CompileJSON(routes, latest.RevisionNumber)
-		if err != nil {
+		latest, err := s.repo.LatestRevision(txCtx)
+		if err != nil && !errors.Is(err, domain.ErrNotFound) {
 			return err
 		}
-		if sameJSON(recompiled, []byte(latest.CompiledJSON)) {
-			slog.Info("Serving published config", "revision", latest.RevisionNumber)
-			return nil
-		}
-	}
-
-	var published *domain.ConfigRevision
-	err = s.repo.WithTx(ctx, func(txCtx context.Context) error {
 		routes, err := s.repo.ListActiveRoutes(txCtx)
 		if err != nil {
 			return err
 		}
-		published, err = s.publish(txCtx, "startup", routes)
+		if latest != nil {
+			// Serve the stored revision right away, even if publishing a fresh one fails below.
+			s.storeIfNewer(latest)
+
+			recompiled, err := s.compiler.CompileJSON(routes, latest.RevisionNumber)
+			if err != nil {
+				return err
+			}
+			if sameJSON(recompiled, []byte(latest.CompiledJSON)) {
+				rev, reused = latest, true
+				return nil
+			}
+		}
+		rev, err = s.publish(txCtx, "startup", routes)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	s.current.Store(published)
-	slog.Info("Published config", "trigger", "startup", "revision", published.RevisionNumber)
+
+	s.storeIfNewer(rev)
+	s.checkedAt.Store(time.Now().UnixNano())
+	if reused {
+		slog.Info("Serving published config", "revision", rev.RevisionNumber)
+	} else {
+		slog.Info("Published config", "trigger", "startup", "revision", rev.RevisionNumber)
+	}
 	return nil
 }
 
-// CurrentRevision returns the newest published revision, or nil before the first one.
+// CurrentRevision returns the newest revision this instance has in memory, or nil before the
+// first one. Use LatestRevision where revisions published by other instances matter.
 func (s *RouteService) CurrentRevision() *domain.ConfigRevision {
 	return s.current.Load()
+}
+
+// LatestRevision returns the newest published revision, including ones other controller
+// instances published. It asks the database at most once per revisionCheckInterval, or at once
+// when atLeast is newer than what this instance has (a pod is already running it). If the
+// database cannot be reached it keeps serving the revision in memory.
+func (s *RouteService) LatestRevision(ctx context.Context, atLeast int64) (*domain.ConfigRevision, error) {
+	if rev, ok := s.cachedRevision(atLeast); ok {
+		return rev, nil
+	}
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	if rev, ok := s.cachedRevision(atLeast); ok {
+		return rev, nil // another request refreshed while this one waited
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, revisionCheckTimeout)
+	defer cancel()
+
+	cur := s.current.Load()
+	number, err := s.repo.LatestRevisionNumber(ctx)
+	if err == nil && number > 0 && (cur == nil || number > cur.RevisionNumber) {
+		var rev *domain.ConfigRevision
+		if rev, err = s.repo.LatestRevision(ctx); err == nil {
+			s.storeIfNewer(rev)
+		}
+	}
+	s.checkedAt.Store(time.Now().UnixNano()) // also after a failure, so a database outage is not retried on every request
+	if err != nil {
+		if cur == nil {
+			return nil, err
+		}
+		slog.Warn("Could not check for a newer config revision; serving the one in memory", "revision", cur.RevisionNumber, "error", err)
+	}
+	return s.current.Load(), nil
+}
+
+// cachedRevision returns the in-memory revision and whether it can be served without asking the database.
+func (s *RouteService) cachedRevision(atLeast int64) (*domain.ConfigRevision, bool) {
+	cur := s.current.Load()
+	if time.Since(time.Unix(0, s.checkedAt.Load())) >= revisionCheckInterval {
+		return cur, false
+	}
+	return cur, atLeast == 0 || (cur != nil && cur.RevisionNumber >= atLeast)
+}
+
+// storeIfNewer makes rev the current revision unless this instance already has a newer one.
+func (s *RouteService) storeIfNewer(rev *domain.ConfigRevision) {
+	for {
+		cur := s.current.Load()
+		if cur != nil && cur.RevisionNumber >= rev.RevisionNumber {
+			return
+		}
+		if s.current.CompareAndSwap(cur, rev) {
+			return
+		}
+	}
 }
 
 // apply runs mutate, compiles the resulting state, validates it and saves it as a new
@@ -247,6 +326,10 @@ func (s *RouteService) apply(ctx context.Context, trigger, routeID string, mutat
 
 	var published *domain.ConfigRevision
 	err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
+		// Wait for changes on other instances first, so everything below sees their results.
+		if err := s.repo.LockChanges(txCtx); err != nil {
+			return err
+		}
 		if err := mutate(txCtx); err != nil {
 			return err
 		}
@@ -265,7 +348,7 @@ func (s *RouteService) apply(ctx context.Context, trigger, routeID string, mutat
 		return err
 	}
 
-	s.current.Store(published)
+	s.storeIfNewer(published)
 	return nil
 }
 

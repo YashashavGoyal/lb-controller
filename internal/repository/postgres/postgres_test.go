@@ -80,3 +80,82 @@ func TestPostgresRepository_NeonIntegration(t *testing.T) {
 		t.Fatalf("failed to delete test route: %v", err)
 	}
 }
+
+func TestPostgresRepository_ChangeLockAndPods(t *testing.T) {
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("TEST_DATABASE_URL not set, skipping live database test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	repo, err := postgres.NewRepository(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping live test: %v", err)
+	}
+	defer repo.Close()
+
+	if err := repo.LockChanges(ctx); err == nil {
+		t.Fatalf("LockChanges outside a transaction must fail")
+	}
+
+	// A second transaction waits for the first one's lock until it commits.
+	const hold = 500 * time.Millisecond
+	locked := make(chan struct{})
+	firstDone := make(chan time.Time, 1)
+	go func() {
+		_ = repo.WithTx(ctx, func(txCtx context.Context) error {
+			if err := repo.LockChanges(txCtx); err != nil {
+				t.Errorf("first lock failed: %v", err)
+			}
+			close(locked)
+			time.Sleep(hold)
+			return nil
+		})
+		firstDone <- time.Now()
+	}()
+	<-locked
+	var acquired time.Time
+	if err := repo.WithTx(ctx, func(txCtx context.Context) error {
+		err := repo.LockChanges(txCtx)
+		acquired = time.Now()
+		return err
+	}); err != nil {
+		t.Fatalf("second lock failed: %v", err)
+	}
+	if released := <-firstDone; acquired.Before(released.Add(-50 * time.Millisecond)) {
+		t.Fatalf("second transaction got the lock before the first one finished")
+	}
+
+	if _, err := repo.LatestRevisionNumber(ctx); err != nil {
+		t.Fatalf("LatestRevisionNumber failed: %v", err)
+	}
+
+	// Pods: save, update, list, forget.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	name := "test-pod-" + now.Format("150405.000000")
+	for rev := int64(1); rev <= 2; rev++ {
+		if err := repo.SavePod(ctx, domain.DataPlanePod{Name: name, Revision: rev, RemoteAddr: "10.0.0.1:1", LastSeen: now}); err != nil {
+			t.Fatalf("SavePod failed: %v", err)
+		}
+	}
+	pods, err := repo.ListPods(ctx, now.Add(-time.Second))
+	if err != nil {
+		t.Fatalf("ListPods failed: %v", err)
+	}
+	found := false
+	for _, p := range pods {
+		if p.Name == name {
+			found = p.Revision == 2
+		}
+	}
+	if !found {
+		t.Fatalf("expected %s at revision 2 in %+v", name, pods)
+	}
+	if err := repo.DeletePodsSeenBefore(ctx, now.Add(time.Second)); err != nil {
+		t.Fatalf("DeletePodsSeenBefore failed: %v", err)
+	}
+	if pods, _ := repo.ListPods(ctx, now.Add(-time.Second)); len(pods) != 0 {
+		t.Fatalf("expected old pods to be forgotten, got %+v", pods)
+	}
+}

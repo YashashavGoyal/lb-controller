@@ -109,6 +109,21 @@ func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) er
 	return tx.Commit(ctx)
 }
 
+// changeLockKey identifies the cluster-wide "one change at a time" advisory lock.
+const changeLockKey int64 = 0x6c62_6374_726c // "lbctrl"
+
+// LockChanges takes a transaction-level advisory lock, so every controller instance sharing
+// the database applies changes one at a time. Postgres releases it when the transaction ends,
+// even if the instance dies, and it works through a transaction-mode pooler.
+func (r *Repository) LockChanges(ctx context.Context) error {
+	tx, ok := ctx.Value(txKey{}).(pgx.Tx)
+	if !ok {
+		return errors.New("LockChanges must be called inside WithTx")
+	}
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, changeLockKey)
+	return err
+}
+
 func (r *Repository) db(ctx context.Context) querier {
 	if tx, ok := ctx.Value(txKey{}).(pgx.Tx); ok {
 		return tx

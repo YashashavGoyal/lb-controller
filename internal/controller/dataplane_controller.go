@@ -2,6 +2,7 @@ package controller
 
 import (
 	"compress/gzip"
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -14,9 +15,9 @@ import (
 
 // DataPlaneService is the business logic the data-plane endpoints call.
 type DataPlaneService interface {
-	Config(podName string, runningRevision int64, remoteAddr string) (*domain.ConfigRevision, error)
-	CurrentRevision() *domain.ConfigRevision
-	Pods() []service.PodStatus
+	Config(ctx context.Context, podName string, runningRevision int64, remoteAddr string) (*domain.ConfigRevision, error)
+	CurrentRevision(ctx context.Context) (*domain.ConfigRevision, error)
+	Pods(ctx context.Context) ([]service.PodStatus, error)
 }
 
 // DataPlaneController serves config to the Caddy pods. It is separate from the user-facing
@@ -34,7 +35,7 @@ func NewDataPlaneController(service DataPlaneService) *DataPlaneController {
 // skips the reload itself when the body has not changed.
 func (c *DataPlaneController) Config(w http.ResponseWriter, r *http.Request) {
 	running, _ := strconv.ParseInt(r.Header.Get(caddy.RevisionHeader), 10, 64)
-	rev, err := c.service.Config(r.Header.Get(caddy.PodNameHeader), running, r.RemoteAddr)
+	rev, err := c.service.Config(r.Context(), r.Header.Get(caddy.PodNameHeader), running, r.RemoteAddr)
 	if errors.Is(err, domain.ErrNotFound) {
 		// Caddy treats this as a failed fetch and retries next interval, keeping its current config.
 		ErrorJSON(w, r, http.StatusServiceUnavailable, "No Config Published", err.Error(), nil)
@@ -59,9 +60,13 @@ func (c *DataPlaneController) Config(w http.ResponseWriter, r *http.Request) {
 
 // Pods handles GET /api/v1/dataplane/pods.
 func (c *DataPlaneController) Pods(w http.ResponseWriter, r *http.Request) {
-	pods := c.service.Pods()
+	pods, err := c.service.Pods(r.Context())
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
 	var current int64
-	if rev := c.service.CurrentRevision(); rev != nil {
+	if rev, err := c.service.CurrentRevision(r.Context()); err == nil && rev != nil {
 		current = rev.RevisionNumber
 	}
 	updated := 0

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"runtime"
 	"time"
@@ -20,7 +21,7 @@ var startTime = time.Now().UTC()
 type HealthService interface {
 	Ready(ctx context.Context) error
 	CurrentRevision() *domain.ConfigRevision
-	Pods() []service.PodStatus
+	Pods(ctx context.Context) ([]service.PodStatus, error)
 }
 
 // RequestCounter reports how many HTTP requests the server has handled.
@@ -87,16 +88,7 @@ func (h *HealthController) Metrics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.checker != nil {
-		states := map[string]int{service.PodCurrent: 0, service.PodUpdating: 0, service.PodStale: 0}
-		for _, p := range h.checker.Pods() {
-			states[p.State]++
-		}
-		fmt.Fprintf(w, "# HELP lb_control_plane_dataplane_pods Data-plane pods by rollout state\n")
-		fmt.Fprintf(w, "# TYPE lb_control_plane_dataplane_pods gauge\n")
-		for _, state := range []string{service.PodCurrent, service.PodUpdating, service.PodStale} {
-			fmt.Fprintf(w, "lb_control_plane_dataplane_pods{state=%q} %d\n", state, states[state])
-		}
-		fmt.Fprintf(w, "\n")
+		h.writePodGauges(r.Context(), w)
 	}
 
 	fmt.Fprintf(w, "# HELP lb_control_plane_goroutines Number of active goroutines\n")
@@ -106,6 +98,24 @@ func (h *HealthController) Metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP lb_control_plane_memory_alloc_bytes Bytes allocated and still in use\n")
 	fmt.Fprintf(w, "# TYPE lb_control_plane_memory_alloc_bytes gauge\n")
 	fmt.Fprintf(w, "lb_control_plane_memory_alloc_bytes %d\n", mem.Alloc)
+}
+
+// writePodGauges writes pod counts by rollout state; they are left out if the pod list cannot be read.
+func (h *HealthController) writePodGauges(ctx context.Context, w io.Writer) {
+	pods, err := h.checker.Pods(ctx)
+	if err != nil {
+		return
+	}
+	states := map[string]int{service.PodCurrent: 0, service.PodUpdating: 0, service.PodStale: 0}
+	for _, p := range pods {
+		states[p.State]++
+	}
+	fmt.Fprintf(w, "# HELP lb_control_plane_dataplane_pods Data-plane pods by rollout state\n")
+	fmt.Fprintf(w, "# TYPE lb_control_plane_dataplane_pods gauge\n")
+	for _, state := range []string{service.PodCurrent, service.PodUpdating, service.PodStale} {
+		fmt.Fprintf(w, "lb_control_plane_dataplane_pods{state=%q} %d\n", state, states[state])
+	}
+	fmt.Fprintf(w, "\n")
 }
 
 func (h *HealthController) Ping(w http.ResponseWriter, r *http.Request) {
