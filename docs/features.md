@@ -1,17 +1,23 @@
 # Host360 Load Balancer: Feature List
 
-Oct 29, 2026 · @Yashsshav
+Oct 29, 2026 · Updated Nov 5, 2026 · @Yashsshav
 
-The Host360 Load Balancer will offer 54 features: 31 at launch, 13 later and 10 in the L4 phase. AWS and Cloudflare features that need ML scoring, a global edge network or their own platforms are left out for now.
+The Host360 Load Balancer will offer 61 features: 36 at launch, 15 later and 10 in the L4 phase. AWS and Cloudflare features that need ML scoring, a global edge network or their own platforms are left out for now. How these features are delivered is described in [architecture.md](architecture.md).
 
 ## Platform
 
 | Feature | When |
 | --- | --- |
 | Dedicated LB per tenant (isolated VM) | Launch |
-| High availability (standby VM with shared virtual IP) | Launch |
+| Access control: only members of an organization can view or change its LBs | Launch |
+| Create and delete LBs from the console | Launch |
+| Automatic recovery: a failed LB VM is rebooted or replaced and keeps the same IP | Launch |
+| Keeps serving traffic when the control plane is down | Launch |
 | REST API and web console for all LB and WAF config | Launch |
 | Zero-downtime config changes | Launch |
+| Config history (every change saved as a numbered revision) | Launch |
+| Roll back to an earlier config | Later |
+| Edit the LB's firewall rules | Later |
 
 ## L7 load balancing
 
@@ -24,6 +30,7 @@ The Host360 Load Balancer will offer 54 features: 31 at launch, 13 later and 10 
 | Fixed custom responses (e.g. maintenance page) | Launch |
 | Algorithms: round robin, weighted, least connections, IP hash | Launch |
 | Active and passive health checks | Launch |
+| Backend health in the console | Launch |
 | Sticky sessions | Launch |
 | Connection draining | Launch |
 | Client IP headers (X-Forwarded-For, X-Real-IP) | Launch |
@@ -91,3 +98,9 @@ All L4 features ship in the L4 phase, after the L7 launch.
 | Connection metrics and flow logs | L4 phase |
 
 Anycast IPs, Direct Server Return and line-rate throughput need a separate kernel-level network tier and are not part of this phase.
+
+## Changes on Nov 5, 2026
+
+- High availability is now automatic recovery. The standby VM with a shared virtual IP (keepalived) is dropped: the control plane reboots or replaces a failed VM and moves its floating IP.
+- Added at launch: access control per organization, creating and deleting LBs from the console, serving through control plane outages, config history and backend health in the console.
+- Added for later: config rollback and user-editable firewall rules.

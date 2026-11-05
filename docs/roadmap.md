@@ -1,122 +1,132 @@
 # Host360 Load Balancer: Feature Roadmap
 
-Oct 29, 2026 · Single tenant first. Multi-tenant and VM creation from the UI wait for OpenStack API permission.
+Oct 29, 2026 · Updated Nov 5, 2026 · Built to the design in [architecture.md](architecture.md). Prototype first, then the OpenStack integration, then the rest of the launch features.
 
 Status: ✅ Done · 🟡 Partly done · ❌ Not started
 
 ## Target deployment
 
-Two VMs in active/standby. Each VM runs its own single-node K3s with 3 Caddy + Coraza pods. Keepalived moves one shared virtual IP to the standby VM if the active VM fails. Both VMs pull the same config from the controller, so the standby is always ready.
+![Host360 Load Balancer architecture](architecture.svg)
 
-```
-                    Shared virtual IP (keepalived)
-                     │                      ┆ (moves on failure)
-          ┌──────────▼─────────┐  ┌─────────▼──────────┐
-          │ VM 1 (active)      │  │ VM 2 (standby)     │
-          │ K3s: 3 Caddy pods  │  │ K3s: 3 Caddy pods  │
-          └──────────┬─────────┘  └─────────┬──────────┘
-                     │  pull config every few seconds
-                     ▼                      ▼
-                 lb-controller ──► Database (routes, certificates)
-```
+One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull their config from `lb-controller`, which runs on a Kubernetes cluster of 3 VMs. If an LB VM fails, the control plane reboots it, or replaces it and moves the floating IP to the new VM. There is no standby VM and no keepalived.
 
 ## Priority order
 
-### Step 0: Foundation
+### Already done
 
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 1 | Pull-based config: every pod fetches its config from the controller | ❌ | New and restarted pods configure themselves; admin port stays inside the pod |
-| 2 | Config validation in the controller before saving | ❌ | Bad config still gets an instant error in the UI |
-| 3 | Shared certificate storage across all pods and both VMs | ❌ | Stops each pod requesting its own certificate |
-| 4 | Per-pod status in the UI (which config each pod runs) | ❌ | e.g. "6/6 pods on revision 42" |
-| 5 | High availability: 2 VMs with keepalived and a shared IP | ❌ | Needs the VIP allowed on both VM ports in OpenStack |
+| 1 | Pull-based config: every pod fetches its config from the controller | ✅ | Admin port stays on localhost |
+| 2 | Config validation in the controller before saving | ✅ | Same Caddy + Coraza code as the pods |
+| 3 | Config history (numbered revisions) | ✅ | |
+| 4 | Per-pod status (which revision each pod runs) | ✅ | `GET /api/v1/dataplane/pods` and the console |
+| 5 | Keeps serving when the control plane is down | ✅ | Pods start from their last good config |
 | 6 | REST API and web console | ✅ | Grows with every feature |
 | 7 | Zero-downtime config changes | ✅ | |
 
-### Step 1: L7 routing
+### Step 0: Prototype (Nov 6, 2026)
 
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 8 | Host / domain routing | ✅ | |
-| 9 | Algorithms: round robin, weighted, least connections, IP hash | ✅ | |
-| 10 | Path-based routing | ❌ | |
-| 11 | Header, method and query routing | ❌ | |
-| 12 | Active and passive health checks | ❌ | |
-| 13 | Redirects and URL rewrites | 🟡 | HTTP to HTTPS redirect works; custom redirects and rewrites do not |
-| 14 | Fixed custom responses (e.g. maintenance page) | ❌ | |
-| 15 | Sticky sessions | ❌ | |
-| 16 | Connection draining | ❌ | |
-| 17 | Client IP headers (X-Forwarded-For, X-Real-IP) | 🟡 | X-Forwarded-For is sent; X-Real-IP is not |
-| 18 | Compression (gzip, zstd) | ❌ | |
-| 19 | HTTP/2, HTTP/3, WebSocket and gRPC | 🟡 | HTTP/2 and WebSocket work; HTTP/3 needs UDP 443 open; gRPC needs a backend setting |
+| 8 | Management cluster: K3s on 3 VMs with `lb-controller`, Postgres and ClickHouse | ❌ | |
+| 9 | LB VM with 2 Caddy + Coraza pods | 🟡 | `setup.sh` installs K3s and 2 pods; becomes the golden image in #16 |
+| 10 | Multi-tenancy: each organization sees and changes only its own LBs | ❌ | Host360 token gives `org_id`; new `lbs` table; routes belong to an `lb_id` |
+| 11 | Signed ticket per VM for config polls | 🟡 | Today every pod shares one `DATAPLANE_TOKEN` |
+| 12 | Active health checks on backends | 🟡 | Health check path and interval are stored but not yet sent to Caddy |
+| 13 | Backend health in the console | ❌ | Pods report it on each poll; needs #12 |
+| 14 | Vector on the LB VM ships logs to ClickHouse, with a log view in the console | ❌ | |
+| 15 | Watchdog detects a down LB VM | ❌ | Polls stop and `/healthz` on the floating IP fails |
 
-### Step 2: TLS and certificates
+### Step 1: OpenStack integration
 
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 20 | TLS termination with SNI (many domains per LB) | 🟡 | Works on :443; no per-listener settings |
-| 21 | Automatic certificates (Let's Encrypt) | 🟡 | Works when DNS points at the LB; no status in the UI |
-| 22 | Upload your own certificate | ❌ | |
-| 23 | TLS policy presets (TLS 1.2 / 1.3, ciphers) | ❌ | |
+| 16 | Golden VM image (Rocky 10, K3s, Caddy + Coraza, Vector) | ❌ | Replaces `setup.sh` |
+| 17 | Create and delete LBs from the console | ❌ | VM, floating IP, `lb-system` and `lb-user` security groups, cloud-init ticket |
+| 18 | Automatic recovery: reboot, else replace the VM and move the floating IP | ❌ | Needs #15 |
+| 19 | Shared certificate storage in the database | ❌ | Both pods and replacement VMs use the same certificates |
+| 20 | Production database | ❌ | Neon is for testing only |
 
-### Step 3: WAF
-
-| # | Feature | Status | Notes |
-| --- | --- | --- | --- |
-| 24 | OWASP Core Rule Set protection | ✅ | On by default |
-| 25 | Block and detection-only modes | ✅ | |
-| 26 | Custom rules | ✅ | Raw SecLang |
-| 27 | IP allow and block lists | ❌ | |
-| 28 | Rule exclusions to fix false positives | ❌ | |
-| 29 | Request body inspection (JSON, forms, uploads) | 🟡 | Coraza defaults are on; no settings exposed |
-
-### Step 4: Logs and monitoring
+### Step 2: L7 routing
 
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 30 | Access logs (structured JSON) | ❌ | |
-| 31 | Real-time metrics (requests, errors, latency) | ❌ | Only the controller's own metrics exist |
-| 32 | Live log streaming (LB and WAF) | ❌ | |
-| 33 | WAF security events log | ❌ | |
-| 34 | Request storage for analytics | ❌ | |
+| 21 | Host / domain routing | ✅ | |
+| 22 | Algorithms: round robin, weighted, least connections, IP hash | ✅ | |
+| 23 | Path-based routing | ❌ | |
+| 24 | Header, method and query routing | ❌ | |
+| 25 | Passive health checks | ❌ | Active checks are #12 |
+| 26 | Redirects and URL rewrites | 🟡 | HTTP to HTTPS redirect works; custom redirects and rewrites do not |
+| 27 | Fixed custom responses (e.g. maintenance page) | ❌ | |
+| 28 | Sticky sessions | ❌ | |
+| 29 | Connection draining | ❌ | Also used when pods restart or a VM is replaced |
+| 30 | Client IP headers (X-Forwarded-For, X-Real-IP) | 🟡 | X-Forwarded-For is sent; X-Real-IP is not |
+| 31 | Compression (gzip, zstd) | ❌ | |
+| 32 | HTTP/2, HTTP/3, WebSocket and gRPC | 🟡 | HTTP/2 and WebSocket work; HTTP/3 needs UDP 443 in `lb-user`; gRPC needs a backend setting |
+
+### Step 3: TLS and certificates
+
+| # | Feature | Status | Notes |
+| --- | --- | --- | --- |
+| 33 | TLS termination with SNI (many domains per LB) | 🟡 | Works on :443; no per-listener settings |
+| 34 | Automatic certificates (Let's Encrypt) | 🟡 | Works when DNS points at the LB; needs #19 to share certificates |
+| 35 | Upload your own certificate | ❌ | Needs #19 |
+| 36 | TLS policy presets (TLS 1.2 / 1.3, ciphers) | ❌ | |
+
+### Step 4: WAF
+
+| # | Feature | Status | Notes |
+| --- | --- | --- | --- |
+| 37 | OWASP Core Rule Set protection | ✅ | On by default |
+| 38 | Block and detection-only modes | ✅ | |
+| 39 | Custom rules | ✅ | Raw SecLang |
+| 40 | IP allow and block lists | ❌ | |
+| 41 | Rule exclusions to fix false positives | ❌ | |
+| 42 | Request body inspection (JSON, forms, uploads) | 🟡 | Coraza defaults are on; no settings exposed |
+
+### Step 5: Logs and monitoring
+
+| # | Feature | Status | Notes |
+| --- | --- | --- | --- |
+| 43 | Access logs (structured JSON) | ❌ | Builds on #14 |
+| 44 | Real-time metrics (requests, errors, latency) | ❌ | Vector reads Caddy metrics into ClickHouse |
+| 45 | Live log streaming (LB and WAF) | ❌ | Design decided when this is built |
+| 46 | WAF security events log | ❌ | |
+| 47 | Request storage for analytics | ❌ | ClickHouse |
 
 ### Later
 
 | # | Feature | Status |
 | --- | --- | --- |
-| 35 | Canary and blue-green deployments | ❌ |
-| 36 | Failover to a backup target group | ❌ |
-| 37 | Rate limiting | ❌ |
-| 38 | Certificate dashboard and expiry alerts | ❌ |
-| 39 | Mutual TLS (client certificates) | ❌ |
-| 40 | Geo blocking by country | ❌ |
-| 41 | Rate-based WAF rules | ❌ |
-| 42 | AI bot crawl control (GPTBot, ClaudeBot, Googlebot, etc.) | ❌ |
-| 43 | Verified bot detection | ❌ |
-| 44 | JavaScript challenge / CAPTCHA | ❌ |
-| 45 | Security analytics dashboard | ❌ |
-| 46 | Alerts (errors, latency, attacks) | ❌ |
-| 47 | Traffic shadowing | ❌ |
-
-### Parked until OpenStack API permission
-
-| # | Feature | Status |
-| --- | --- | --- |
-| 48 | Dedicated LB per tenant (isolated VM) | ❌ |
-| 49 | Create and delete LB VMs from the UI | ❌ |
+| 48 | Roll back to an earlier config | ❌ |
+| 49 | Edit the LB's firewall rules | ❌ |
+| 50 | Canary and blue-green deployments | ❌ |
+| 51 | Failover to a backup target group | ❌ |
+| 52 | Rate limiting | ❌ |
+| 53 | Certificate dashboard and expiry alerts | ❌ |
+| 54 | Mutual TLS (client certificates) | ❌ |
+| 55 | Geo blocking by country | ❌ |
+| 56 | Rate-based WAF rules | ❌ |
+| 57 | AI bot crawl control (GPTBot, ClaudeBot, Googlebot, etc.) | ❌ |
+| 58 | Verified bot detection | ❌ |
+| 59 | JavaScript challenge / CAPTCHA | ❌ |
+| 60 | Security analytics dashboard | ❌ |
+| 61 | Alerts (errors, latency, attacks) | ❌ |
+| 62 | Traffic shadowing | ❌ |
+| 63 | Upgrade every LB VM in waves (canary, 10%, all) | ❌ |
+| 64 | Ticket expiry with automatic renewal | ❌ |
 
 ### L4 phase (after the L7 launch)
 
 | # | Feature | Status |
 | --- | --- | --- |
-| 50 | TCP load balancing | ❌ |
-| 51 | UDP load balancing | ❌ |
-| 52 | TCP and UDP on the same port | ❌ |
-| 53 | TLS passthrough (route by SNI, no decryption) | ❌ |
-| 54 | TLS termination for TCP services | ❌ |
-| 55 | PROXY protocol v1/v2 | ❌ |
-| 56 | L4 algorithms: round robin, least connections, consistent hashing | ❌ |
-| 57 | TCP health checks (plus HTTP checks on TCP targets) | ❌ |
-| 58 | L4 connection draining | ❌ |
-| 59 | Connection metrics and flow logs | ❌ |
+| 65 | TCP load balancing | ❌ |
+| 66 | UDP load balancing | ❌ |
+| 67 | TCP and UDP on the same port | ❌ |
+| 68 | TLS passthrough (route by SNI, no decryption) | ❌ |
+| 69 | TLS termination for TCP services | ❌ |
+| 70 | PROXY protocol v1/v2 | ❌ |
+| 71 | L4 algorithms: round robin, least connections, consistent hashing | ❌ |
+| 72 | TCP health checks (plus HTTP checks on TCP targets) | ❌ |
+| 73 | L4 connection draining | ❌ |
+| 74 | Connection metrics and flow logs | ❌ |

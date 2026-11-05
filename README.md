@@ -6,27 +6,9 @@ An industrial-grade, production-ready Control Plane for orchestrating Layer 7 Lo
 
 ## 1. System Architecture
 
-```text
-[ Web console / API client ]
-            │  REST JSON
-            ▼
-┌────────────────────────────────────────────────────────┐
-│             GO CONTROL PLANE (lb-controller)           │
-│  [Middlewares: RateLimit, CORS, RequestID, Recovery]   │
-│  [REST Handlers & RFC 7807 Problem Details]            │
-│  [Compile → validate with built-in Caddy + Coraza]     │
-│  [Save as numbered revision in one DB transaction]     │
-└──────────────────────────┬─────────────────────────────┘
-                           ▲  GET /api/v1/dataplane/config  (every 5s, data-plane token)
-              ┌────────────┴─────────────┐
-              │  VM (K3s)                │
-              │  caddy-0   caddy-1       │  Caddy + Coraza WAF, admin API on localhost only
-              │  80 / 443 via K3s LB     │  last good config saved on disk (--resume)
-              └────────────┬─────────────┘
-             ┌─────────────┴─────────────┐
-             ▼                           ▼
-      Backend Pod / VM            Backend Pod / VM
-```
+![Host360 Load Balancer architecture](docs/architecture.svg)
+
+Each tenant gets its own LB VM (Rocky 10, K3s, 2 Caddy + Coraza pods) that pulls its config from `lb-controller` every 5 seconds. `lb-controller` runs on a Kubernetes cluster of 3 VMs and watches the LB VMs. The full design is in [docs/architecture.md](docs/architecture.md), the feature list in [docs/features.md](docs/features.md) and the build order in [docs/roadmap.md](docs/roadmap.md).
 
 ### Production Guarantees
 - **Validated Before Publishing**: Every change is compiled and checked with the same Caddy + Coraza code the pods run. An invalid SecLang rule returns 422 and nothing is saved.
