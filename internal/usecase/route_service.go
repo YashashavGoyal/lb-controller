@@ -25,9 +25,9 @@ const applyTimeout = 30 * time.Second
 
 type CaddyRepository interface {
 	WithTx(ctx context.Context, fn func(ctx context.Context) error) error
-	SaveRouteWithTx(ctx context.Context, route *domain.CaddyRoute) error
+	SaveRoute(ctx context.Context, route *domain.CaddyRoute) error
 	GetRouteByID(ctx context.Context, id string) (*domain.CaddyRoute, error)
-	ListAllActiveRoutes(ctx context.Context) ([]domain.CaddyRoute, error)
+	ListActiveRoutes(ctx context.Context) ([]domain.CaddyRoute, error)
 	DeleteRoute(ctx context.Context, id string) error
 	NextRevisionNumber(ctx context.Context) (int64, error)
 	SaveRevision(ctx context.Context, rev *domain.ConfigRevision) error
@@ -107,7 +107,7 @@ func (s *CaddyService) CreateRoute(ctx context.Context, req CreateRouteRequest) 
 	}
 
 	err = s.apply(ctx, "create", route.ID, func(ctx context.Context) error {
-		return s.repo.SaveRouteWithTx(ctx, route)
+		return s.repo.SaveRoute(ctx, route)
 	})
 	if err != nil {
 		return nil, err
@@ -142,7 +142,7 @@ func (s *CaddyService) replaceRoute(ctx context.Context, trigger, id string, nex
 		if err != nil {
 			return err
 		}
-		return s.repo.SaveRouteWithTx(ctx, updated)
+		return s.repo.SaveRoute(ctx, updated)
 	})
 	if err != nil {
 		return nil, err
@@ -203,7 +203,7 @@ func (s *CaddyService) GetRoute(ctx context.Context, id string) (*domain.CaddyRo
 
 // ListRoutes returns all active configured routes.
 func (s *CaddyService) ListRoutes(ctx context.Context) ([]domain.CaddyRoute, error) {
-	return s.repo.ListAllActiveRoutes(ctx)
+	return s.repo.ListActiveRoutes(ctx)
 }
 
 // DeleteRoute removes a route and publishes the new config revision.
@@ -251,7 +251,7 @@ func (s *CaddyService) Init(ctx context.Context) error {
 		// Serve the stored revision right away, even if a fresh one is needed below.
 		s.current.Store(latest)
 
-		routes, err := s.repo.ListAllActiveRoutes(ctx)
+		routes, err := s.repo.ListActiveRoutes(ctx)
 		if err != nil {
 			return err
 		}
@@ -267,7 +267,7 @@ func (s *CaddyService) Init(ctx context.Context) error {
 
 	var published *domain.ConfigRevision
 	err = s.repo.WithTx(ctx, func(txCtx context.Context) error {
-		routes, err := s.repo.ListAllActiveRoutes(txCtx)
+		routes, err := s.repo.ListActiveRoutes(txCtx)
 		if err != nil {
 			return err
 		}
@@ -311,7 +311,7 @@ func (s *CaddyService) apply(ctx context.Context, trigger, routeID string, mutat
 			return err
 		}
 
-		routes, err := s.repo.ListAllActiveRoutes(txCtx)
+		routes, err := s.repo.ListActiveRoutes(txCtx)
 		if err != nil {
 			return err
 		}

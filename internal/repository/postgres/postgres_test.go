@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lb/control-plane/internal/adapter/repository/postgres"
 	"github.com/lb/control-plane/internal/domain"
+	"github.com/lb/control-plane/internal/repository/postgres"
 )
 
 func TestPostgresRepository_NeonIntegration(t *testing.T) {
@@ -56,7 +56,7 @@ func TestPostgresRepository_NeonIntegration(t *testing.T) {
 	}
 
 	// 1. Transactional Save
-	if err := repo.SaveRouteWithTx(ctx, testRoute); err != nil {
+	if err := repo.SaveRoute(ctx, testRoute); err != nil {
 		t.Fatalf("failed to save route to Neon DB: %v", err)
 	}
 

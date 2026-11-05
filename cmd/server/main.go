@@ -13,8 +13,8 @@ import (
 	"github.com/lb/control-plane/api"
 	"github.com/lb/control-plane/config"
 	"github.com/lb/control-plane/internal/adapter/handler"
-	"github.com/lb/control-plane/internal/adapter/repository/postgres"
 	"github.com/lb/control-plane/internal/caddy"
+	"github.com/lb/control-plane/internal/repository/postgres"
 	"github.com/lb/control-plane/internal/usecase"
 	"github.com/lb/control-plane/ui"
 )

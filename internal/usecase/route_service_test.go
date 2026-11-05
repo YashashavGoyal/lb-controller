@@ -53,7 +53,7 @@ func (f *fakeRepo) WithTx(ctx context.Context, fn func(ctx context.Context) erro
 	return nil
 }
 
-func (f *fakeRepo) SaveRouteWithTx(_ context.Context, r *domain.CaddyRoute) error {
+func (f *fakeRepo) SaveRoute(_ context.Context, r *domain.CaddyRoute) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.routes[r.ID] = clone(*r)
@@ -71,7 +71,7 @@ func (f *fakeRepo) GetRouteByID(_ context.Context, id string) (*domain.CaddyRout
 	return &c, nil
 }
 
-func (f *fakeRepo) ListAllActiveRoutes(context.Context) ([]domain.CaddyRoute, error) {
+func (f *fakeRepo) ListActiveRoutes(context.Context) ([]domain.CaddyRoute, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := []domain.CaddyRoute{}
@@ -411,7 +411,7 @@ func TestConcurrentCreates_RevisionsIncreaseAndMatchDatabase(t *testing.T) {
 	}
 
 	rev := svc.CurrentRevision()
-	routes, _ := repo.ListAllActiveRoutes(context.Background())
+	routes, _ := repo.ListActiveRoutes(context.Background())
 	want, _ := caddy.NewCompiler(settings).CompileJSON(routes, rev.RevisionNumber)
 	if rev.CompiledJSON != string(want) {
 		t.Fatalf("pods would be offered a config that does not match the database")
