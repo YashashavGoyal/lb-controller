@@ -1,8 +1,7 @@
-package handler
+package controller
 
 import (
 	"compress/gzip"
-	"crypto/subtle"
 	"errors"
 	"net/http"
 	"strconv"
@@ -13,27 +12,29 @@ import (
 	"github.com/lb/control-plane/internal/service"
 )
 
-// DataPlaneHandler serves config to the Caddy pods. It is separate from the user-facing
-// API and has its own token, because the config will carry TLS private keys.
-type DataPlaneHandler struct {
-	service *service.DataPlaneService
-	token   string
+// DataPlaneService is the business logic the data-plane endpoints call.
+type DataPlaneService interface {
+	Config(podName string, runningRevision int64, remoteAddr string) (*domain.ConfigRevision, error)
+	CurrentRevision() *domain.ConfigRevision
+	Pods() []service.PodStatus
 }
 
-func NewDataPlaneHandler(service *service.DataPlaneService, token string) *DataPlaneHandler {
-	return &DataPlaneHandler{service: service, token: token}
+// DataPlaneController serves config to the Caddy pods. It is separate from the user-facing
+// API; the router guards its config endpoint with the data-plane token, because the config
+// will carry TLS private keys.
+type DataPlaneController struct {
+	service DataPlaneService
+}
+
+func NewDataPlaneController(service DataPlaneService) *DataPlaneController {
+	return &DataPlaneController{service: service}
 }
 
 // Config handles GET /api/v1/dataplane/config. Caddy calls it every poll interval and
 // skips the reload itself when the body has not changed.
-func (h *DataPlaneHandler) Config(w http.ResponseWriter, r *http.Request) {
-	if !h.authorized(r) {
-		ErrorJSON(w, r, http.StatusUnauthorized, "Unauthorized", "A valid data-plane token is required", nil)
-		return
-	}
-
+func (c *DataPlaneController) Config(w http.ResponseWriter, r *http.Request) {
 	running, _ := strconv.ParseInt(r.Header.Get(caddy.RevisionHeader), 10, 64)
-	rev, err := h.service.Config(r.Header.Get(caddy.PodNameHeader), running, r.RemoteAddr)
+	rev, err := c.service.Config(r.Header.Get(caddy.PodNameHeader), running, r.RemoteAddr)
 	if errors.Is(err, domain.ErrNotFound) {
 		// Caddy treats this as a failed fetch and retries next interval, keeping its current config.
 		ErrorJSON(w, r, http.StatusServiceUnavailable, "No Config Published", err.Error(), nil)
@@ -57,10 +58,10 @@ func (h *DataPlaneHandler) Config(w http.ResponseWriter, r *http.Request) {
 }
 
 // Pods handles GET /api/v1/dataplane/pods.
-func (h *DataPlaneHandler) Pods(w http.ResponseWriter, r *http.Request) {
-	pods := h.service.Pods()
+func (c *DataPlaneController) Pods(w http.ResponseWriter, r *http.Request) {
+	pods := c.service.Pods()
 	var current int64
-	if rev := h.service.CurrentRevision(); rev != nil {
+	if rev := c.service.CurrentRevision(); rev != nil {
 		current = rev.RevisionNumber
 	}
 	updated := 0
@@ -76,9 +77,4 @@ func (h *DataPlaneHandler) Pods(w http.ResponseWriter, r *http.Request) {
 		"updated":          updated,
 		"total":            len(pods),
 	})
-}
-
-func (h *DataPlaneHandler) authorized(r *http.Request) bool {
-	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return ok && h.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(h.token)) == 1
 }

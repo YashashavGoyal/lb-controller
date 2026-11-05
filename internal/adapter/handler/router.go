@@ -1,69 +1,67 @@
 package handler
 
 import (
-	"fmt"
 	"io/fs"
 	"net/http"
 
 	"github.com/lb/control-plane/config"
 	"github.com/lb/control-plane/internal/adapter/handler/middleware"
+	"github.com/lb/control-plane/internal/controller"
 )
 
 type RouterDependencies struct {
-	RouteHandler     *CaddyHandler
-	DataPlaneHandler *DataPlaneHandler
-	HealthHandler    *HealthHandler
-	Config           *config.Config
-	OpenAPISpec      []byte
-	UI               fs.FS // dashboard files; nil disables the dashboard
+	Routes         *controller.RouteController
+	DataPlane      *controller.DataPlaneController
+	Health         *controller.HealthController
+	Docs           *controller.DocsController
+	RequestCounter *middleware.RequestCounter // nil disables request counting
+	Config         *config.Config
+	UI             fs.FS // dashboard files; nil disables the dashboard
 }
 
 func NewRouter(deps RouterDependencies) http.Handler {
 	mux := http.NewServeMux()
 
 	// Probes & Observability
-	mux.HandleFunc("GET /healthz", deps.HealthHandler.Liveness)
-	mux.HandleFunc("GET /readyz", deps.HealthHandler.Readiness)
-	mux.HandleFunc("GET /metrics", deps.HealthHandler.Metrics)
-	mux.HandleFunc("GET /ping", deps.HealthHandler.Ping)
-
-	// Primary Ingress Route & Coraza WAF Management
-	if deps.RouteHandler != nil {
-		mux.HandleFunc("POST /api/v1/routes", deps.RouteHandler.CreateRoute)
-		mux.HandleFunc("PUT /api/v1/routes/{id}", deps.RouteHandler.UpdateRoute)
-		mux.HandleFunc("PATCH /api/v1/routes/{id}", deps.RouteHandler.PatchRoute)
-		mux.HandleFunc("GET /api/v1/routes", deps.RouteHandler.ListRoutes)
-		mux.HandleFunc("GET /api/v1/routes/{id}", deps.RouteHandler.GetRoute)
-		mux.HandleFunc("DELETE /api/v1/routes/{id}", deps.RouteHandler.DeleteRoute)
-		mux.HandleFunc("GET /api/v1/routes/preview", deps.RouteHandler.Preview)
-		mux.HandleFunc("GET /api/v1/revisions", deps.RouteHandler.ListRevisions)
-
-		// Legacy aliases for backward compatibility
-		mux.HandleFunc("POST /api/v1/caddy/routes", deps.RouteHandler.CreateRoute)
-		mux.HandleFunc("PUT /api/v1/caddy/routes/{id}", deps.RouteHandler.UpdateRoute)
-		mux.HandleFunc("PATCH /api/v1/caddy/routes/{id}", deps.RouteHandler.PatchRoute)
-		mux.HandleFunc("GET /api/v1/caddy/routes", deps.RouteHandler.ListRoutes)
-		mux.HandleFunc("GET /api/v1/caddy/routes/{id}", deps.RouteHandler.GetRoute)
-		mux.HandleFunc("DELETE /api/v1/caddy/routes/{id}", deps.RouteHandler.DeleteRoute)
-		mux.HandleFunc("GET /api/v1/caddy/preview", deps.RouteHandler.Preview)
+	if h := deps.Health; h != nil {
+		mux.HandleFunc("GET /healthz", h.Liveness)
+		mux.HandleFunc("GET /readyz", h.Readiness)
+		mux.HandleFunc("GET /metrics", h.Metrics)
+		mux.HandleFunc("GET /ping", h.Ping)
 	}
 
-	// Data plane: Caddy pods fetch their config here.
-	if deps.DataPlaneHandler != nil {
-		mux.HandleFunc("GET /api/v1/dataplane/config", deps.DataPlaneHandler.Config)
-		mux.HandleFunc("GET /api/v1/dataplane/pods", deps.DataPlaneHandler.Pods)
+	// Primary Ingress Route & Coraza WAF Management
+	if rc := deps.Routes; rc != nil {
+		mux.HandleFunc("POST /api/v1/routes", rc.CreateRoute)
+		mux.HandleFunc("PUT /api/v1/routes/{id}", rc.UpdateRoute)
+		mux.HandleFunc("PATCH /api/v1/routes/{id}", rc.PatchRoute)
+		mux.HandleFunc("GET /api/v1/routes", rc.ListRoutes)
+		mux.HandleFunc("GET /api/v1/routes/{id}", rc.GetRoute)
+		mux.HandleFunc("DELETE /api/v1/routes/{id}", rc.DeleteRoute)
+		mux.HandleFunc("GET /api/v1/routes/preview", rc.Preview)
+		mux.HandleFunc("GET /api/v1/revisions", rc.ListRevisions)
+
+		// Legacy aliases for backward compatibility
+		mux.HandleFunc("POST /api/v1/caddy/routes", rc.CreateRoute)
+		mux.HandleFunc("PUT /api/v1/caddy/routes/{id}", rc.UpdateRoute)
+		mux.HandleFunc("PATCH /api/v1/caddy/routes/{id}", rc.PatchRoute)
+		mux.HandleFunc("GET /api/v1/caddy/routes", rc.ListRoutes)
+		mux.HandleFunc("GET /api/v1/caddy/routes/{id}", rc.GetRoute)
+		mux.HandleFunc("DELETE /api/v1/caddy/routes/{id}", rc.DeleteRoute)
+		mux.HandleFunc("GET /api/v1/caddy/preview", rc.Preview)
+	}
+
+	// Data plane: Caddy pods fetch their config here with the data-plane token.
+	if dp := deps.DataPlane; dp != nil {
+		mux.Handle("GET /api/v1/dataplane/config", middleware.BearerToken(deps.Config.DataPlane.Token)(http.HandlerFunc(dp.Config)))
+		mux.HandleFunc("GET /api/v1/dataplane/pods", dp.Pods)
 	}
 
 	// OpenAPI Spec & Documentation
-	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/yaml")
-		_, _ = w.Write(deps.OpenAPISpec)
-	})
-
-	mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = fmt.Fprint(w, swaggerUIHTML)
-	})
+	if d := deps.Docs; d != nil {
+		mux.HandleFunc("GET /openapi.yaml", d.OpenAPISpec)
+		mux.HandleFunc("GET /docs", d.SwaggerUI)
+	}
 
 	// UI Dashboard Serving (Serves Dashboard directly at http://localhost:8080/)
 	if deps.UI != nil {
@@ -83,35 +81,12 @@ func NewRouter(deps RouterDependencies) http.Handler {
 	var handler http.Handler = mux
 	handler = rl.Middleware(handler)
 	handler = corsMiddleware(handler)
-	handler = CountRequests(handler)
+	if deps.RequestCounter != nil {
+		handler = deps.RequestCounter.Middleware(handler)
+	}
 	handler = middleware.Logger(handler)
 	handler = middleware.RequestID(handler)
 	handler = middleware.Recovery(handler)
 
 	return handler
 }
-
-const swaggerUIHTML = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>L7 Load Balancer & Coraza WAF Control Plane API</title>
-  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui.css" />
-</head>
-<body>
-<div id="swagger-ui"></div>
-<script src="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui-bundle.js"></script>
-<script>
-  window.onload = () => {
-    window.ui = SwaggerUIBundle({
-      url: '/openapi.yaml',
-      dom_id: '#swagger-ui',
-      deepLinking: true,
-      presets: [SwaggerUIBundle.presets.apis],
-      layout: "BaseLayout"
-    });
-  };
-</script>
-</body>
-</html>`

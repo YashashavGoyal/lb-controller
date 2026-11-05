@@ -1,4 +1,4 @@
-package handler
+package controller
 
 import (
 	"context"
@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
-	"sync/atomic"
 	"time"
 
 	"github.com/lb/control-plane/internal/domain"
@@ -15,35 +14,31 @@ import (
 
 const readinessTimeout = 3 * time.Second
 
-var (
-	startTime    = time.Now().UTC()
-	requestCount uint64
-)
+var startTime = time.Now().UTC()
 
-// ReadinessChecker is implemented by the route service.
-type ReadinessChecker interface {
+// HealthService is the business logic the probe and metrics endpoints call.
+type HealthService interface {
 	Ready(ctx context.Context) error
 	CurrentRevision() *domain.ConfigRevision
 	Pods() []service.PodStatus
 }
 
-type HealthHandler struct {
-	checker ReadinessChecker // nil skips dependency checks
+// RequestCounter reports how many HTTP requests the server has handled.
+type RequestCounter interface {
+	Total() uint64
 }
 
-func NewHealthHandler(checker ReadinessChecker) *HealthHandler {
-	return &HealthHandler{checker: checker}
+// HealthController serves liveness, readiness, metrics and ping.
+type HealthController struct {
+	checker  HealthService  // nil skips dependency checks
+	requests RequestCounter // nil omits the request counter metric
 }
 
-// CountRequests counts every request for the lb_control_plane_requests_total metric.
-func CountRequests(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddUint64(&requestCount, 1)
-		next.ServeHTTP(w, r)
-	})
+func NewHealthController(checker HealthService, requests RequestCounter) *HealthController {
+	return &HealthController{checker: checker, requests: requests}
 }
 
-func (h *HealthHandler) Liveness(w http.ResponseWriter, r *http.Request) {
+func (h *HealthController) Liveness(w http.ResponseWriter, r *http.Request) {
 	JSON(w, http.StatusOK, map[string]any{
 		"status":    "UP",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
@@ -51,7 +46,7 @@ func (h *HealthHandler) Liveness(w http.ResponseWriter, r *http.Request) {
 }
 
 // Readiness returns 503 unless the database is reachable.
-func (h *HealthHandler) Readiness(w http.ResponseWriter, r *http.Request) {
+func (h *HealthController) Readiness(w http.ResponseWriter, r *http.Request) {
 	body := map[string]any{
 		"status":    "READY",
 		"uptime":    time.Since(startTime).String(),
@@ -77,17 +72,19 @@ func (h *HealthHandler) Readiness(w http.ResponseWriter, r *http.Request) {
 	JSON(w, http.StatusOK, body)
 }
 
-// Metrics exports Prometheus-compatible plain-text metrics
-func (h *HealthHandler) Metrics(w http.ResponseWriter, r *http.Request) {
+// Metrics exports Prometheus-compatible plain-text metrics.
+func (h *HealthController) Metrics(w http.ResponseWriter, r *http.Request) {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 
-	fmt.Fprintf(w, "# HELP lb_control_plane_requests_total Total HTTP requests handled\n")
-	fmt.Fprintf(w, "# TYPE lb_control_plane_requests_total counter\n")
-	fmt.Fprintf(w, "lb_control_plane_requests_total %d\n\n", atomic.LoadUint64(&requestCount))
+	if h.requests != nil {
+		fmt.Fprintf(w, "# HELP lb_control_plane_requests_total Total HTTP requests handled\n")
+		fmt.Fprintf(w, "# TYPE lb_control_plane_requests_total counter\n")
+		fmt.Fprintf(w, "lb_control_plane_requests_total %d\n\n", h.requests.Total())
+	}
 
 	if h.checker != nil {
 		states := map[string]int{service.PodCurrent: 0, service.PodUpdating: 0, service.PodStale: 0}
@@ -111,6 +108,6 @@ func (h *HealthHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "lb_control_plane_memory_alloc_bytes %d\n", mem.Alloc)
 }
 
-func (h *HealthHandler) Ping(w http.ResponseWriter, r *http.Request) {
+func (h *HealthController) Ping(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"message": "pong"})
 }

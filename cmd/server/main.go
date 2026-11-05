@@ -13,7 +13,9 @@ import (
 	"github.com/lb/control-plane/api"
 	"github.com/lb/control-plane/config"
 	"github.com/lb/control-plane/internal/adapter/handler"
+	"github.com/lb/control-plane/internal/adapter/handler/middleware"
 	"github.com/lb/control-plane/internal/caddy"
+	"github.com/lb/control-plane/internal/controller"
 	"github.com/lb/control-plane/internal/repository/postgres"
 	"github.com/lb/control-plane/internal/service"
 	"github.com/lb/control-plane/ui"
@@ -53,7 +55,7 @@ func main() {
 	defer pgRepo.Close()
 	slog.Info("Connected to Neon PostgreSQL and verified tables.")
 
-	// 4. Initialize Caddy config compiler, validator & service
+	// 4. Service layer (business logic) on top of the repository layer
 	caddyCompiler := caddy.NewCompiler(caddy.DataPlaneSettings{
 		ConfigURL:    cfg.DataPlane.ConfigURL,
 		PollInterval: cfg.DataPlane.PollInterval,
@@ -68,23 +70,21 @@ func main() {
 		slog.Error("Could not publish config at startup; pods keep their current config until a valid one is published", "error", err)
 	}
 
-	routeHandler := handler.NewCaddyHandler(routeService)
-	dataPlaneHandler := handler.NewDataPlaneHandler(dataPlaneService, cfg.DataPlane.Token)
-	healthHandler := handler.NewHealthHandler(healthService)
-
-	// 5. Build Router with Middlewares
-	router := handler.NewRouter(handler.RouterDependencies{
-		RouteHandler:     routeHandler,
-		DataPlaneHandler: dataPlaneHandler,
-		HealthHandler:    healthHandler,
-		Config:           cfg,
-		OpenAPISpec:      api.OpenAPISpec,
-		UI:               ui.FS,
+	// 5. Controller layer and chi routing layer
+	requestCounter := middleware.NewRequestCounter()
+	srvHandler := handler.NewRouter(handler.RouterDependencies{
+		Routes:         controller.NewRouteController(routeService),
+		DataPlane:      controller.NewDataPlaneController(dataPlaneService),
+		Health:         controller.NewHealthController(healthService, requestCounter),
+		Docs:           controller.NewDocsController(api.OpenAPISpec),
+		RequestCounter: requestCounter,
+		Config:         cfg,
+		UI:             ui.FS,
 	})
 
 	srv := &http.Server{
 		Addr:         cfg.Server.Address(),
-		Handler:      router,
+		Handler:      srvHandler,
 		ReadTimeout:  cfg.Server.ReadTimeout,
 		WriteTimeout: cfg.Server.WriteTimeout,
 		IdleTimeout:  cfg.Server.IdleTimeout,

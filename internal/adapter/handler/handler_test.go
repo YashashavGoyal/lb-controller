@@ -7,6 +7,7 @@ import (
 
 	"github.com/lb/control-plane/config"
 	"github.com/lb/control-plane/internal/adapter/handler"
+	"github.com/lb/control-plane/internal/controller"
 	"github.com/lb/control-plane/ui"
 )
 
@@ -19,14 +20,11 @@ func setupTestServer() http.Handler {
 		},
 	}
 
-	healthHandler := handler.NewHealthHandler(nil)
-
 	return handler.NewRouter(handler.RouterDependencies{
-		RouteHandler:  nil,
-		HealthHandler: healthHandler,
-		Config:        cfg,
-		OpenAPISpec:   []byte("openapi: 3.0.3\ninfo:\n  title: Test"),
-		UI:            ui.FS,
+		Health: controller.NewHealthController(nil, nil),
+		Docs:   controller.NewDocsController([]byte("openapi: 3.0.3\ninfo:\n  title: Test")),
+		Config: cfg,
+		UI:     ui.FS,
 	})
 }
 
