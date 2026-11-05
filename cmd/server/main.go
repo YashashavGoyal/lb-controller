@@ -12,11 +12,11 @@ import (
 
 	"github.com/lb/control-plane/api"
 	"github.com/lb/control-plane/config"
-	"github.com/lb/control-plane/internal/adapter/handler"
-	"github.com/lb/control-plane/internal/adapter/handler/middleware"
 	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/internal/controller"
 	"github.com/lb/control-plane/internal/repository/postgres"
+	"github.com/lb/control-plane/internal/router"
+	"github.com/lb/control-plane/internal/router/middleware"
 	"github.com/lb/control-plane/internal/service"
 	"github.com/lb/control-plane/ui"
 )
@@ -72,7 +72,7 @@ func main() {
 
 	// 5. Controller layer and chi routing layer
 	requestCounter := middleware.NewRequestCounter()
-	srvHandler := handler.NewRouter(handler.RouterDependencies{
+	handler := router.New(router.Dependencies{
 		Routes:         controller.NewRouteController(routeService),
 		DataPlane:      controller.NewDataPlaneController(dataPlaneService),
 		Health:         controller.NewHealthController(healthService, requestCounter),
@@ -84,7 +84,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:         cfg.Server.Address(),
-		Handler:      srvHandler,
+		Handler:      handler,
 		ReadTimeout:  cfg.Server.ReadTimeout,
 		WriteTimeout: cfg.Server.WriteTimeout,
 		IdleTimeout:  cfg.Server.IdleTimeout,
