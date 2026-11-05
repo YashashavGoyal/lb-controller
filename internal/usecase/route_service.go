@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lb/control-plane/internal/adapter/caddy"
+	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/internal/domain"
 )
 
