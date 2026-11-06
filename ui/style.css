@@ -307,53 +307,6 @@ body {
   flex-shrink: 0;
 }
 
-.server-config-group {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.server-label {
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.8px;
-  color: var(--text-muted);
-  text-transform: uppercase;
-}
-
-.server-input-wrap {
-  display: flex;
-  align-items: center;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-}
-
-.server-input {
-  background: none;
-  border: none;
-  color: var(--text-primary);
-  font-size: 12px;
-  font-family: var(--font-mono);
-  padding: 5px 10px;
-  outline: none;
-  width: 200px;
-}
-
-.connect-btn {
-  background: var(--accent);
-  color: #fff;
-  border: none;
-  padding: 5px 12px;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: var(--transition);
-  white-space: nowrap;
-}
-.connect-btn:hover { background: var(--accent-hover); }
-
 .sync-btn {
   display: flex;
   align-items: center;
@@ -1302,6 +1255,5 @@ td.empty-row { display: table-cell; }
   .health-grid { grid-template-columns: 1fr; }
   .form-grid-2 { grid-template-columns: 1fr; }
   .topbar { padding: 0 16px; }
-  .server-input { width: 130px; }
   .main-content { padding: 16px; }
 }

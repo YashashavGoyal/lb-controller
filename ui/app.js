@@ -7,7 +7,8 @@
 'use strict';
 
 // ===== STATE =====
-let API_BASE = 'http://localhost:8080';
+// The controller serves this page, so the API is on the same origin.
+const API_BASE = window.location.origin;
 let allRoutes = [];
 let targetCounter = 0;
 
@@ -16,12 +17,7 @@ document.addEventListener('DOMContentLoaded', () => {
   updateTimestamp();
   setInterval(updateTimestamp, 1000);
 
-  const saved = localStorage.getItem('lb_api_base');
-  if (saved) {
-    API_BASE = saved;
-    document.getElementById('api-base-url').value = saved;
-    updateServerUrlDisplay();
-  }
+  updateServerUrlDisplay();
 
   addTarget(); // start with 1 target in form
   loadAll();
@@ -54,7 +50,7 @@ function navigate(page) {
     routes: ['Routes', 'Manage and deploy routing configurations'],
     waf: ['WAF Policies', 'Coraza WAF engine modes and OWASP CRS settings'],
     upstreams: ['Upstream Pools', 'Backend targets and load balancing pools'],
-    preview: ['Config Preview', 'Compiled Caddy JSON pushed to :2019/load'],
+    preview: ['Config Preview', 'Compiled Caddy JSON the pods pull every few seconds'],
     health: ['Health & Metrics', 'Liveness, readiness, and Prometheus probes'],
   };
 
@@ -69,17 +65,6 @@ function navigate(page) {
   if (page === 'upstreams') renderUpstreamsPage();
 
   return false;
-}
-
-// ===== SERVER CONNECTION =====
-function connectToServer() {
-  const val = document.getElementById('api-base-url').value.trim().replace(/\/$/, '');
-  if (!val) return;
-  API_BASE = val;
-  localStorage.setItem('lb_api_base', API_BASE);
-  updateServerUrlDisplay();
-  toast('info', 'Connecting to ' + API_BASE);
-  loadAll();
 }
 
 // ===== API HELPERS =====

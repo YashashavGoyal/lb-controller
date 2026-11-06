@@ -85,13 +85,6 @@
         </div>
       </div>
       <div class="topbar-right">
-        <div class="server-config-group">
-          <label class="server-label">API Server</label>
-          <div class="server-input-wrap">
-            <input type="text" id="api-base-url" class="server-input" value="http://localhost:8080" placeholder="http://localhost:8080" />
-            <button class="connect-btn" id="connect-btn" onclick="connectToServer()">Connect</button>
-          </div>
-        </div>
         <button class="sync-btn" id="sync-btn" onclick="checkPods()" title="Show which config revision each Caddy pod runs">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
           Pod Status
@@ -322,7 +315,7 @@
           <div class="card-header-row">
             <div>
               <span class="card-title">Compiled Caddy JSON Configuration</span>
-              <p class="card-desc" style="margin: 4px 0 0 0;">This is the exact JSON payload pushed to <code class="inline-code">POST :2019/load</code> on your Rocky Linux VM.</p>
+              <p class="card-desc" style="margin: 4px 0 0 0;">This is the exact config the Caddy pods pull from <code class="inline-code">/api/v1/dataplane/config</code>.</p>
             </div>
             <div class="card-actions">
               <button class="btn-ghost" onclick="loadCaddyPreview()">
