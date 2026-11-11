@@ -1,18 +1,22 @@
 package middleware
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 )
 
-// RealIP makes r.RemoteAddr the real client address when the request comes through a
-// trusted proxy (the platform gateway), so request logs and pod status see the client
-// instead of the proxy. It reads X-Forwarded-For right to left, skips trusted
-// proxies, and takes the first address that is not one: entries further left can be forged
-// by the client. Requests from untrusted peers are left alone, and with no trusted proxies
-// it does nothing.
+type clientIPKey struct{}
+
+// RealIP records the real client address for request logs when the request comes through a
+// trusted proxy (the platform gateway); read it with ClientIP. It is for logging only:
+// r.RemoteAddr is left untouched, so everything else (e.g. pod status) keeps the TCP peer.
+//
+// It reads X-Forwarded-For right to left, skips trusted proxies, and takes the first address
+// that is not one: entries further left can be forged by the client. Requests from untrusted
+// peers are left alone, and with no trusted proxies it does nothing.
 func RealIP(trusted []netip.Prefix) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		if len(trusted) == 0 {
@@ -20,7 +24,7 @@ func RealIP(trusted []netip.Prefix) func(http.Handler) http.Handler {
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if ip, ok := forwardedClient(r, trusted); ok {
-				r.RemoteAddr = net.JoinHostPort(ip.String(), "0")
+				r = r.WithContext(context.WithValue(r.Context(), clientIPKey{}, ip.String()))
 			}
 			next.ServeHTTP(w, r)
 		})
@@ -60,9 +64,12 @@ func isTrusted(ip netip.Addr, trusted []netip.Prefix) bool {
 	return false
 }
 
-// ClientIP is r.RemoteAddr without its port: the TCP peer, or the real client when RealIP
-// resolved it from a trusted proxy's X-Forwarded-For.
+// ClientIP is the client address to log: the one RealIP resolved from a trusted proxy's
+// X-Forwarded-For, or else the TCP peer (r.RemoteAddr without its port).
 func ClientIP(r *http.Request) string {
+	if ip, ok := r.Context().Value(clientIPKey{}).(string); ok {
+		return ip
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr

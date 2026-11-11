@@ -93,7 +93,7 @@ make docs
 
 ### Behind the platform gateway
 
-Behind a proxy every request comes from the proxy's IP, so set `TRUSTED_PROXIES` to the gateway's IPs or CIDRs: the controller then takes the client IP from `X-Forwarded-For` (rightmost address that is not a trusted proxy) for request logs and pod status. Only list addresses clients cannot connect from, or they could forge their IP.
+Behind a proxy every request comes from the proxy's IP, so set `TRUSTED_PROXIES` to the gateway's IPs or CIDRs: the controller then takes the client IP from `X-Forwarded-For` (rightmost address that is not a trusted proxy) for request logs only; everything else, including pod status, keeps the TCP peer address. Only list addresses clients cannot connect from, or they could forge their IP.
 
 The controller has no rate limiting yet (roadmap #52); the gateway in front of it is expected to throttle clients.
 

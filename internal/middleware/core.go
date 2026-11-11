@@ -15,7 +15,7 @@ type CoreOptions struct {
 	TrustedProxies []netip.Prefix  // proxies whose X-Forwarded-For is believed
 }
 
-// Core is the global middleware chain, outermost first: recover, real client IP, request ID,
+// Core is the global middleware chain, outermost first: recover, client IP for logs, request ID,
 // request logging, request counting and CORS. There is no rate limiting yet (roadmap #52).
 func Core(opts CoreOptions) []func(http.Handler) http.Handler {
 	chain := []func(http.Handler) http.Handler{

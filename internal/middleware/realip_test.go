@@ -29,9 +29,9 @@ func TestRealIP(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var got string
+			var got, remote string
 			h := middleware.RealIP(tc.trusted)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-				got = middleware.ClientIP(r)
+				got, remote = middleware.ClientIP(r), r.RemoteAddr
 			}))
 			req := httptest.NewRequest(http.MethodGet, "/", nil)
 			req.RemoteAddr = tc.peer
@@ -41,6 +41,9 @@ func TestRealIP(t *testing.T) {
 			h.ServeHTTP(httptest.NewRecorder(), req)
 			if got != tc.want {
 				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+			if remote != tc.peer {
+				t.Fatalf("RealIP is for logs only and must not change RemoteAddr: got %s, want %s", remote, tc.peer)
 			}
 		})
 	}
