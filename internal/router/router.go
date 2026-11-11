@@ -39,6 +39,7 @@ func New(d Deps) http.Handler {
 		RateLimitRPS:   d.Config.Server.RateLimitRPS,
 		RateLimitBurst: d.Config.Server.RateLimitBurst,
 		RequestCounter: d.RequestCounter,
+		TrustedProxies: d.Config.Server.TrustedProxies,
 	})...)
 
 	health.MountRoutes(r, d.HealthHandler)

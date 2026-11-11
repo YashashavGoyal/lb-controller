@@ -3,6 +3,7 @@ package dataplane
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -18,6 +19,10 @@ const (
 
 	// podSaveTimeout bounds recording a pod's fetch, so a slow database never delays its config.
 	podSaveTimeout = time.Second
+
+	// cleanupEvery limits deleting forgotten pods to once a minute per instance, instead of
+	// on every status read (each /pods request and /metrics scrape).
+	cleanupEvery = time.Minute
 )
 
 // RevisionSource exposes the newest published config revision. *routes.Service implements it.
@@ -41,6 +46,8 @@ type Service struct {
 	pods       PodStore
 	staleAfter time.Duration
 	now        func() time.Time
+
+	lastCleanup atomic.Int64 // unix nanos of the last forgotten-pod delete
 }
 
 // NewService builds the service. pollInterval is how often pods fetch config; it decides
@@ -75,7 +82,7 @@ func (s *Service) Config(ctx context.Context, podName string, runningRevision in
 		return nil, err
 	}
 	if rev == nil {
-		return nil, routes.ErrNoConfigPublished()
+		return nil, routes.ErrNoConfigPublished
 	}
 	return rev, nil
 }
@@ -90,16 +97,18 @@ func (s *Service) CurrentRevisionNumber(ctx context.Context) int64 {
 
 // Pods returns every pod seen in the last hour with its rollout state.
 func (s *Service) Pods(ctx context.Context) ([]PodStatus, error) {
+	return s.podsAt(ctx, s.CurrentRevisionNumber(ctx))
+}
+
+// podsAt returns the pods with their state judged against revision current.
+func (s *Service) podsAt(ctx context.Context, current int64) ([]PodStatus, error) {
 	now := s.now()
-	if err := s.pods.DeletePodsSeenBefore(ctx, now.Add(-forgetAfter)); err != nil {
-		logrus.WithError(err).Warn("Could not forget old pods")
-	}
+	s.forgetOldPods(ctx, now)
 	stored, err := s.pods.ListPods(ctx, now.Add(-forgetAfter))
 	if err != nil {
 		return nil, err
 	}
 
-	current := s.CurrentRevisionNumber(ctx)
 	out := make([]PodStatus, 0, len(stored))
 	for _, p := range stored {
 		st := PodStatus{Name: p.Name, Revision: p.Revision, LastSeen: p.LastSeen.UTC(), RemoteAddr: p.RemoteAddr}
@@ -116,19 +125,33 @@ func (s *Service) Pods(ctx context.Context) ([]PodStatus, error) {
 	return out, nil
 }
 
-// Rollout summarizes how many pods run the newest revision.
+// Rollout summarizes how many pods run the newest revision. The revision is read once, so
+// the pod states and current_revision always agree.
 func (s *Service) Rollout(ctx context.Context) (*Rollout, error) {
-	pods, err := s.Pods(ctx)
+	current := s.CurrentRevisionNumber(ctx)
+	pods, err := s.podsAt(ctx, current)
 	if err != nil {
 		return nil, err
 	}
-	out := &Rollout{CurrentRevision: s.CurrentRevisionNumber(ctx), Pods: pods, Total: len(pods)}
+	out := &Rollout{CurrentRevision: current, Pods: pods, Total: len(pods)}
 	for _, p := range pods {
 		if p.State == PodCurrent {
 			out.Updated++
 		}
 	}
 	return out, nil
+}
+
+// forgetOldPods deletes pods gone for forgetAfter, at most once per cleanupEvery. ListPods
+// already hides them, so skipping a cleanup only delays housekeeping.
+func (s *Service) forgetOldPods(ctx context.Context, now time.Time) {
+	last := s.lastCleanup.Load()
+	if now.UnixNano()-last < int64(cleanupEvery) || !s.lastCleanup.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	if err := s.pods.DeletePodsSeenBefore(ctx, now.Add(-forgetAfter)); err != nil {
+		logrus.WithError(err).Warn("Could not forget old pods")
+	}
 }
 
 // hostOnly drops the port, so a pod without a name keeps one row however many connections it opens.

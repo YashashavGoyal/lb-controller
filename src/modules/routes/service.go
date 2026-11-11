@@ -191,7 +191,7 @@ func (s *Service) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	if rev == nil {
-		return nil, ErrNoConfigPublished()
+		return nil, ErrNoConfigPublished
 	}
 	return []byte(rev.CompiledJSON), nil
 }

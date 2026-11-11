@@ -34,12 +34,26 @@ type ErrorBody struct {
 
 // JSON writes v as JSON with the given status, without an envelope. Use it only for
 // payloads consumed by machines that expect a fixed shape.
+//
+// v is encoded before the status is sent, so a value that cannot be encoded (e.g. an invalid
+// json.RawMessage) becomes a logged 500 instead of a success status with a cut-off body.
 func JSON(w http.ResponseWriter, status int, v any) {
+	var body []byte
+	if v != nil {
+		var err error
+		if body, err = json.Marshal(v); err != nil {
+			logrus.WithError(err).Error("Could not encode JSON response")
+			status = http.StatusInternalServerError
+			body, _ = json.Marshal(ErrorBody{
+				Message: "The response could not be encoded. See server logs for details.",
+				Code:    apperror.CodeInternal,
+			})
+		}
+		body = append(body, '\n')
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	if v != nil {
-		_ = json.NewEncoder(w).Encode(v)
-	}
+	_, _ = w.Write(body)
 }
 
 // Write writes a success envelope with the given status.

@@ -23,9 +23,7 @@ var ErrNoRevision = errors.New("no config has been published yet")
 // ErrNoConfigPublished reports that no config revision exists yet. It is 503 everywhere
 // (preview and the pods' config endpoint): the state is temporary, and a 503 makes Caddy
 // treat the fetch as failed, keep its current config and retry next interval.
-func ErrNoConfigPublished() *apperror.AppError {
-	return apperror.New(http.StatusServiceUnavailable, "No config has been published yet", CodeNoConfigPublished)
-}
+var ErrNoConfigPublished = apperror.New(http.StatusServiceUnavailable, "No config has been published yet", CodeNoConfigPublished)
 
 func errInvalidRoute(err error) *apperror.AppError {
 	ae := apperror.Validation("invalid input data: " + err.Error())

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	logtest "github.com/sirupsen/logrus/hooks/test"
+
 	"github.com/lb/control-plane/internal/handlers/health"
 )
 
@@ -62,5 +64,24 @@ func TestReadiness(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReadiness_WarnsOncePerMinute(t *testing.T) {
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+
+	h := health.NewHandler(health.Deps{DB: pinger{errors.New("connection refused")}})
+	for range 5 {
+		h.Readiness(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	}
+	warnings := 0
+	for _, e := range hook.AllEntries() {
+		if strings.Contains(e.Message, "Readiness check failed") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("expected 1 warning for 5 failed probes within a minute, got %d", warnings)
 	}
 }

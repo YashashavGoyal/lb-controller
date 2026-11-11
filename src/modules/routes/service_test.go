@@ -612,4 +612,7 @@ func TestPreview_BeforeFirstPublishIs503(t *testing.T) {
 	if !ok || ae.Status != http.StatusServiceUnavailable || ae.Code != routes.CodeNoConfigPublished {
 		t.Fatalf("expected 503 NO_CONFIG_PUBLISHED, got %v", err)
 	}
+	if !errors.Is(err, routes.ErrNoConfigPublished) {
+		t.Fatalf("expected errors.Is(err, routes.ErrNoConfigPublished), got %v", err)
+	}
 }

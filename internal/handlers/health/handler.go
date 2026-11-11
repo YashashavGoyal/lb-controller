@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -17,7 +18,13 @@ import (
 	"github.com/lb/control-plane/src/modules/dataplane"
 )
 
-const readinessTimeout = 3 * time.Second
+const (
+	readinessTimeout = 3 * time.Second
+
+	// readinessWarnEvery limits the "database unreachable" warning: probes run every few
+	// seconds on every replica, so an outage would otherwise flood the logs.
+	readinessWarnEvery = time.Minute
+)
 
 var startTime = time.Now().UTC()
 
@@ -46,6 +53,8 @@ type Deps struct {
 
 type Handler struct {
 	d Deps
+
+	lastWarn atomic.Int64 // unix nanos of the last readiness warning
 }
 
 func NewHandler(d Deps) *Handler {
@@ -109,7 +118,7 @@ func (h *Handler) Readiness(w http.ResponseWriter, r *http.Request) {
 		if err := h.d.DB.Ping(ctx); err != nil {
 			// The probe is unauthenticated: the raw error can name the database host and
 			// user, so it goes to the logs only.
-			logrus.WithError(err).Warn("Readiness check failed: database unreachable")
+			h.warnNotReady(err)
 			st.Status = "NOT_READY"
 			st.Error = "database unreachable"
 			response.WriteError(w, http.StatusServiceUnavailable, "Service is not ready", apperror.CodeUnavailable, st)
@@ -117,6 +126,16 @@ func (h *Handler) Readiness(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	response.WriteOK(w, "Service is ready", st, nil)
+}
+
+// warnNotReady logs a failed readiness check at most once per readinessWarnEvery.
+func (h *Handler) warnNotReady(err error) {
+	now := time.Now().UnixNano()
+	last := h.lastWarn.Load()
+	if now-last < int64(readinessWarnEvery) || !h.lastWarn.CompareAndSwap(last, now) {
+		return
+	}
+	logrus.WithError(err).Warn("Readiness check failed: database unreachable (repeats are logged at most once a minute)")
 }
 
 // Metrics godoc

@@ -91,6 +91,10 @@ make docs
 
 `@Security BearerAuth` documents the token only. The platform checks the JWT before requests reach the controller; the controller itself only enforces `DATAPLANE_TOKEN` on `/api/v1/dataplane/config`.
 
+### Behind the platform gateway
+
+Rate limiting (`RATE_LIMIT_RPS` / `RATE_LIMIT_BURST`) is per client IP. Behind a proxy every request comes from the proxy's IP, so set `TRUSTED_PROXIES` to the gateway's IPs or CIDRs: the controller then takes the client IP from `X-Forwarded-For` (rightmost address that is not a trusted proxy) for rate limiting, request logs and pod status. Only list addresses clients cannot connect from, or they could forge their IP.
+
 ---
 
 ## 3. Example Request

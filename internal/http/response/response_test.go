@@ -74,3 +74,13 @@ func TestDecodeJSON(t *testing.T) {
 		t.Fatalf("expected 413 for an oversized body, got %v", err)
 	}
 }
+
+func TestJSON_UnencodableValueIs500(t *testing.T) {
+	rec := httptest.NewRecorder()
+	response.WriteOK(rec, "Config preview fetched", json.RawMessage(`{"cut":`), nil)
+
+	var body response.ErrorBody
+	if rec.Code != http.StatusInternalServerError || json.Unmarshal(rec.Body.Bytes(), &body) != nil || body.Code != apperror.CodeInternal {
+		t.Fatalf("expected a 500 error envelope, got %d %q", rec.Code, rec.Body.String())
+	}
+}

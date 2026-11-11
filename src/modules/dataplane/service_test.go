@@ -18,8 +18,9 @@ const pollInterval = 5 * time.Second
 // fakePods is an in-memory PodStore. Several services can share one, like controller
 // instances sharing a database.
 type fakePods struct {
-	mu   sync.Mutex
-	pods map[string]dataplane.Pod
+	mu      sync.Mutex
+	pods    map[string]dataplane.Pod
+	deletes int
 }
 
 func newFakePods() *fakePods { return &fakePods{pods: map[string]dataplane.Pod{}} }
@@ -47,6 +48,7 @@ func (f *fakePods) ListPods(_ context.Context, since time.Time) ([]dataplane.Pod
 func (f *fakePods) DeletePodsSeenBefore(_ context.Context, before time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deletes++
 	for name, p := range f.pods {
 		if p.LastSeen.Before(before) {
 			delete(f.pods, name)
@@ -60,6 +62,49 @@ type fakeRevisions struct{ rev *routes.ConfigRevision }
 
 func (f *fakeRevisions) LatestRevision(context.Context, int64) (*routes.ConfigRevision, error) {
 	return f.rev, nil
+}
+
+// risingRevisions returns a newer revision on every call, as if another change is published
+// between any two reads.
+type risingRevisions struct {
+	mu sync.Mutex
+	n  int64
+}
+
+func (f *risingRevisions) LatestRevision(context.Context, int64) (*routes.ConfigRevision, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.n++
+	return &routes.ConfigRevision{RevisionNumber: f.n, CompiledJSON: `{}`}, nil
+}
+
+func TestRollout_StatesMatchCurrentRevision(t *testing.T) {
+	ctx := context.Background()
+	pods := newFakePods()
+	_ = pods.SavePod(ctx, dataplane.Pod{Name: "caddy-0", Revision: 1, LastSeen: time.Now()})
+	svc := dataplane.NewService(&risingRevisions{}, pods, pollInterval)
+
+	r, err := svc.Rollout(ctx) // first read returns revision 1
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.CurrentRevision != 1 || r.Updated != 1 || r.Pods[0].State != dataplane.PodCurrent {
+		t.Fatalf("pod states must be judged against the reported current revision, got %+v", r)
+	}
+}
+
+func TestPods_ForgetsOldPodsAtMostOncePerMinute(t *testing.T) {
+	ctx := context.Background()
+	pods := newFakePods()
+	svc := dataplane.NewService(&fakeRevisions{}, pods, pollInterval)
+	for range 5 {
+		if _, err := svc.Pods(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pods.deletes != 1 {
+		t.Fatalf("expected one cleanup for 5 reads within a minute, got %d", pods.deletes)
+	}
 }
 
 func TestConfig_NoRevisionYetIs503(t *testing.T) {

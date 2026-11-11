@@ -17,8 +17,7 @@ type bucket struct {
 	last   time.Time
 }
 
-// RateLimiter is a per-client-IP token bucket.
-// It keys on the TCP peer address; X-Forwarded-For is not trusted.
+// RateLimiter is a per-client-IP token bucket keyed on ClientIP.
 type RateLimiter struct {
 	mu        sync.Mutex
 	rps       float64
@@ -98,7 +97,8 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// ClientIP is the TCP peer address without its port. X-Forwarded-For is not trusted.
+// ClientIP is r.RemoteAddr without its port: the TCP peer, or the real client when RealIP
+// resolved it from a trusted proxy's X-Forwarded-For.
 func ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
