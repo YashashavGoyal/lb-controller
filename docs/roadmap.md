@@ -94,6 +94,21 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 | 46 | WAF security events log | ❌ | |
 | 47 | Request storage for analytics | ❌ | ClickHouse |
 
+### Hardening (after the features work)
+
+Found in code review on Nov 12, 2026. Parked so the features come first; each has an agreed fix.
+
+| # | Item | Status | Agreed fix |
+| --- | --- | --- | --- |
+| H1 | Backend targets can point at sensitive addresses (pod admin API, cloud metadata, K3s networks) | ❌ | Reject loopback, link-local, `0.0.0.0`/`::` and `10.42/10.43` targets; IP targets only until hostnames have a safe check |
+| H2 | Caddy admin API on TCP `localhost:2019` | ❌ | Move it to a Unix socket in the pod. Change `lb-node.sh` (bootstrap, liveness check `test -S`, socket volume) **before** the controller, then re-run `lb-node.sh configure` on existing VMs |
+| H3 | Routes on ports other than 80/443 publish but get no traffic: the VM's K3s Service exposes only 80 and 443 | ❌ | Allow only `:80` and `:443` on create/update (saved routes untouched). Later: expose other ports on the VM |
+| H4 | Port `:2019` is not reserved | ✅ for now | Not reachable while H3 limits ports to 80/443. Re-check when other ports return (H2 also removes it) |
+| H5 | A wildcard domain (`*.customer.com`) created before an exact one (`api.customer.com`) on the same port takes its traffic | ❌ | Keep the order as created, but warn in the API response when a domain is shadowed |
+| H6 | Ports like `:0080` and `:80` count as different | ❌ | Store ports in canonical form (`:80`) |
+| H7 | Unknown hosts on `:80` get redirected to HTTPS (then a TLS error) when no route uses `:80` | ❌ | Always create the `:80` server with the 404 when any route uses `:443` |
+| H8 | Requests that crash (panic) get no request log line | ❌ | Log the request even when it panics, with status 500 and the request ID |
+
 ### Later
 
 | # | Feature | Status |

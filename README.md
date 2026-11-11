@@ -13,6 +13,7 @@ Each tenant gets its own LB VM (Rocky 10, K3s, 2 Caddy + Coraza pods) that pulls
 ### Production Guarantees
 - **Validated Before Publishing**: Every change is compiled and checked with the same Caddy + Coraza code the pods run. An invalid SecLang rule returns 422 and nothing is saved.
 - **Atomic Revisions**: The change and its new config revision are saved in one database transaction. Pods only ever fetch committed, valid revisions.
+- **Ports**: Use `:80` and `:443` only for now. The API accepts other ports, but the LB VM exposes only 80 and 443, so routes on other ports get no traffic (roadmap H3).
 - **Clear Answer for Unknown Hosts**: On each port, routes with domains match first, then the port's catch-all route (a route without domains) if there is one. A hostname that nothing serves gets `404 No route for this host` instead of an empty 200, so a domain pointed at the LB without a route is obvious.
 - **Pull-Based Rollout**: Pods fetch the newest revision every `DATAPLANE_POLL_INTERVAL` (default 5s). New and restarted pods configure themselves; Caddy reloads in memory without dropping connections, and skips the reload when nothing changed.
 - **Survives Controller Outages**: Each pod saves its last good config and starts from it (`caddy run --resume`), so traffic keeps flowing while the controller or database is down.
