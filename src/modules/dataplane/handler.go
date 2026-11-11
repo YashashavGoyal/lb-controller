@@ -36,15 +36,17 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 // Config godoc
 //
 //	@Summary		Config for a Caddy pod
-//	@Description	Returns the raw Caddy JSON config (no envelope): Caddy loads the body as-is and
-//	@Description	skips the reload when it has not changed. Errors use the standard error envelope.
+//	@Description	Caddy's http config loader calls this every poll interval. Returns the newest published
+//	@Description	revision as raw Caddy JSON (no envelope), gzipped if the pod accepts it; Caddy skips
+//	@Description	the reload when the body has not changed. Errors use the standard error envelope.
+//	@Description	Authenticated with DATAPLANE_TOKEN as the bearer token.
 //	@Tags			dataplane
 //	@Produce		json
-//	@Param			X-Config-Revision	header		int		false	"Revision the pod is running"
-//	@Param			X-Pod-Name			header		string	false	"Pod name"
-//	@Success		200					{object}	object
-//	@Failure		401					{object}	response.ErrorBody
-//	@Failure		503					{object}	response.ErrorBody
+//	@Param			X-Config-Revision	header		int					false	"Revision the pod is running now (0 for the bootstrap config)"
+//	@Param			X-Pod-Name			header		string				false	"Pod name"
+//	@Success		200					{object}	object				"Caddy JSON config of the newest revision"
+//	@Failure		401					{object}	response.ErrorBody	"Missing or wrong data-plane token (UNAUTHORIZED)"
+//	@Failure		503					{object}	response.ErrorBody	"No revision published yet (NO_CONFIG_PUBLISHED); the pod keeps its current config"
 //	@Security		BearerAuth
 //	@Router			/api/v1/dataplane/config [get]
 func (h *Handler) Config(w http.ResponseWriter, r *http.Request) {
@@ -69,11 +71,13 @@ func (h *Handler) Config(w http.ResponseWriter, r *http.Request) {
 
 // Pods godoc
 //
-//	@Summary	Rollout state of the data-plane pods
-//	@Tags		dataplane
-//	@Produce	json
-//	@Success	200	{object}	response.SuccessBody{data=Rollout}
-//	@Router		/api/v1/dataplane/pods [get]
+//	@Summary		Rollout state of the data-plane pods
+//	@Description	Pods seen in the last hour. A pod is stale when it has not fetched for 3 poll intervals.
+//	@Tags			dataplane
+//	@Produce		json
+//	@Success		200	{object}	response.SuccessBody{data=Rollout}	"Pod status fetched"
+//	@Security		BearerAuth
+//	@Router			/api/v1/dataplane/pods [get]
 func (h *Handler) Pods(w http.ResponseWriter, r *http.Request) {
 	rollout, err := h.svc.Rollout(r.Context())
 	if err != nil {

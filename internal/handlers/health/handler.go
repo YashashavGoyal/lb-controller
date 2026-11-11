@@ -64,7 +64,7 @@ func MountRoutes(r chi.Router, h *Handler) {
 
 // Status is the data of the liveness and readiness responses.
 type Status struct {
-	Status          string `json:"status"`
+	Status          string `json:"status" enums:"UP,READY,NOT_READY"`
 	Uptime          string `json:"uptime,omitempty"`
 	CurrentRevision int64  `json:"current_revision,omitempty"`
 	Error           string `json:"error,omitempty"`
@@ -91,7 +91,7 @@ func (h *Handler) Liveness(w http.ResponseWriter, r *http.Request) {
 //	@Tags		health
 //	@Produce	json
 //	@Success	200	{object}	response.SuccessBody{data=Status}
-//	@Failure	503	{object}	response.ErrorBody{details=Status}
+//	@Failure	503	{object}	NotReadyResponse	"Database unreachable (SERVICE_UNAVAILABLE)"
 //	@Router		/readyz [get]
 func (h *Handler) Readiness(w http.ResponseWriter, r *http.Request) {
 	st := Status{

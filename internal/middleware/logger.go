@@ -1,11 +1,11 @@
 package middleware
 
 import (
-	"github.com/sirupsen/logrus"
 	"net/http"
 	"time"
 
 	chimw "github.com/go-chi/chi/v5/middleware"
+	"github.com/sirupsen/logrus"
 )
 
 // Logger writes one structured log line per request. It runs after chi's RequestID

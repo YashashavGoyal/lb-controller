@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/lb/control-plane/internal/handlers/health"
@@ -48,6 +49,14 @@ func TestReadiness(t *testing.T) {
 			}
 			if rec.Code != tc.status || st.Status != tc.state || st.CurrentRevision != 9 {
 				t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+			}
+			if rec.Code != http.StatusOK {
+				// The documented 503 shape (swagger_types.go) must match the real body.
+				dec := json.NewDecoder(strings.NewReader(rec.Body.String()))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&health.NotReadyResponse{}); err != nil {
+					t.Fatalf("503 body does not match NotReadyResponse: %v", err)
+				}
 			}
 		})
 	}

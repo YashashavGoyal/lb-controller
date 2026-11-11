@@ -1,15 +1,33 @@
 // Command api runs the control-plane HTTP API: route management, the data-plane config
 // endpoint, probes, docs and the dashboard. Wiring lives in internal/app.
+//
+// Swagger docs are generated from the godoc annotations below and on each handler:
+//
+//	make docs   (swag init -g cmd/api/main.go -o docs --parseInternal)
+//
+//	@title						L7 Load Balancer & Coraza WAF Control Plane API
+//	@version					2.0.0
+//	@description				Manages routes, upstream pools and Coraza WAF policies for the Caddy data plane.
+//	@description				Every change runs in one database transaction: the controller saves it, compiles the
+//	@description				full Caddy config, validates it with the same Caddy + Coraza code the pods run, and
+//	@description				publishes it as a numbered revision. Pods fetch the newest revision every few seconds
+//	@description				from /api/v1/dataplane/config. A config that would not load is rejected and nothing is saved.
+//	@BasePath					/
+//	@securityDefinitions.apikey	BearerAuth
+//	@in							header
+//	@name						Authorization
+//	@description				"Bearer <token>": the platform JWT for the API, or DATAPLANE_TOKEN for /api/v1/dataplane/config.
 package main
 
 import (
 	"context"
 	"errors"
-	"github.com/sirupsen/logrus"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/lb/control-plane/internal/app"
 	"github.com/lb/control-plane/internal/config"

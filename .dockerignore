@@ -7,4 +7,6 @@ coverage.*
 .git/
 .idea/
 .vscode/
-docs/
+# docs/ holds the generated Swagger package the server compiles in; only the prose stays out.
+docs/*.md
+docs/*.svg

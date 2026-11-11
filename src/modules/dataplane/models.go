@@ -24,7 +24,7 @@ type PodStatus struct {
 	Revision   int64     `json:"revision"`
 	LastSeen   time.Time `json:"last_seen"`
 	RemoteAddr string    `json:"remote_addr"`
-	State      string    `json:"state"`
+	State      string    `json:"state" enums:"current,updating,stale"`
 }
 
 // Rollout is how far the newest revision has reached the pods.

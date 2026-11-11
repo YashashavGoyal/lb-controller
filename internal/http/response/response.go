@@ -7,10 +7,10 @@ package response
 import (
 	"encoding/json"
 	"errors"
-	"github.com/sirupsen/logrus"
 	"net/http"
 
 	chimw "github.com/go-chi/chi/v5/middleware"
+	"github.com/sirupsen/logrus"
 
 	"github.com/lb/control-plane/internal/apperror"
 )

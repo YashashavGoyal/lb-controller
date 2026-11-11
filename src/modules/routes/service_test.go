@@ -29,7 +29,23 @@ type fakeRepo struct {
 	lockCalls  int
 }
 
-type fakeTx struct{ locked bool }
+// fakeTx is one transaction. Its rollback snapshot is re-taken when it gets the change
+// lock, so a failed transaction only undoes its own writes and never ones another
+// instance committed while it waited, just like Postgres.
+type fakeTx struct {
+	locked    bool
+	routes    map[string]routes.CaddyRoute
+	revisions []routes.ConfigRevision
+}
+
+// snapshot records the current state as tx's rollback point. Callers hold f.mu.
+func (f *fakeRepo) snapshot(tx *fakeTx) {
+	tx.routes = make(map[string]routes.CaddyRoute, len(f.routes))
+	for id, r := range f.routes {
+		tx.routes[id] = clone(r)
+	}
+	tx.revisions = append([]routes.ConfigRevision(nil), f.revisions...)
+}
 
 type fakeTxKey struct{}
 
@@ -46,6 +62,7 @@ func (f *fakeRepo) LockChanges(ctx context.Context) error {
 	tx.locked = true
 	f.mu.Lock()
 	f.lockCalls++
+	f.snapshot(tx)
 	f.mu.Unlock()
 	return nil
 }
@@ -70,15 +87,11 @@ func clone(r routes.CaddyRoute) routes.CaddyRoute {
 }
 
 func (f *fakeRepo) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	tx := &fakeTx{}
 	f.mu.Lock()
-	saved := make(map[string]routes.CaddyRoute, len(f.routes))
-	for id, r := range f.routes {
-		saved[id] = clone(r)
-	}
-	revisions := append([]routes.ConfigRevision(nil), f.revisions...)
+	f.snapshot(tx)
 	f.mu.Unlock()
 
-	tx := &fakeTx{}
 	defer func() {
 		if tx.locked {
 			f.changeLock.Unlock()
@@ -86,7 +99,7 @@ func (f *fakeRepo) WithTx(ctx context.Context, fn func(ctx context.Context) erro
 	}()
 	if err := fn(context.WithValue(ctx, fakeTxKey{}, tx)); err != nil {
 		f.mu.Lock()
-		f.routes, f.revisions = saved, revisions
+		f.routes, f.revisions = tx.routes, tx.revisions
 		f.mu.Unlock()
 		return err
 	}

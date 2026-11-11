@@ -2,9 +2,10 @@ package middleware
 
 import (
 	"fmt"
-	"github.com/sirupsen/logrus"
 	"net/http"
 	"runtime/debug"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/lb/control-plane/internal/apperror"
 	"github.com/lb/control-plane/internal/http/response"

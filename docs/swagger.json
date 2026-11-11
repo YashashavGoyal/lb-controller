@@ -1,0 +1,1163 @@
+{
+    "swagger": "2.0",
+    "info": {
+        "description": "Manages routes, upstream pools and Coraza WAF policies for the Caddy data plane.\nEvery change runs in one database transaction: the controller saves it, compiles the\nfull Caddy config, validates it with the same Caddy + Coraza code the pods run, and\npublishes it as a numbered revision. Pods fetch the newest revision every few seconds\nfrom /api/v1/dataplane/config. A config that would not load is rejected and nothing is saved.",
+        "title": "L7 Load Balancer \u0026 Coraza WAF Control Plane API",
+        "contact": {},
+        "version": "2.0.0"
+    },
+    "basePath": "/",
+    "paths": {
+        "/api/v1/dataplane/config": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Caddy's http config loader calls this every poll interval. Returns the newest published\nrevision as raw Caddy JSON (no envelope), gzipped if the pod accepts it; Caddy skips\nthe reload when the body has not changed. Errors use the standard error envelope.\nAuthenticated with DATAPLANE_TOKEN as the bearer token.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "dataplane"
+                ],
+                "summary": "Config for a Caddy pod",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Revision the pod is running now (0 for the bootstrap config)",
+                        "name": "X-Config-Revision",
+                        "in": "header"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Pod name",
+                        "name": "X-Pod-Name",
+                        "in": "header"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Caddy JSON config of the newest revision",
+                        "schema": {
+                            "type": "object"
+                        }
+                    },
+                    "401": {
+                        "description": "Missing or wrong data-plane token (UNAUTHORIZED)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "503": {
+                        "description": "No revision published yet (NO_CONFIG_PUBLISHED); the pod keeps its current config",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/dataplane/pods": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Pods seen in the last hour. A pod is stale when it has not fetched for 3 poll intervals.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "dataplane"
+                ],
+                "summary": "Rollout state of the data-plane pods",
+                "responses": {
+                    "200": {
+                        "description": "Pod status fetched",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/dataplane.Rollout"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/revisions": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "One revision per successful create, update, patch or delete, plus startup republishes.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "revisions"
+                ],
+                "summary": "List recent config revisions, newest first",
+                "parameters": [
+                    {
+                        "maximum": 200,
+                        "minimum": 1,
+                        "type": "integer",
+                        "default": 50,
+                        "description": "Max revisions",
+                        "name": "limit",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/routes.RevisionListResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/routes": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "routes"
+                ],
+                "summary": "List active routes",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/routes.RouteListResponse"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Saves the route, compiles the full Caddy config, validates it with the same Caddy +\nCoraza code the pods run, and publishes it as a new revision, all in one transaction.\nA config that would not load in Caddy is rejected (CONFIG_REJECTED) and nothing is saved.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "routes"
+                ],
+                "summary": "Create a route and publish a new config revision",
+                "parameters": [
+                    {
+                        "description": "Route",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/routes.CreateRouteRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Route created",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/routes.CaddyRoute"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Malformed JSON (MALFORMED_JSON)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "A route already serves one of these domains on the same port (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "413": {
+                        "description": "Body larger than 1 MiB (PAYLOAD_TOO_LARGE)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "Invalid input (VALIDATION_ERROR) or config would not load in Caddy (CONFIG_REJECTED)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/routes/preview": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Returns the newest published revision, which is what pods fetch, as data.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "routes"
+                ],
+                "summary": "Show the compiled Caddy config pods should be running",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/routes.PreviewResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Nothing has been published yet (NO_CONFIG_PUBLISHED)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/routes/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "routes"
+                ],
+                "summary": "Get a route",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Route ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Route fetched",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/routes.CaddyRoute"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "404": {
+                        "description": "Route not found (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Replaces every field. Omitted optional fields fall back to their defaults.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "routes"
+                ],
+                "summary": "Replace a route and publish a new config revision",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Route ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Route",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/routes.CreateRouteRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Route updated",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/routes.CaddyRoute"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Malformed JSON (MALFORMED_JSON)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "404": {
+                        "description": "Route not found (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "A route already serves one of these domains on the same port (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "413": {
+                        "description": "Body larger than 1 MiB (PAYLOAD_TOO_LARGE)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "Invalid input (VALIDATION_ERROR) or config would not load in Caddy (CONFIG_REJECTED)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "routes"
+                ],
+                "summary": "Delete a route and publish a new config revision",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Route ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Route deleted",
+                        "schema": {
+                            "$ref": "#/definitions/response.SuccessBody"
+                        }
+                    },
+                    "404": {
+                        "description": "Route not found (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "The config without this route would not load in Caddy (CONFIG_REJECTED)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "patch": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Only fields present in the body change, including inside waf. For example\n{\"waf\":{\"engine_mode\":\"DetectionOnly\"}} keeps enable_crs and custom_directives.\nSending \"domains\": [] turns the route into a catch-all.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "routes"
+                ],
+                "summary": "Change some fields of a route and publish a new config revision",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Route ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Fields to change",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/routes.PatchRouteRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Route updated",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/routes.CaddyRoute"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Malformed JSON (MALFORMED_JSON)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "404": {
+                        "description": "Route not found (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "A route already serves one of these domains on the same port (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "413": {
+                        "description": "Body larger than 1 MiB (PAYLOAD_TOO_LARGE)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "Invalid input (VALIDATION_ERROR) or config would not load in Caddy (CONFIG_REJECTED)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/healthz": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "health"
+                ],
+                "summary": "Liveness probe",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/health.Status"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        },
+        "/metrics": {
+            "get": {
+                "produces": [
+                    "text/plain"
+                ],
+                "tags": [
+                    "health"
+                ],
+                "summary": "Prometheus metrics (text exposition format, no envelope)",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/ping": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "health"
+                ],
+                "summary": "Ping",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/response.SuccessBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/readyz": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "health"
+                ],
+                "summary": "Readiness probe: 503 unless the database is reachable",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/health.Status"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "503": {
+                        "description": "Database unreachable (SERVICE_UNAVAILABLE)",
+                        "schema": {
+                            "$ref": "#/definitions/health.NotReadyResponse"
+                        }
+                    }
+                }
+            }
+        }
+    },
+    "definitions": {
+        "dataplane.PodStatus": {
+            "type": "object",
+            "properties": {
+                "last_seen": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "remote_addr": {
+                    "type": "string"
+                },
+                "revision": {
+                    "type": "integer"
+                },
+                "state": {
+                    "type": "string",
+                    "enum": [
+                        "current",
+                        "updating",
+                        "stale"
+                    ]
+                }
+            }
+        },
+        "dataplane.Rollout": {
+            "type": "object",
+            "properties": {
+                "current_revision": {
+                    "type": "integer"
+                },
+                "pods": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dataplane.PodStatus"
+                    }
+                },
+                "total": {
+                    "type": "integer"
+                },
+                "updated": {
+                    "type": "integer"
+                }
+            }
+        },
+        "health.NotReadyResponse": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "example": "SERVICE_UNAVAILABLE"
+                },
+                "details": {
+                    "$ref": "#/definitions/health.Status"
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Service is not ready"
+                }
+            }
+        },
+        "health.Status": {
+            "type": "object",
+            "properties": {
+                "current_revision": {
+                    "type": "integer"
+                },
+                "error": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "UP",
+                        "READY",
+                        "NOT_READY"
+                    ]
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "uptime": {
+                    "type": "string"
+                }
+            }
+        },
+        "response.ErrorBody": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string"
+                },
+                "details": {},
+                "message": {
+                    "type": "string"
+                }
+            }
+        },
+        "response.SuccessBody": {
+            "type": "object",
+            "properties": {
+                "data": {},
+                "message": {
+                    "type": "string"
+                },
+                "meta": {},
+                "success": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "routes.CaddyRoute": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "domains": {
+                    "description": "e.g. [\"api.corp.internal\"]",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "id": {
+                    "type": "string"
+                },
+                "is_active": {
+                    "type": "boolean"
+                },
+                "listen_ports": {
+                    "description": "e.g. [\":80\", \":443\"]",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "name": {
+                    "type": "string"
+                },
+                "pool": {
+                    "$ref": "#/definitions/routes.UpstreamPool"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "waf": {
+                    "$ref": "#/definitions/routes.WAFPolicy"
+                }
+            }
+        },
+        "routes.ConfigRevision": {
+            "type": "object",
+            "properties": {
+                "applied_at": {
+                    "description": "when it was published",
+                    "type": "string"
+                },
+                "caddy_error": {
+                    "type": "string"
+                },
+                "caddy_status": {
+                    "description": "\"PUBLISHED\"; older rows may be \"APPLIED\" or \"REJECTED\"",
+                    "type": "string"
+                },
+                "compiled_json": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "revision_number": {
+                    "type": "integer"
+                },
+                "trigger": {
+                    "type": "string",
+                    "enum": [
+                        "create",
+                        "update",
+                        "patch",
+                        "delete",
+                        "startup"
+                    ]
+                }
+            }
+        },
+        "routes.CreateRouteRequest": {
+            "type": "object",
+            "required": [
+                "name",
+                "targets"
+            ],
+            "properties": {
+                "domains": {
+                    "description": "Bare hostnames (lowercased on save). Empty, omitted or [\"*\"] makes a catch-all that\nanswers on the VM's IP; a catch-all drops :443 because there is no hostname to get a\ncertificate for.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "api.example.com"
+                    ]
+                },
+                "listen_ports": {
+                    "description": "Defaults to [\":80\", \":443\"]. :443 terminates TLS with automatic certificates; :80 and\ncustom ports are plain HTTP. Requests on :80 for a host that only listens on :443 are redirected.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        ":80",
+                        ":443"
+                    ]
+                },
+                "name": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "example": "customer-portal-api"
+                },
+                "selection_policy": {
+                    "type": "string",
+                    "default": "round_robin",
+                    "enum": [
+                        "round_robin",
+                        "weighted_round_robin",
+                        "least_conn",
+                        "ip_hash",
+                        "uri_hash",
+                        "random",
+                        "first"
+                    ]
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/routes.UpstreamTarget"
+                    }
+                },
+                "waf": {
+                    "$ref": "#/definitions/routes.WAFConfigRequest"
+                }
+            }
+        },
+        "routes.ListMeta": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                }
+            }
+        },
+        "routes.PatchRouteRequest": {
+            "type": "object",
+            "properties": {
+                "domains": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "listen_ports": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "name": {
+                    "type": "string"
+                },
+                "selection_policy": {
+                    "type": "string",
+                    "enum": [
+                        "round_robin",
+                        "weighted_round_robin",
+                        "least_conn",
+                        "ip_hash",
+                        "uri_hash",
+                        "random",
+                        "first"
+                    ]
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/routes.UpstreamTarget"
+                    }
+                },
+                "waf": {
+                    "$ref": "#/definitions/routes.WAFPatchRequest"
+                }
+            }
+        },
+        "routes.PreviewResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "object"
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Config preview fetched"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "routes.RevisionListResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/routes.ConfigRevision"
+                    }
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Revisions fetched"
+                },
+                "meta": {
+                    "$ref": "#/definitions/routes.ListMeta"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "routes.RouteListResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/routes.CaddyRoute"
+                    }
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Routes fetched"
+                },
+                "meta": {
+                    "$ref": "#/definitions/routes.ListMeta"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "routes.UpstreamPool": {
+            "type": "object",
+            "properties": {
+                "health_check_interval": {
+                    "type": "string"
+                },
+                "health_check_path": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "route_id": {
+                    "type": "string"
+                },
+                "selection_policy": {
+                    "type": "string",
+                    "enum": [
+                        "round_robin",
+                        "weighted_round_robin",
+                        "least_conn",
+                        "ip_hash",
+                        "uri_hash",
+                        "random",
+                        "first"
+                    ]
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/routes.UpstreamTarget"
+                    }
+                }
+            }
+        },
+        "routes.UpstreamTarget": {
+            "type": "object",
+            "required": [
+                "dial"
+            ],
+            "properties": {
+                "dial": {
+                    "description": "Backend host:port",
+                    "type": "string",
+                    "example": "10.0.0.15:8080"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "pool_id": {
+                    "type": "string"
+                },
+                "weight": {
+                    "description": "Used by weighted_round_robin",
+                    "type": "integer",
+                    "default": 100,
+                    "maximum": 1000,
+                    "minimum": 1
+                }
+            }
+        },
+        "routes.WAFConfigRequest": {
+            "type": "object",
+            "properties": {
+                "custom_directives": {
+                    "description": "Raw SecLang rules",
+                    "type": "string",
+                    "example": "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""
+                },
+                "enable_crs": {
+                    "description": "Load the OWASP Core Rule Set",
+                    "type": "boolean",
+                    "default": true
+                },
+                "engine_mode": {
+                    "default": "On",
+                    "enum": [
+                        "On",
+                        "DetectionOnly",
+                        "Off"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/routes.WAFEngineMode"
+                        }
+                    ]
+                }
+            }
+        },
+        "routes.WAFEngineMode": {
+            "type": "string",
+            "enum": [
+                "On",
+                "DetectionOnly",
+                "Off"
+            ],
+            "x-enum-varnames": [
+                "WAFModeOn",
+                "WAFModeDetectionOnly",
+                "WAFModeOff"
+            ]
+        },
+        "routes.WAFPatchRequest": {
+            "type": "object",
+            "properties": {
+                "custom_directives": {
+                    "type": "string"
+                },
+                "enable_crs": {
+                    "type": "boolean"
+                },
+                "engine_mode": {
+                    "enum": [
+                        "On",
+                        "DetectionOnly",
+                        "Off"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/routes.WAFEngineMode"
+                        }
+                    ]
+                }
+            }
+        },
+        "routes.WAFPolicy": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "custom_directives": {
+                    "description": "Custom SecLang rules",
+                    "type": "string"
+                },
+                "enable_crs": {
+                    "description": "OWASP Core Rule Set toggle",
+                    "type": "boolean"
+                },
+                "engine_mode": {
+                    "enum": [
+                        "On",
+                        "DetectionOnly",
+                        "Off"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/routes.WAFEngineMode"
+                        }
+                    ]
+                },
+                "id": {
+                    "type": "string"
+                },
+                "route_id": {
+                    "type": "string"
+                },
+                "updated_at": {
+                    "type": "string"
+                }
+            }
+        }
+    },
+    "securityDefinitions": {
+        "BearerAuth": {
+            "description": "\"Bearer \u003ctoken\u003e\": the platform JWT for the API, or DATAPLANE_TOKEN for /api/v1/dataplane/config.",
+            "type": "apiKey",
+            "name": "Authorization",
+            "in": "header"
+        }
+    }
+}

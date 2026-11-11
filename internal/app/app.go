@@ -5,10 +5,10 @@ package app
 import (
 	"context"
 	"errors"
-	"github.com/sirupsen/logrus"
 	"net/http"
 
-	"github.com/lb/control-plane/api"
+	"github.com/sirupsen/logrus"
+
 	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/internal/config"
 	"github.com/lb/control-plane/internal/database"
@@ -75,7 +75,7 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 			Pods:            dataPlaneSvc,
 			Requests:        requests,
 		}),
-		DocsHandler:      docs.NewHandler(api.OpenAPISpec),
+		DocsHandler:      docs.NewHandler(),
 		RoutesHandler:    routes.NewHandler(routeSvc),
 		DataPlaneHandler: dataplane.NewHandler(dataPlaneSvc),
 		UI:               ui.FS,

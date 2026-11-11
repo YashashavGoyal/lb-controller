@@ -2,10 +2,11 @@ package dataplane
 
 import (
 	"context"
-	"github.com/sirupsen/logrus"
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/lb/control-plane/internal/apperror"
 	"github.com/lb/control-plane/src/modules/routes"

@@ -150,3 +150,34 @@ func TestPreview_ConfigIsData(t *testing.T) {
 		t.Fatalf("expected the compiled config as data, got %s", rec.Body.String())
 	}
 }
+
+// TestSwaggerTypesMatchResponses keeps swagger_types.go honest: each real body must decode
+// into its documented type with no unknown fields, and carry the documented message.
+func TestSwaggerTypesMatchResponses(t *testing.T) {
+	cases := []struct {
+		path string
+		into any
+	}{
+		{"/api/v1/routes", &routes.RouteListResponse{}},
+		{"/api/v1/revisions", &routes.RevisionListResponse{}},
+		{"/api/v1/routes/preview", &routes.PreviewResponse{}},
+	}
+	want := map[string]string{
+		"/api/v1/routes":         "Routes fetched",
+		"/api/v1/revisions":      "Revisions fetched",
+		"/api/v1/routes/preview": "Config preview fetched",
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		newRouter(&stubRouteService{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+
+		dec := json.NewDecoder(strings.NewReader(rec.Body.String()))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(tc.into); err != nil {
+			t.Fatalf("%s: body does not match its swagger type: %v (%s)", tc.path, err, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"message":"`+want[tc.path]+`"`) {
+			t.Fatalf("%s: expected message %q, got %s", tc.path, want[tc.path], rec.Body.String())
+		}
+	}
+}

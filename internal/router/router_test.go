@@ -31,7 +31,7 @@ func setupTestServer() http.Handler {
 		Config:         cfg,
 		RequestCounter: counter,
 		HealthHandler:  health.NewHandler(health.Deps{Requests: counter}),
-		DocsHandler:    docs.NewHandler([]byte("openapi: 3.0.3\ninfo:\n  title: Test")),
+		DocsHandler:    docs.NewHandler(),
 		UI:             ui.FS,
 	})
 }
@@ -71,10 +71,15 @@ func TestHealthEndpoints(t *testing.T) {
 
 func TestDocumentationEndpoints(t *testing.T) {
 	h := setupTestServer()
-	for _, path := range []string{"/docs", "/openapi.yaml"} {
-		if rec := do(h, http.MethodGet, path, nil); rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 from %s, got %d", path, rec.Code)
-		}
+	if rec := do(h, http.MethodGet, "/docs", nil); rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "/docs/index.html" {
+		t.Fatalf("expected /docs to redirect to /docs/index.html, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if rec := do(h, http.MethodGet, "/docs/index.html", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "swagger") {
+		t.Fatalf("expected the Swagger UI at /docs/index.html, got %d", rec.Code)
+	}
+	rec := do(h, http.MethodGet, "/docs/doc.json", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"/api/v1/routes"`) || !strings.Contains(rec.Body.String(), `"BearerAuth"`) {
+		t.Fatalf("expected the generated spec at /docs/doc.json, got %d", rec.Code)
 	}
 }
 
