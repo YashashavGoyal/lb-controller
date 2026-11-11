@@ -86,7 +86,7 @@ func (c *Compiler) Compile(active []routes.CaddyRoute, revision int64) (*CaddyCo
 	for port, pr := range byPort {
 		srv := Server{
 			Listen: []string{port},
-			Routes: append(pr.specific, pr.catchAll...),
+			Routes: portRoutesInOrder(pr),
 		}
 		switch port {
 		case routes.HTTPSPort:
@@ -132,6 +132,24 @@ func (c *Compiler) loadConfig(revision int64) *AdminLoadConfig {
 		},
 		LoadDelay: c.dataPlane.PollInterval.String(),
 	}
+}
+
+// noRouteBody is what a client gets for a hostname no route on that port serves.
+const noRouteBody = "No route for this host\n"
+
+// portRoutesInOrder returns a port's routes in match order: routes for named domains, then the
+// port's catch-all route (a route without domains) if it has one, else a 404. Without the 404,
+// Caddy answers a request that matches nothing with an empty 200, so a domain whose DNS points
+// at the LB but has no route looks like a working blank site. Caddy's automatic HTTP->HTTPS
+// redirects are inserted after the domain routes, before these host-less routes.
+func portRoutesInOrder(pr *portRoutes) []Route {
+	out := append([]Route{}, pr.specific...)
+	if len(pr.catchAll) > 0 {
+		return append(out, pr.catchAll...)
+	}
+	return append(out, Route{Handle: []interface{}{
+		StaticResponseHandler{Handler: "static_response", StatusCode: 404, Body: noRouteBody},
+	}})
 }
 
 // healthServer answers on routes.HealthPort only once a real config is loaded. The bootstrap
