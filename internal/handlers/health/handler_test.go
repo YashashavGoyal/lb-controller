@@ -1,0 +1,54 @@
+package health_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/lb/control-plane/internal/handlers/health"
+)
+
+type pinger struct{ err error }
+
+func (p pinger) Ping(context.Context) error { return p.err }
+
+func TestReadiness(t *testing.T) {
+	cases := []struct {
+		name   string
+		db     error
+		status int
+		state  string
+	}{
+		{"database up", nil, http.StatusOK, "READY"},
+		{"database down", errors.New("connection refused"), http.StatusServiceUnavailable, "NOT_READY"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := health.NewHandler(health.Deps{DB: pinger{tc.db}, CurrentRevision: func() int64 { return 9 }})
+			rec := httptest.NewRecorder()
+			h.Readiness(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+			var body struct {
+				Data    health.Status `json:"data"`
+				Details health.Status `json:"details"`
+				Code    string        `json:"code"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			st := body.Data
+			if rec.Code != http.StatusOK {
+				st = body.Details
+				if body.Code != "SERVICE_UNAVAILABLE" {
+					t.Fatalf("expected SERVICE_UNAVAILABLE, got %s", rec.Body.String())
+				}
+			}
+			if rec.Code != tc.status || st.Status != tc.state || st.CurrentRevision != 9 {
+				t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}

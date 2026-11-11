@@ -7,7 +7,7 @@ all: test build
 
 build:
 	@mkdir -p $(BIN_DIR)
-	go build -ldflags="-s -w" -o $(BIN_DIR)/$(APP_NAME) ./cmd/server
+	go build -ldflags="-s -w" -o $(BIN_DIR)/$(APP_NAME) ./cmd/api
 
 test:
 	go test -v -race ./...
@@ -17,7 +17,7 @@ coverage:
 	go tool cover -html=coverage.out -o coverage.html
 
 run:
-	go run ./cmd/server
+	go run ./cmd/api
 
 # Schema migrations: make migrate (up), or e.g. make migrate ARGS="down 1" / ARGS=version
 ARGS ?= up

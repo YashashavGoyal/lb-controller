@@ -41,6 +41,44 @@ Each tenant gets its own LB VM (Rocky 10, K3s, 2 Caddy + Coraza pods) that pulls
 | `GET` | `/docs` | Interactive Swagger UI |
 | `GET` | `/openapi.yaml` | Raw OpenAPI 3.0 specification |
 
+### Response format
+
+Every JSON endpoint uses one envelope:
+
+```json
+{ "success": true, "message": "Routes fetched", "data": [ ... ], "meta": { "count": 2 } }
+```
+
+Errors:
+
+```json
+{ "message": "Route not found", "code": "NOT_FOUND", "details": {} }
+```
+
+Codes: `MALFORMED_JSON` (400), `UNAUTHORIZED` (401), `NOT_FOUND` / `NO_CONFIG_PUBLISHED` (404), `CONFLICT` (409), `PAYLOAD_TOO_LARGE` (413), `VALIDATION_ERROR` / `CONFIG_REJECTED` (422), `RATE_LIMITED` (429), `SERVICE_UNAVAILABLE` (503), `INTERNAL_ERROR` (500).
+
+Exceptions, because machines read them as-is: `/api/v1/dataplane/config` returns the raw Caddy JSON on success, `/metrics` returns Prometheus text.
+
+### Project layout
+
+```
+cmd/api/              → HTTP process (thin main; wiring is in internal/app)
+cmd/migrate/          → SQL migrations
+internal/app/         → composition root: repositories → services → handlers → router
+internal/router/      → Core middleware chain + each module's MountRoutes under /api/v1
+internal/middleware/  → recovery, request ID, logging, CORS, rate limit, bearer token
+internal/http/response, internal/apperror → envelopes and typed errors
+internal/database/    → Postgres pool, transactions, change lock
+internal/config/      → typed env config
+internal/caddy/       → Caddy config compiler + validator (data-plane gateway)
+internal/handlers/    → health probes, API docs
+pkg/logger/           → JSON logging
+src/modules/routes/   → routes + config revisions (models, repository, service, handler, routes)
+src/modules/dataplane → config delivery to pods + rollout tracking
+```
+
+Handlers only decode → call the service → write the response. Services return `*apperror.AppError` for anything the client should see.
+
 ---
 
 ## 3. Example Request
@@ -87,7 +125,7 @@ The server does not migrate by itself; it checks the schema version at startup a
 
 ### 3. Run Locally
 ```bash
-go run ./cmd/server
+go run ./cmd/api
 ```
 
 Open `http://localhost:8080/docs` to interact with the API via Swagger UI.

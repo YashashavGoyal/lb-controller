@@ -87,8 +87,8 @@ async function loadRoutes() {
   try {
     const res = await apiFetch('/api/v1/routes');
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
-    allRoutes = Array.isArray(data) ? data : (data.routes || data.data || []);
+    const body = await res.json();
+    allRoutes = body.data || [];
     renderDashboard();
     renderRoutesPage();
     renderWAFPage();
@@ -325,12 +325,12 @@ async function deleteRoute(id, name) {
 
   try {
     const res = await apiFetch('/api/v1/routes/' + id, { method: 'DELETE' });
-    if (res.ok || res.status === 204) {
+    if (res.ok) {
       toast('success', `Route "${name}" deleted. Pods pick it up within a few seconds.`);
       loadRoutes();
     } else {
       const err = await res.json().catch(() => ({}));
-      toast('error', `Delete failed: ${err.detail || err.message || res.status}`);
+      toast('error', `Delete failed: ${err.message || res.status}`);
     }
   } catch (e) {
     toast('error', 'Delete failed: ' + e.message);
@@ -347,10 +347,10 @@ async function checkPods() {
     const res = await apiFetch('/api/v1/dataplane/pods');
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      toast('error', `Pod status failed: ${err.detail || res.status}`);
+      toast('error', `Pod status failed: ${err.message || res.status}`);
       return;
     }
-    const data = await res.json();
+    const data = (await res.json()).data;
     if (data.total === 0) {
       toast('info', `Rev ${data.current_revision} published · no pods have checked in yet`);
       return;
@@ -382,7 +382,7 @@ async function quickPatchWAF(id, mode) {
       loadRoutes();
     } else {
       const err = await res.json().catch(() => ({}));
-      toast('error', `PATCH failed: ${err.detail || err.message || res.status}`);
+      toast('error', `PATCH failed: ${err.message || res.status}`);
       loadRoutes(); // revert UI on failure
     }
   } catch (e) {
@@ -405,7 +405,7 @@ async function viewRouteDetails(id) {
   try {
     const res = await apiFetch('/api/v1/routes/' + encodeURIComponent(id));
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
+    const data = (await res.json()).data;
     if (title) title.textContent = 'Route: ' + (data.name || id);
     if (jsonPre) jsonPre.textContent = JSON.stringify(data, null, 2);
     if (editBtn) {
@@ -437,7 +437,7 @@ async function loadCaddyPreview() {
   try {
     const res = await apiFetch('/api/v1/routes/preview');
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    const json = await res.json();
+    const json = (await res.json()).data;
     pre.textContent = JSON.stringify(json, null, 2);
     toast('info', 'Caddy config loaded');
   } catch (e) {
@@ -459,7 +459,7 @@ async function pollHealth() {
   try {
     const res = await apiFetch('/healthz');
     setHealthIndicator(res.ok ? 'healthy' : 'unhealthy', res.ok ? 'Healthy' : 'Degraded');
-    const data = res.ok ? await res.json().catch(() => ({})) : {};
+    const data = res.ok ? (await res.json().catch(() => ({}))).data || {} : {};
     setEl('stat-health-val', res.ok ? 'UP' : 'DOWN');
     setEl('stat-health-sub', data.timestamp ? 'As of ' + new Date(data.timestamp).toLocaleTimeString() : res.ok ? 'Control plane is alive' : 'Control plane unreachable');
   } catch {
@@ -480,7 +480,7 @@ async function checkLiveness() {
   setCardLoading('liveness', 'Checking...');
   try {
     const res = await apiFetch('/healthz');
-    const data = res.ok ? await res.json().catch(() => ({})) : {};
+    const data = res.ok ? (await res.json().catch(() => ({}))).data || {} : {};
     setHealthCard('liveness', res.ok, data.status || (res.ok ? 'UP' : 'DOWN'), data.timestamp ? 'Checked at ' + new Date(data.timestamp).toLocaleTimeString() : 'HTTP ' + res.status);
   } catch (e) {
     setHealthCard('liveness', false, 'ERR', e.message);
@@ -491,7 +491,7 @@ async function checkReadiness() {
   setCardLoading('readiness', 'Checking...');
   try {
     const res = await apiFetch('/readyz');
-    const data = res.ok ? await res.json().catch(() => ({})) : {};
+    const data = res.ok ? (await res.json().catch(() => ({}))).data || {} : {};
     setHealthCard('readiness', res.ok, data.status || (res.ok ? 'READY' : 'NOT READY'), data.uptime ? 'Uptime: ' + data.uptime : 'HTTP ' + res.status);
   } catch (e) {
     setHealthCard('readiness', false, 'ERR', e.message);
@@ -682,9 +682,9 @@ async function submitRoute(e) {
       loadRoutes();
     } else {
       const err = await res.json().catch(() => ({}));
-      const msg = err.detail || err.message || err.error || ('HTTP ' + res.status);
+      const msg = err.message || ('HTTP ' + res.status);
       toast('error', `${isEditing ? 'Update' : 'Deploy'} failed: ${msg}`);
-      if (res.status === 422) showAlert('The config would not load in Caddy, so nothing was changed. Error: ' + msg);
+      if (err.code === 'CONFIG_REJECTED') showAlert('The config would not load in Caddy, so nothing was changed. Error: ' + msg);
     }
   } catch (e) {
     toast('error', 'Request failed: ' + e.message);

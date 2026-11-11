@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lb/control-plane/internal/domain"
+	"github.com/lb/control-plane/src/modules/routes"
 )
 
 const (
@@ -45,12 +45,12 @@ type portRoutes struct {
 	catchAll []Route // no host match, evaluated last
 }
 
-// Compile translates domain routes into the strongly-typed CaddyConfig structure for one revision.
+// Compile translates the active routes into the strongly-typed CaddyConfig structure for one revision.
 // Each listen port becomes its own Caddy server so a route only answers on the ports it asked for.
-func (c *Compiler) Compile(routes []domain.CaddyRoute, revision int64) (*CaddyConfig, error) {
+func (c *Compiler) Compile(active []routes.CaddyRoute, revision int64) (*CaddyConfig, error) {
 	byPort := make(map[string]*portRoutes)
 
-	for _, r := range routes {
+	for _, r := range active {
 		if !r.IsActive {
 			continue
 		}
@@ -63,7 +63,7 @@ func (c *Compiler) Compile(routes []domain.CaddyRoute, revision int64) (*CaddyCo
 
 		for _, port := range r.ListenPorts {
 			// Without a hostname there is no certificate to serve, so catch-all routes stay off HTTPS.
-			if port == domain.HTTPSPort && r.IsCatchAll() {
+			if port == routes.HTTPSPort && r.IsCatchAll() {
 				continue
 			}
 			pr := byPort[port]
@@ -89,7 +89,7 @@ func (c *Compiler) Compile(routes []domain.CaddyRoute, revision int64) (*CaddyCo
 			Routes: append(pr.specific, pr.catchAll...),
 		}
 		switch port {
-		case domain.HTTPSPort:
+		case routes.HTTPSPort:
 			srv.TLSConnectionPolicies = []TLSConnectionPolicy{{}}
 		case httpPort:
 			// Plain HTTP. Caddy appends HTTP->HTTPS redirects here for hosts that only listen on HTTPS.
@@ -134,11 +134,11 @@ func (c *Compiler) loadConfig(revision int64) *AdminLoadConfig {
 	}
 }
 
-// healthServer answers on domain.HealthPort only once a real config is loaded. The bootstrap
+// healthServer answers on routes.HealthPort only once a real config is loaded. The bootstrap
 // config has no such server, so Kubernetes keeps a fresh pod out of traffic until it has fetched one.
 func healthServer() Server {
 	return Server{
-		Listen: []string{domain.HealthPort},
+		Listen: []string{routes.HealthPort},
 		Routes: []Route{{
 			Match:  []MatchRule{{Path: []string{"/healthz"}}},
 			Handle: []interface{}{StaticResponseHandler{Handler: "static_response", StatusCode: 200, Body: "ok"}},
@@ -147,8 +147,8 @@ func healthServer() Server {
 	}
 }
 
-func compileWAF(w domain.WAFPolicy) *WAFHandler {
-	if w.EngineMode == domain.WAFModeOff {
+func compileWAF(w routes.WAFPolicy) *WAFHandler {
+	if w.EngineMode == routes.WAFModeOff {
 		return nil
 	}
 
@@ -171,7 +171,7 @@ func compileWAF(w domain.WAFPolicy) *WAFHandler {
 	}
 }
 
-func compileReverseProxy(pool domain.UpstreamPool) ReverseProxyHandler {
+func compileReverseProxy(pool routes.UpstreamPool) ReverseProxyHandler {
 	policy := pool.SelectionPolicy
 	if policy == "" {
 		policy = "round_robin"
@@ -199,8 +199,8 @@ func compileReverseProxy(pool domain.UpstreamPool) ReverseProxyHandler {
 }
 
 // CompileJSON produces the JSON config for one revision.
-func (c *Compiler) CompileJSON(routes []domain.CaddyRoute, revision int64) ([]byte, error) {
-	cfg, err := c.Compile(routes, revision)
+func (c *Compiler) CompileJSON(active []routes.CaddyRoute, revision int64) ([]byte, error) {
+	cfg, err := c.Compile(active, revision)
 	if err != nil {
 		return nil, err
 	}

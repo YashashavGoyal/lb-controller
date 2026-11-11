@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Enterprise L7 Load Balancer & Coraza WAF Control Plane API
-  version: 1.1.0
+  version: 2.0.0
   description: |
     Production-grade API for orchestrating Layer 7 Load Balancing, Upstream Pools,
     and Real-Time Coraza WAF (OWASP CRS & SecLang) on Rocky Linux 10 VMs running Caddy.
@@ -22,6 +22,7 @@ servers:
 paths:
   /healthz:
     get:
+      tags: [health]
       summary: Liveness probe
       description: Returns 200 UP if the control plane process is running.
       responses:
@@ -30,17 +31,15 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  status:
-                    type: string
-                    example: UP
-                  timestamp:
-                    type: string
-                    format: date-time
+                allOf:
+                  - $ref: '#/components/schemas/Success'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Status'
 
   /readyz:
     get:
+      tags: [health]
       summary: Readiness probe
       description: Returns 200 READY only if the database is reachable.
       responses:
@@ -49,18 +48,27 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Readiness'
+                allOf:
+                  - $ref: '#/components/schemas/Success'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Status'
         '503':
-          description: The database is unreachable.
+          description: The database is unreachable. `details` carries the readiness status.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Readiness'
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - properties:
+                      details:
+                        $ref: '#/components/schemas/Status'
 
   /metrics:
     get:
+      tags: [health]
       summary: Prometheus metrics endpoint
-      description: Exposes Prometheus-compatible metric counters and gauges.
+      description: Exposes Prometheus-compatible metric counters and gauges (text format, no envelope).
       responses:
         '200':
           description: Prometheus metrics
@@ -69,8 +77,21 @@ paths:
               schema:
                 type: string
 
+  /ping:
+    get:
+      tags: [health]
+      summary: Ping
+      responses:
+        '200':
+          description: pong
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
+
   /api/v1/routes:
     post:
+      tags: [routes]
       summary: Create a route with Coraza WAF
       requestBody:
         required: true
@@ -80,11 +101,11 @@ paths:
               $ref: '#/components/schemas/CreateRouteRequest'
       responses:
         '201':
-          description: Route created and loaded into Caddy.
+          description: Route created and a new revision published. message = "Route created".
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Route'
+                $ref: '#/components/schemas/RouteResponse'
         '400':
           $ref: '#/components/responses/MalformedJSON'
         '409':
@@ -95,39 +116,43 @@ paths:
           $ref: '#/components/responses/Rejected'
 
     get:
+      tags: [routes]
       summary: List all active routes
       responses:
         '200':
-          description: List of active routes, upstream pools, and WAF policies.
+          description: Active routes with their upstream pools and WAF policies. message = "Routes fetched".
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  routes:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/Route'
-                  count:
-                    type: integer
+                allOf:
+                  - $ref: '#/components/schemas/Success'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Route'
+                      meta:
+                        $ref: '#/components/schemas/ListMeta'
 
   /api/v1/routes/{id}:
     parameters:
       - $ref: '#/components/parameters/RouteID'
 
     get:
+      tags: [routes]
       summary: Get route by ID
       responses:
         '200':
-          description: Route details.
+          description: Route details. message = "Route fetched".
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Route'
+                $ref: '#/components/schemas/RouteResponse'
         '404':
           $ref: '#/components/responses/NotFound'
 
     put:
+      tags: [routes]
       summary: Replace a route
       description: Replaces every field. Omitted optional fields fall back to their defaults.
       requestBody:
@@ -138,11 +163,11 @@ paths:
               $ref: '#/components/schemas/CreateRouteRequest'
       responses:
         '200':
-          description: Route updated and Caddy reloaded.
+          description: Route updated and a new revision published. message = "Route updated".
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Route'
+                $ref: '#/components/schemas/RouteResponse'
         '400':
           $ref: '#/components/responses/MalformedJSON'
         '404':
@@ -153,6 +178,7 @@ paths:
           $ref: '#/components/responses/Rejected'
 
     patch:
+      tags: [routes]
       summary: Change some fields of a route
       description: |
         Only fields present in the body change, including inside `waf`.
@@ -166,11 +192,11 @@ paths:
               $ref: '#/components/schemas/PatchRouteRequest'
       responses:
         '200':
-          description: Route patched and Caddy reloaded.
+          description: Route patched and a new revision published. message = "Route updated".
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Route'
+                $ref: '#/components/schemas/RouteResponse'
         '400':
           $ref: '#/components/responses/MalformedJSON'
         '404':
@@ -181,10 +207,15 @@ paths:
           $ref: '#/components/responses/Rejected'
 
     delete:
+      tags: [routes]
       summary: Delete route and publish a new revision
       responses:
-        '204':
-          description: Route deleted and Caddy reloaded.
+        '200':
+          description: Route deleted. message = "Route deleted".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Success'
         '404':
           $ref: '#/components/responses/NotFound'
         '422':
@@ -192,29 +223,38 @@ paths:
 
   /api/v1/routes/preview:
     get:
+      tags: [routes]
       summary: Preview compiled Caddy JSON configuration
-      description: Returns the newest published revision, which is what pods fetch.
+      description: Returns the newest published revision, which is what pods fetch, as `data`.
       responses:
         '200':
           description: Compiled Caddy JSON configuration.
           content:
             application/json:
               schema:
-                type: object
+                allOf:
+                  - $ref: '#/components/schemas/Success'
+                  - properties:
+                      data:
+                        type: object
+        '404':
+          description: Nothing has been published yet (code NO_CONFIG_PUBLISHED).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /api/v1/dataplane/config:
     get:
+      tags: [dataplane]
       summary: Config for Caddy data-plane pods
       description: |
         Caddy's http config loader calls this every poll interval and skips the reload when the
-        body is unchanged. Returns the newest published revision; gzip if the pod accepts it.
+        body is unchanged. Returns the newest published revision as raw Caddy JSON (no envelope);
+        gzip if the pod accepts it. Errors use the standard error envelope.
+      security:
+        - BearerAuth: []
       parameters:
-        - name: Authorization
-          in: header
-          required: true
-          schema:
-            type: string
-            example: Bearer <DATAPLANE_TOKEN>
         - name: X-Pod-Name
           in: header
           schema:
@@ -233,35 +273,38 @@ paths:
               schema:
                 type: object
         '401':
-          description: Missing or wrong data-plane token.
+          description: Missing or wrong data-plane token (code UNAUTHORIZED).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
-          description: No revision has been published yet; the pod keeps its current config.
+          description: No revision has been published yet (code NO_CONFIG_PUBLISHED); the pod keeps its current config.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /api/v1/dataplane/pods:
     get:
+      tags: [dataplane]
       summary: Rollout status of every data-plane pod
       description: Pods seen in the last hour. A pod is stale when it has not fetched for 3 poll intervals.
       responses:
         '200':
-          description: Pod status.
+          description: Pod status. message = "Pod status fetched".
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  current_revision:
-                    type: integer
-                  updated:
-                    type: integer
-                  total:
-                    type: integer
-                  pods:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/Pod'
+                allOf:
+                  - $ref: '#/components/schemas/Success'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Rollout'
 
   /api/v1/revisions:
     get:
+      tags: [revisions]
       summary: List recent published revisions
       description: Newest first. One revision per successful create, update, patch or delete, plus startup republishes.
       parameters:
@@ -274,20 +317,27 @@ paths:
             default: 50
       responses:
         '200':
-          description: Recent revisions.
+          description: Recent revisions. message = "Revisions fetched".
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  revisions:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/Revision'
-                  count:
-                    type: integer
+                allOf:
+                  - $ref: '#/components/schemas/Success'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Revision'
+                      meta:
+                        $ref: '#/components/schemas/ListMeta'
 
 components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: DATAPLANE_TOKEN, sent by the Caddy pods.
+
   parameters:
     RouteID:
       name: id
@@ -298,35 +348,37 @@ components:
 
   responses:
     MalformedJSON:
-      description: The body is not valid JSON.
+      description: The body is not valid JSON (code MALFORMED_JSON).
       content:
-        application/problem+json:
+        application/json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/Error'
     NotFound:
-      description: Route not found.
+      description: Route not found (code NOT_FOUND).
       content:
-        application/problem+json:
+        application/json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/Error'
     Conflict:
-      description: Another route already serves one of these domains on the same port.
+      description: Another route already serves one of these domains on the same port (code CONFLICT).
       content:
-        application/problem+json:
+        application/json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/Error'
     TooLarge:
-      description: The body is larger than 1 MiB.
+      description: The body is larger than 1 MiB (code PAYLOAD_TOO_LARGE).
       content:
-        application/problem+json:
+        application/json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/Error'
     Rejected:
-      description: Validation failed, or the config would not load in Caddy (e.g. invalid SecLang). Nothing was changed.
+      description: |
+        Validation failed (code VALIDATION_ERROR), or the config would not load in Caddy, e.g.
+        invalid SecLang (code CONFIG_REJECTED). Nothing was changed.
       content:
-        application/problem+json:
+        application/json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/Error'
   schemas:
     Target:
       type: object
@@ -478,18 +530,21 @@ components:
           type: string
           format: date-time
 
-    Readiness:
+    Status:
       type: object
       properties:
         status:
           type: string
-          enum: [READY, NOT_READY]
+          enum: [UP, READY, NOT_READY]
         uptime:
           type: string
         error:
           type: string
         current_revision:
           type: integer
+        timestamp:
+          type: string
+          format: date-time
 
     Pod:
       type: object
@@ -507,15 +562,57 @@ components:
           type: string
           enum: [current, updating, stale]
 
-    Problem:
+    Rollout:
       type: object
-      description: RFC 7807 problem details.
       properties:
-        title:
-          type: string
-        status:
+        current_revision:
           type: integer
-        detail:
+        updated:
+          type: integer
+        total:
+          type: integer
+        pods:
+          type: array
+          items:
+            $ref: '#/components/schemas/Pod'
+
+    ListMeta:
+      type: object
+      properties:
+        count:
+          type: integer
+
+    Success:
+      type: object
+      description: Envelope of every successful JSON response.
+      required: [success, message]
+      properties:
+        success:
+          type: boolean
+          example: true
+        message:
           type: string
-        instance:
+        data: {}
+        meta:
+          type: object
+
+    RouteResponse:
+      allOf:
+        - $ref: '#/components/schemas/Success'
+        - properties:
+            data:
+              $ref: '#/components/schemas/Route'
+
+    Error:
+      type: object
+      description: Envelope of every error response.
+      required: [message, code]
+      properties:
+        message:
           type: string
+          example: Route not found
+        code:
+          type: string
+          enum: [BAD_REQUEST, MALFORMED_JSON, PAYLOAD_TOO_LARGE, VALIDATION_ERROR, CONFIG_REJECTED, NOT_FOUND, NO_CONFIG_PUBLISHED, CONFLICT, UNAUTHORIZED, RATE_LIMITED, SERVICE_UNAVAILABLE, INTERNAL_ERROR]
+        details:
+          type: object
