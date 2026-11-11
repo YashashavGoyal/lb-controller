@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -16,7 +17,7 @@ import (
 	"github.com/lb/control-plane/src/modules/routes"
 )
 
-// fakeRepo is an in-memory repository whose WithTx restores a snapshot when fn fails.
+// fakeRepo is an in-memory repository whose WithTx undoes the transaction's own writes when fn fails.
 // Several services can share one, like controller instances sharing a database.
 type fakeRepo struct {
 	mu        sync.Mutex
@@ -29,22 +30,19 @@ type fakeRepo struct {
 	lockCalls  int
 }
 
-// fakeTx is one transaction. Its rollback snapshot is re-taken when it gets the change
-// lock, so a failed transaction only undoes its own writes and never ones another
-// instance committed while it waited, just like Postgres.
+// fakeTx is one transaction. Each write it makes records how to undo itself, so a rollback
+// reverts exactly this transaction's writes, whenever they happened, and never ones another
+// instance committed meanwhile, just like Postgres.
 type fakeTx struct {
-	locked    bool
-	routes    map[string]routes.CaddyRoute
-	revisions []routes.ConfigRevision
+	locked bool
+	undo   []func() // run in reverse on rollback, with f.mu held
 }
 
-// snapshot records the current state as tx's rollback point. Callers hold f.mu.
-func (f *fakeRepo) snapshot(tx *fakeTx) {
-	tx.routes = make(map[string]routes.CaddyRoute, len(f.routes))
-	for id, r := range f.routes {
-		tx.routes[id] = clone(r)
+// onRollback registers undo for the transaction in ctx, if any. Callers hold f.mu.
+func onRollback(ctx context.Context, undo func()) {
+	if tx, ok := ctx.Value(fakeTxKey{}).(*fakeTx); ok {
+		tx.undo = append(tx.undo, undo)
 	}
-	tx.revisions = append([]routes.ConfigRevision(nil), f.revisions...)
 }
 
 type fakeTxKey struct{}
@@ -62,7 +60,6 @@ func (f *fakeRepo) LockChanges(ctx context.Context) error {
 	tx.locked = true
 	f.mu.Lock()
 	f.lockCalls++
-	f.snapshot(tx)
 	f.mu.Unlock()
 	return nil
 }
@@ -88,10 +85,6 @@ func clone(r routes.CaddyRoute) routes.CaddyRoute {
 
 func (f *fakeRepo) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	tx := &fakeTx{}
-	f.mu.Lock()
-	f.snapshot(tx)
-	f.mu.Unlock()
-
 	defer func() {
 		if tx.locked {
 			f.changeLock.Unlock()
@@ -99,16 +92,31 @@ func (f *fakeRepo) WithTx(ctx context.Context, fn func(ctx context.Context) erro
 	}()
 	if err := fn(context.WithValue(ctx, fakeTxKey{}, tx)); err != nil {
 		f.mu.Lock()
-		f.routes, f.revisions = tx.routes, tx.revisions
+		for i := len(tx.undo) - 1; i >= 0; i-- {
+			tx.undo[i]()
+		}
 		f.mu.Unlock()
 		return err
 	}
 	return nil
 }
 
-func (f *fakeRepo) SaveRoute(_ context.Context, r *routes.CaddyRoute) error {
+// restoreRoute returns an undo that puts route id back as it is now. Callers hold f.mu.
+func (f *fakeRepo) restoreRoute(id string) func() {
+	old, existed := f.routes[id]
+	return func() {
+		if existed {
+			f.routes[id] = old
+		} else {
+			delete(f.routes, id)
+		}
+	}
+}
+
+func (f *fakeRepo) SaveRoute(ctx context.Context, r *routes.CaddyRoute) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	onRollback(ctx, f.restoreRoute(r.ID))
 	f.routes[r.ID] = clone(*r)
 	return nil
 }
@@ -137,12 +145,13 @@ func (f *fakeRepo) ListActiveRoutes(context.Context) ([]routes.CaddyRoute, error
 	return out, nil
 }
 
-func (f *fakeRepo) DeleteRoute(_ context.Context, id string) error {
+func (f *fakeRepo) DeleteRoute(ctx context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, ok := f.routes[id]; !ok {
 		return routes.ErrRouteNotFound
 	}
+	onRollback(ctx, f.restoreRoute(id))
 	delete(f.routes, id)
 	return nil
 }
@@ -154,9 +163,18 @@ func (f *fakeRepo) NextRevisionNumber(context.Context) (int64, error) {
 	return f.nextRev, nil
 }
 
-func (f *fakeRepo) SaveRevision(_ context.Context, rev *routes.ConfigRevision) error {
+func (f *fakeRepo) SaveRevision(ctx context.Context, rev *routes.ConfigRevision) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	id := rev.ID
+	onRollback(ctx, func() {
+		for i, r := range f.revisions {
+			if r.ID == id {
+				f.revisions = append(f.revisions[:i:i], f.revisions[i+1:]...)
+				return
+			}
+		}
+	})
 	f.revisions = append(f.revisions, *rev)
 	return nil
 }
@@ -556,5 +574,42 @@ func TestConcurrentCreates_RevisionsIncreaseAndMatchDatabase(t *testing.T) {
 	want, _ := caddy.NewCompiler(settings).CompileJSON(active, rev.RevisionNumber)
 	if rev.CompiledJSON != string(want) {
 		t.Fatalf("pods would be offered a config that does not match the database")
+	}
+}
+
+// TestFakeRepo_RollbackUndoesOnlyOwnWrites keeps the fake faithful to Postgres: a failed
+// transaction undoes its own writes, even ones made before taking the change lock, and
+// keeps what other transactions committed meanwhile.
+func TestFakeRepo_RollbackUndoesOnlyOwnWrites(t *testing.T) {
+	ctx := context.Background()
+	repo := newFakeRepo()
+	_ = repo.SaveRoute(ctx, &routes.CaddyRoute{ID: "kept"})
+
+	err := repo.WithTx(ctx, func(txCtx context.Context) error {
+		_ = repo.SaveRoute(txCtx, &routes.CaddyRoute{ID: "before-lock"})
+		_ = repo.LockChanges(txCtx)
+		_ = repo.SaveRoute(ctx, &routes.CaddyRoute{ID: "other-instance"}) // committed outside this tx
+		_ = repo.DeleteRoute(txCtx, "kept")
+		_ = repo.SaveRevision(txCtx, &routes.ConfigRevision{ID: "rev-x", RevisionNumber: 1})
+		return errors.New("fail")
+	})
+	if err == nil {
+		t.Fatal("expected the transaction to fail")
+	}
+	_, kept := repo.routes["kept"]
+	_, before := repo.routes["before-lock"]
+	_, other := repo.routes["other-instance"]
+	if !kept || before || !other || len(repo.revisions) != 0 {
+		t.Fatalf("rollback must undo only this tx's writes: kept=%v before-lock=%v other=%v revisions=%d",
+			kept, before, other, len(repo.revisions))
+	}
+}
+
+func TestPreview_BeforeFirstPublishIs503(t *testing.T) {
+	svc, _, _ := newService() // no Init: nothing published
+	_, err := svc.PreviewCaddyConfig(context.Background())
+	ae, ok := apperror.As(err)
+	if !ok || ae.Status != http.StatusServiceUnavailable || ae.Code != routes.CodeNoConfigPublished {
+		t.Fatalf("expected 503 NO_CONFIG_PUBLISHED, got %v", err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sirupsen/logrus"
 
 	"github.com/lb/control-plane/internal/apperror"
 	"github.com/lb/control-plane/internal/http/response"
@@ -106,8 +107,11 @@ func (h *Handler) Readiness(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
 		defer cancel()
 		if err := h.d.DB.Ping(ctx); err != nil {
+			// The probe is unauthenticated: the raw error can name the database host and
+			// user, so it goes to the logs only.
+			logrus.WithError(err).Warn("Readiness check failed: database unreachable")
 			st.Status = "NOT_READY"
-			st.Error = "database: " + err.Error()
+			st.Error = "database unreachable"
 			response.WriteError(w, http.StatusServiceUnavailable, "Service is not ready", apperror.CodeUnavailable, st)
 			return
 		}

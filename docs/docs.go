@@ -258,7 +258,7 @@ const docTemplate = `{
                             "$ref": "#/definitions/routes.PreviewResponse"
                         }
                     },
-                    "404": {
+                    "503": {
                         "description": "Nothing has been published yet (NO_CONFIG_PUBLISHED)",
                         "schema": {
                             "$ref": "#/definitions/response.ErrorBody"

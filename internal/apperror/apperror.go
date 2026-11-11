@@ -5,11 +5,11 @@ package apperror
 import (
 	"errors"
 	"net/http"
+	"strings"
 )
 
 // Error codes shared across modules. Modules may define their own in errors.go.
 const (
-	CodeBadRequest      = "BAD_REQUEST"
 	CodeMalformedJSON   = "MALFORMED_JSON"
 	CodePayloadTooLarge = "PAYLOAD_TOO_LARGE"
 	CodeValidation      = "VALIDATION_ERROR"
@@ -31,9 +31,13 @@ type AppError struct {
 	Err     error
 }
 
+// Error returns Message, followed by the cause unless Message already ends with it
+// (constructors often build Message from the cause's text).
 func (e *AppError) Error() string {
-	if e.Err != nil && e.Err.Error() != e.Message {
-		return e.Message + ": " + e.Err.Error()
+	if e.Err != nil {
+		if cause := e.Err.Error(); !strings.HasSuffix(e.Message, cause) {
+			return e.Message + ": " + cause
+		}
 	}
 	return e.Message
 }
@@ -43,11 +47,6 @@ func (e *AppError) Unwrap() error { return e.Err }
 // New returns an AppError with no details.
 func New(status int, message, code string) *AppError {
 	return &AppError{Status: status, Message: message, Code: code}
-}
-
-// WithDetails returns an AppError carrying extra structured details for the client.
-func WithDetails(status int, message, code string, details any) *AppError {
-	return &AppError{Status: status, Message: message, Code: code, Details: details}
 }
 
 // Wrap returns an AppError whose message is err's text, keeping err as the cause.

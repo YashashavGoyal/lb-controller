@@ -50,6 +50,9 @@ func TestReadiness(t *testing.T) {
 			if rec.Code != tc.status || st.Status != tc.state || st.CurrentRevision != 9 {
 				t.Fatalf("got %d %s", rec.Code, rec.Body.String())
 			}
+			if strings.Contains(rec.Body.String(), "connection refused") {
+				t.Fatalf("readiness must not expose the raw database error, got %s", rec.Body.String())
+			}
 			if rec.Code != http.StatusOK {
 				// The documented 503 shape (swagger_types.go) must match the real body.
 				dec := json.NewDecoder(strings.NewReader(rec.Body.String()))

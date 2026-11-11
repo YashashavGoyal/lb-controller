@@ -55,7 +55,7 @@ Errors:
 { "message": "Route not found", "code": "NOT_FOUND", "details": {} }
 ```
 
-Codes: `MALFORMED_JSON` (400), `UNAUTHORIZED` (401), `NOT_FOUND` / `NO_CONFIG_PUBLISHED` (404), `CONFLICT` (409), `PAYLOAD_TOO_LARGE` (413), `VALIDATION_ERROR` / `CONFIG_REJECTED` (422), `RATE_LIMITED` (429), `SERVICE_UNAVAILABLE` (503), `INTERNAL_ERROR` (500).
+Codes: `MALFORMED_JSON` (400), `UNAUTHORIZED` (401), `NOT_FOUND` (404), `CONFLICT` (409), `PAYLOAD_TOO_LARGE` (413), `VALIDATION_ERROR` / `CONFIG_REJECTED` (422), `RATE_LIMITED` (429), `SERVICE_UNAVAILABLE` / `NO_CONFIG_PUBLISHED` (503), `INTERNAL_ERROR` (500).
 
 Exceptions, because machines read them as-is: `/api/v1/dataplane/config` returns the raw Caddy JSON on success, `/metrics` returns Prometheus text.
 
@@ -149,5 +149,8 @@ go test ./...
 
 The Postgres integration test writes rows, so it only runs when `TEST_DATABASE_URL` points at a throwaway database. It never reads `DATABASE_URL`.
 
-### 5. Data-Plane Token
+### 5. Logging
+Logs are JSON lines on stdout (logrus), e.g. `{"level":"warning","msg":"Config failed validation, not publishing","trigger":"create","error":"...","time":"..."}`. Set `LOG_LEVEL` to `debug`, `info` (default), `warn` or `error`. Level names in the output are lowercase and warnings are `warning`, so log queries should match those.
+
+### 6. Data-Plane Token
 Caddy pods authenticate with `DATAPLANE_TOKEN` when fetching config. Set the same value in the controller and in the pods' Secret. The Caddy admin API (2019) only listens on localhost inside each pod, so it never needs a firewall opening.

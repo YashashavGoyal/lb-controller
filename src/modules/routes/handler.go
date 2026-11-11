@@ -201,7 +201,7 @@ func (h *Handler) DeleteRoute(w http.ResponseWriter, r *http.Request) {
 //	@Tags			routes
 //	@Produce		json
 //	@Success		200	{object}	PreviewResponse
-//	@Failure		404	{object}	response.ErrorBody	"Nothing has been published yet (NO_CONFIG_PUBLISHED)"
+//	@Failure		503	{object}	response.ErrorBody	"Nothing has been published yet (NO_CONFIG_PUBLISHED)"
 //	@Security		BearerAuth
 //	@Router			/api/v1/routes/preview [get]
 func (h *Handler) Preview(w http.ResponseWriter, r *http.Request) {

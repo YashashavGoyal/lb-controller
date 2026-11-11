@@ -14,9 +14,7 @@ import (
 func Init(level string) *logrus.Logger {
 	l := logrus.StandardLogger()
 	l.SetOutput(os.Stdout)
-	l.SetFormatter(&logrus.JSONFormatter{
-		FieldMap: logrus.FieldMap{logrus.FieldKeyMsg: "msg", logrus.FieldKeyTime: "time"},
-	})
+	l.SetFormatter(&logrus.JSONFormatter{}) // {"level":"info","msg":"...","time":"..."}
 	l.SetLevel(parseLevel(level))
 	return l
 }

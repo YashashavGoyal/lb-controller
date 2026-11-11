@@ -20,13 +20,17 @@ var ErrRouteNotFound = apperror.NotFound("Route not found")
 // It is internal: services translate it before it reaches a handler.
 var ErrNoRevision = errors.New("no config has been published yet")
 
-// errNoConfigPublished reports that pods have nothing to fetch yet.
-func errNoConfigPublished() *apperror.AppError {
-	return apperror.New(http.StatusNotFound, "No config has been published yet", CodeNoConfigPublished)
+// ErrNoConfigPublished reports that no config revision exists yet. It is 503 everywhere
+// (preview and the pods' config endpoint): the state is temporary, and a 503 makes Caddy
+// treat the fetch as failed, keep its current config and retry next interval.
+func ErrNoConfigPublished() *apperror.AppError {
+	return apperror.New(http.StatusServiceUnavailable, "No config has been published yet", CodeNoConfigPublished)
 }
 
 func errInvalidRoute(err error) *apperror.AppError {
-	return &apperror.AppError{Status: http.StatusUnprocessableEntity, Message: "invalid input data: " + err.Error(), Code: apperror.CodeValidation, Err: err}
+	ae := apperror.Validation("invalid input data: " + err.Error())
+	ae.Err = err
+	return ae
 }
 
 func errHostConflict(message string) *apperror.AppError {

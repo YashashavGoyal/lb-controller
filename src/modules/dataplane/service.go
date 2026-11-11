@@ -3,12 +3,10 @@ package dataplane
 import (
 	"context"
 	"net"
-	"net/http"
 	"time"
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/lb/control-plane/internal/apperror"
 	"github.com/lb/control-plane/src/modules/routes"
 )
 
@@ -59,12 +57,6 @@ func NewService(revisions RevisionSource, pods PodStore, pollInterval time.Durat
 	}
 }
 
-// errNoConfigPublished makes Caddy treat the fetch as failed and retry next interval,
-// keeping its current config.
-func errNoConfigPublished() *apperror.AppError {
-	return apperror.New(http.StatusServiceUnavailable, "No config has been published yet", routes.CodeNoConfigPublished)
-}
-
 // Config records that a pod asked for config and returns the newest revision, never one older
 // than runningRevision, the revision the pod reports it is running (0 for the bootstrap config).
 func (s *Service) Config(ctx context.Context, podName string, runningRevision int64, remoteAddr string) (*routes.ConfigRevision, error) {
@@ -83,7 +75,7 @@ func (s *Service) Config(ctx context.Context, podName string, runningRevision in
 		return nil, err
 	}
 	if rev == nil {
-		return nil, errNoConfigPublished()
+		return nil, routes.ErrNoConfigPublished()
 	}
 	return rev, nil
 }
