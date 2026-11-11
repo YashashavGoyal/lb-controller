@@ -8,8 +8,8 @@ import (
 )
 
 // RealIP makes r.RemoteAddr the real client address when the request comes through a
-// trusted proxy (the platform gateway), so rate limiting, request logs and pod status see
-// the client instead of the proxy. It reads X-Forwarded-For right to left, skips trusted
+// trusted proxy (the platform gateway), so request logs and pod status see the client
+// instead of the proxy. It reads X-Forwarded-For right to left, skips trusted
 // proxies, and takes the first address that is not one: entries further left can be forged
 // by the client. Requests from untrusted peers are left alone, and with no trusted proxies
 // it does nothing.
@@ -58,4 +58,14 @@ func isTrusted(ip netip.Addr, trusted []netip.Prefix) bool {
 		}
 	}
 	return false
+}
+
+// ClientIP is r.RemoteAddr without its port: the TCP peer, or the real client when RealIP
+// resolved it from a trusted proxy's X-Forwarded-For.
+func ClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }

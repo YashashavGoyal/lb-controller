@@ -26,8 +26,6 @@ type ServerConfig struct {
 	IdleTimeout     time.Duration
 	ShutdownTimeout time.Duration
 	AllowedOrigins  []string
-	RateLimitRPS    float64
-	RateLimitBurst  int
 	// TrustedProxies are the proxies (the platform gateway) whose X-Forwarded-For is
 	// believed. Empty means the TCP peer is the client.
 	TrustedProxies []netip.Prefix
@@ -56,8 +54,6 @@ func Load() (*Config, error) {
 			IdleTimeout:     getEnvAsDuration("SERVER_IDLE_TIMEOUT", 60*time.Second),
 			ShutdownTimeout: getEnvAsDuration("SERVER_SHUTDOWN_TIMEOUT", 15*time.Second),
 			AllowedOrigins:  getEnvAsList("ALLOWED_ORIGINS", []string{"*"}),
-			RateLimitRPS:    getEnvAsFloat("RATE_LIMIT_RPS", 100.0),
-			RateLimitBurst:  getEnvAsInt("RATE_LIMIT_BURST", 200),
 		},
 		Storage: StorageConfig{
 			DatabaseURL: getEnv("DATABASE_URL", ""),

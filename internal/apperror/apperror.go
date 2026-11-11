@@ -16,7 +16,6 @@ const (
 	CodeNotFound        = "NOT_FOUND"
 	CodeConflict        = "CONFLICT"
 	CodeUnauthorized    = "UNAUTHORIZED"
-	CodeRateLimited     = "RATE_LIMITED"
 	CodeUnavailable     = "SERVICE_UNAVAILABLE"
 	CodeInternal        = "INTERNAL_ERROR"
 )

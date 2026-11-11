@@ -55,7 +55,7 @@ Errors:
 { "message": "Route not found", "code": "NOT_FOUND", "details": {} }
 ```
 
-Codes: `MALFORMED_JSON` (400), `UNAUTHORIZED` (401), `NOT_FOUND` (404), `CONFLICT` (409), `PAYLOAD_TOO_LARGE` (413), `VALIDATION_ERROR` / `CONFIG_REJECTED` (422), `RATE_LIMITED` (429), `SERVICE_UNAVAILABLE` / `NO_CONFIG_PUBLISHED` (503), `INTERNAL_ERROR` (500).
+Codes: `MALFORMED_JSON` (400), `UNAUTHORIZED` (401), `NOT_FOUND` (404), `CONFLICT` (409), `PAYLOAD_TOO_LARGE` (413), `VALIDATION_ERROR` / `CONFIG_REJECTED` (422), `SERVICE_UNAVAILABLE` / `NO_CONFIG_PUBLISHED` (503), `INTERNAL_ERROR` (500).
 
 Exceptions, because machines read them as-is: `/api/v1/dataplane/config` returns the raw Caddy JSON on success, `/metrics` returns Prometheus text.
 
@@ -66,7 +66,7 @@ cmd/api/              → HTTP process (thin main; wiring is in internal/app)
 cmd/migrate/          → SQL migrations
 internal/app/         → composition root: repositories → services → handlers → router
 internal/router/      → Core middleware chain + each module's MountRoutes under /api/v1
-internal/middleware/  → recovery, request ID, logging, CORS, rate limit, bearer token
+internal/middleware/  → recovery, real client IP, request ID, logging, CORS, bearer token
 internal/http/response, internal/apperror → envelopes and typed errors
 internal/database/    → Postgres pool, transactions, change lock
 internal/config/      → typed env config
@@ -93,7 +93,9 @@ make docs
 
 ### Behind the platform gateway
 
-Rate limiting (`RATE_LIMIT_RPS` / `RATE_LIMIT_BURST`) is per client IP. Behind a proxy every request comes from the proxy's IP, so set `TRUSTED_PROXIES` to the gateway's IPs or CIDRs: the controller then takes the client IP from `X-Forwarded-For` (rightmost address that is not a trusted proxy) for rate limiting, request logs and pod status. Only list addresses clients cannot connect from, or they could forge their IP.
+Behind a proxy every request comes from the proxy's IP, so set `TRUSTED_PROXIES` to the gateway's IPs or CIDRs: the controller then takes the client IP from `X-Forwarded-For` (rightmost address that is not a trusted proxy) for request logs and pod status. Only list addresses clients cannot connect from, or they could forge their IP.
+
+The controller has no rate limiting yet (roadmap #52); the gateway in front of it is expected to throttle clients.
 
 ---
 

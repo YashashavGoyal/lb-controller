@@ -10,7 +10,6 @@ import (
 	"github.com/lb/control-plane/internal/config"
 	"github.com/lb/control-plane/internal/handlers/docs"
 	"github.com/lb/control-plane/internal/handlers/health"
-	"github.com/lb/control-plane/internal/http/response"
 	"github.com/lb/control-plane/internal/middleware"
 	"github.com/lb/control-plane/internal/router"
 	"github.com/lb/control-plane/ui"
@@ -19,8 +18,6 @@ import (
 func setupTestServer() http.Handler {
 	cfg := &config.Config{
 		Server: config.ServerConfig{
-			RateLimitRPS:   1000,
-			RateLimitBurst: 2000,
 			AllowedOrigins: []string{"*"},
 		},
 		DataPlane: config.DataPlaneConfig{Token: "test-token"},
@@ -117,17 +114,5 @@ func TestCORSPreflight(t *testing.T) {
 	})
 	if rec.Header().Get("Access-Control-Allow-Origin") == "" {
 		t.Fatalf("expected CORS headers on preflight, got %v", rec.Header())
-	}
-}
-
-func TestRateLimitUsesErrorEnvelope(t *testing.T) {
-	cfg := &config.Config{Server: config.ServerConfig{RateLimitRPS: 1, RateLimitBurst: 1}}
-	h := router.New(router.Deps{Config: cfg, HealthHandler: health.NewHandler(health.Deps{})})
-
-	do(h, http.MethodGet, "/healthz", nil)
-	rec := do(h, http.MethodGet, "/healthz", nil)
-	var body response.ErrorBody
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusTooManyRequests || body.Code != "RATE_LIMITED" {
-		t.Fatalf("expected 429 RATE_LIMITED envelope, got %d %s", rec.Code, rec.Body.String())
 	}
 }

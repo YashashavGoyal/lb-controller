@@ -36,8 +36,6 @@ func New(d Deps) http.Handler {
 
 	r.Use(middleware.Core(middleware.CoreOptions{
 		AllowedOrigins: d.Config.Server.AllowedOrigins,
-		RateLimitRPS:   d.Config.Server.RateLimitRPS,
-		RateLimitBurst: d.Config.Server.RateLimitBurst,
 		RequestCounter: d.RequestCounter,
 		TrustedProxies: d.Config.Server.TrustedProxies,
 	})...)
