@@ -78,7 +78,7 @@ type LoadBalancing struct {
 }
 
 type SelectionPolicy struct {
-	Policy  string `json:"policy"`            // see domain.SelectionPolicies
+	Policy  string `json:"policy"`            // see routes.SelectionPolicies
 	Weights []int  `json:"weights,omitempty"` // weighted_round_robin only, one per upstream
 }
 

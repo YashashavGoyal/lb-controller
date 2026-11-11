@@ -6,21 +6,21 @@ import (
 	"testing"
 
 	"github.com/lb/control-plane/internal/caddy"
-	"github.com/lb/control-plane/internal/domain"
+	"github.com/lb/control-plane/src/modules/routes"
 )
 
-func validatorRoute(directives string) []domain.CaddyRoute {
-	return []domain.CaddyRoute{{
+func validatorRoute(directives string) []routes.CaddyRoute {
+	return []routes.CaddyRoute{{
 		ID:          "route-1",
 		Name:        "api",
 		Domains:     []string{"api.example.com"},
 		ListenPorts: []string{":80"},
 		IsActive:    true,
-		Pool: domain.UpstreamPool{
+		Pool: routes.UpstreamPool{
 			SelectionPolicy: "round_robin",
-			Targets:         []domain.UpstreamTarget{{Dial: "10.0.0.15:8080", Weight: 100}},
+			Targets:         []routes.UpstreamTarget{{Dial: "10.0.0.15:8080", Weight: 100}},
 		},
-		WAF: domain.WAFPolicy{EngineMode: domain.WAFModeOn, EnableCRS: true, CustomDirectives: directives},
+		WAF: routes.WAFPolicy{EngineMode: routes.WAFModeOn, EnableCRS: true, CustomDirectives: directives},
 	}}
 }
 
@@ -41,7 +41,7 @@ func TestValidator_RealCaddy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := v.Validate(bad); !errors.Is(err, domain.ErrConfigRejected) {
+	if err := v.Validate(bad); !errors.Is(err, caddy.ErrConfigRejected) {
 		t.Fatalf("expected bad SecLang to be rejected, got %v", err)
 	}
 }
@@ -56,9 +56,9 @@ func TestValidator_DoesNotBindPorts(t *testing.T) {
 		t.Fatalf("validate failed: %v", err)
 	}
 
-	l, err := net.Listen("tcp", "127.0.0.1"+domain.HealthPort)
+	l, err := net.Listen("tcp", "127.0.0.1"+routes.HealthPort)
 	if err != nil {
-		t.Fatalf("validation left %s bound: %v", domain.HealthPort, err)
+		t.Fatalf("validation left %s bound: %v", routes.HealthPort, err)
 	}
 	_ = l.Close()
 }

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/lb/control-plane/internal/caddy"
-	"github.com/lb/control-plane/internal/domain"
+	"github.com/lb/control-plane/src/modules/routes"
 )
 
 var testSettings = caddy.DataPlaneSettings{
@@ -18,31 +18,31 @@ var testSettings = caddy.DataPlaneSettings{
 func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 	compiler := caddy.NewCompiler(testSettings)
 
-	routes := []domain.CaddyRoute{
+	active := []routes.CaddyRoute{
 		{
 			ID:          "route-1",
 			Name:        "api-service",
 			Domains:     []string{"api.corp.internal", "app.corp.internal"},
 			ListenPorts: []string{":80", ":443"},
 			IsActive:    true,
-			Pool: domain.UpstreamPool{
+			Pool: routes.UpstreamPool{
 				ID:              "pool-1",
 				Name:            "api-pool",
 				SelectionPolicy: "least_conn",
-				Targets: []domain.UpstreamTarget{
+				Targets: []routes.UpstreamTarget{
 					{Dial: "10.0.0.15:8080", Weight: 100},
 					{Dial: "10.0.0.16:8080", Weight: 100},
 				},
 			},
-			WAF: domain.WAFPolicy{
-				EngineMode:       domain.WAFModeOn,
+			WAF: routes.WAFPolicy{
+				EngineMode:       routes.WAFModeOn,
 				EnableCRS:        true,
 				CustomDirectives: "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\"",
 			},
 		},
 	}
 
-	jsonData, err := compiler.CompileJSON(routes, 42)
+	jsonData, err := compiler.CompileJSON(active, 42)
 	if err != nil {
 		t.Fatalf("compilation failed: %v", err)
 	}
@@ -74,16 +74,17 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 	if len(parsed.Apps.HTTP.Servers) != 3 {
 		t.Fatalf("expected servers for :80, :443 and health, got %d", len(parsed.Apps.HTTP.Servers))
 	}
-	if h := parsed.Apps.HTTP.Servers["health"]; len(h.Listen) != 1 || h.Listen[0] != domain.HealthPort {
-		t.Fatalf("expected the health server on %s, got %+v", domain.HealthPort, h)
+	if h := parsed.Apps.HTTP.Servers["health"]; len(h.Listen) != 1 || h.Listen[0] != routes.HealthPort {
+		t.Fatalf("expected the health server on %s, got %+v", routes.HealthPort, h)
 	}
 	for _, name := range []string{"srv_80", "srv_443"} {
 		srv, exists := parsed.Apps.HTTP.Servers[name]
 		if !exists {
 			t.Fatalf("expected server %q", name)
 		}
-		if len(srv.Routes) != 1 {
-			t.Fatalf("%s: expected 1 route, got %d", name, len(srv.Routes))
+		// the domain route, then the 404 for hosts no route serves
+		if len(srv.Routes) != 2 || len(srv.Routes[1].Match) != 0 {
+			t.Fatalf("%s: expected the domain route plus the no-route 404, got %d routes", name, len(srv.Routes))
 		}
 	}
 	if len(parsed.Apps.HTTP.Servers["srv_443"].TLSConnectionPolicies) != 1 {
@@ -131,23 +132,23 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 	compiler := caddy.NewCompiler(testSettings)
 
-	routes := []domain.CaddyRoute{
+	active := []routes.CaddyRoute{
 		{
 			ID:          "route-default-ip",
 			Name:        "default-ip-site",
 			Domains:     nil, // No domain provided -> Must listen directly on IP
 			ListenPorts: []string{":80", ":443"},
 			IsActive:    true,
-			Pool: domain.UpstreamPool{
+			Pool: routes.UpstreamPool{
 				ID:              "pool-ip",
 				Name:            "ip-pool",
 				SelectionPolicy: "round_robin",
-				Targets: []domain.UpstreamTarget{
+				Targets: []routes.UpstreamTarget{
 					{Dial: "10.0.0.20:8080", Weight: 100},
 				},
 			},
-			WAF: domain.WAFPolicy{
-				EngineMode: domain.WAFModeOn,
+			WAF: routes.WAFPolicy{
+				EngineMode: routes.WAFModeOn,
 			},
 		},
 		{
@@ -156,21 +157,21 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 			Domains:     []string{"api.example.com"}, // Specific domain
 			ListenPorts: []string{":80", ":443"},
 			IsActive:    true,
-			Pool: domain.UpstreamPool{
+			Pool: routes.UpstreamPool{
 				ID:              "pool-domain",
 				Name:            "domain-pool",
 				SelectionPolicy: "round_robin",
-				Targets: []domain.UpstreamTarget{
+				Targets: []routes.UpstreamTarget{
 					{Dial: "10.0.0.30:8080", Weight: 100},
 				},
 			},
-			WAF: domain.WAFPolicy{
-				EngineMode: domain.WAFModeOn,
+			WAF: routes.WAFPolicy{
+				EngineMode: routes.WAFModeOn,
 			},
 		},
 	}
 
-	cfg, err := compiler.Compile(routes, 1)
+	cfg, err := compiler.Compile(active, 1)
 	if err != nil {
 		t.Fatalf("compilation failed: %v", err)
 	}
@@ -192,12 +193,13 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 
 	// 3. A catch-all has no hostname to get a certificate for, so it stays off :443
 	tlsSrv := cfg.Apps.HTTP.Servers["srv_443"]
-	if len(tlsSrv.Routes) != 1 || len(tlsSrv.Routes[0].Match) == 0 {
-		t.Fatalf("expected only the domain route on :443, got %+v", tlsSrv.Routes)
+	// so :443 has only the domain route, then the no-route 404
+	if len(tlsSrv.Routes) != 2 || len(tlsSrv.Routes[0].Match) == 0 || !isNoRoute404(tlsSrv.Routes[1]) {
+		t.Fatalf("expected the domain route then the no-route 404 on :443, got %+v", tlsSrv.Routes)
 	}
 
 	// Ensure JSON serialization omits "match" for the IP route
-	jsonBytes, err := compiler.CompileJSON(routes, 1)
+	jsonBytes, err := compiler.CompileJSON(active, 1)
 	if err != nil {
 		t.Fatalf("failed to compile JSON: %v", err)
 	}
@@ -211,21 +213,21 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 func TestCompiler_WeightsAndCustomPorts(t *testing.T) {
 	compiler := caddy.NewCompiler(testSettings)
 
-	routes := []domain.CaddyRoute{
+	active := []routes.CaddyRoute{
 		{
 			ID:          "route-weighted",
 			Name:        "weighted",
 			Domains:     []string{"app.example.com"},
 			ListenPorts: []string{":8080"},
 			IsActive:    true,
-			Pool: domain.UpstreamPool{
+			Pool: routes.UpstreamPool{
 				SelectionPolicy: "weighted_round_robin",
-				Targets: []domain.UpstreamTarget{
+				Targets: []routes.UpstreamTarget{
 					{Dial: "10.0.0.1:80", Weight: 90},
 					{Dial: "10.0.0.2:80", Weight: 10},
 				},
 			},
-			WAF: domain.WAFPolicy{EngineMode: domain.WAFModeOff},
+			WAF: routes.WAFPolicy{EngineMode: routes.WAFModeOff},
 		},
 		{
 			ID:          "route-inactive",
@@ -233,11 +235,11 @@ func TestCompiler_WeightsAndCustomPorts(t *testing.T) {
 			Domains:     []string{"old.example.com"},
 			ListenPorts: []string{":9090"},
 			IsActive:    false,
-			Pool:        domain.UpstreamPool{Targets: []domain.UpstreamTarget{{Dial: "10.0.0.3:80", Weight: 100}}},
+			Pool:        routes.UpstreamPool{Targets: []routes.UpstreamTarget{{Dial: "10.0.0.3:80", Weight: 100}}},
 		},
 	}
 
-	cfg, err := compiler.Compile(routes, 1)
+	cfg, err := compiler.Compile(active, 1)
 	if err != nil {
 		t.Fatalf("compilation failed: %v", err)
 	}
@@ -261,5 +263,42 @@ func TestCompiler_WeightsAndCustomPorts(t *testing.T) {
 	got := rp.LoadBalancing.SelectionPolicy.Weights
 	if len(got) != 2 || got[0] != 90 || got[1] != 10 {
 		t.Fatalf("expected weights [90 10], got %v", got)
+	}
+}
+
+func isNoRoute404(r caddy.Route) bool {
+	if len(r.Match) != 0 || len(r.Handle) != 1 {
+		return false
+	}
+	h, ok := r.Handle[0].(caddy.StaticResponseHandler)
+	return ok && h.StatusCode == 404
+}
+
+// Hosts no route serves get a 404, unless the port has a catch-all route, which then acts as
+// the default site. Domain routes always come first.
+func TestCompiler_UnknownHostFallback(t *testing.T) {
+	compiler := caddy.NewCompiler(caddy.DataPlaneSettings{ConfigURL: "http://lb-controller:8080/api/v1/dataplane/config"})
+	domain := routes.CaddyRoute{ID: "r1", Name: "app", IsActive: true, Domains: []string{"app.example.com"}, ListenPorts: []string{":80"},
+		Pool: routes.UpstreamPool{SelectionPolicy: "round_robin", Targets: []routes.UpstreamTarget{{Dial: "10.0.0.1:80", Weight: 100}}},
+		WAF:  routes.WAFPolicy{EngineMode: routes.WAFModeOff}}
+	catchAll := domain
+	catchAll.ID, catchAll.Name, catchAll.Domains = "r2", "default", nil
+
+	cfg, err := compiler.Compile([]routes.CaddyRoute{domain}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := cfg.Apps.HTTP.Servers["srv_80"]
+	if len(srv.Routes) != 2 || len(srv.Routes[0].Match) == 0 || !isNoRoute404(srv.Routes[1]) {
+		t.Fatalf("without a catch-all, unknown hosts must get the 404, got %+v", srv.Routes)
+	}
+
+	cfg, err = compiler.Compile([]routes.CaddyRoute{catchAll, domain}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv = cfg.Apps.HTTP.Servers["srv_80"]
+	if len(srv.Routes) != 2 || len(srv.Routes[0].Match) == 0 || len(srv.Routes[1].Match) != 0 || isNoRoute404(srv.Routes[1]) {
+		t.Fatalf("with a catch-all, it must serve unknown hosts after the domain route, got %+v", srv.Routes)
 	}
 }
