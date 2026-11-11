@@ -2,6 +2,7 @@ package dataplane_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"sync"
@@ -90,6 +91,27 @@ func TestRollout_StatesMatchCurrentRevision(t *testing.T) {
 	}
 	if r.CurrentRevision != 1 || r.Updated != 1 || r.Pods[0].State != dataplane.PodCurrent {
 		t.Fatalf("pod states must be judged against the reported current revision, got %+v", r)
+	}
+}
+
+// failingRevisions cannot read the current revision, as when the database is down and the
+// instance has none in memory.
+type failingRevisions struct{}
+
+func (failingRevisions) LatestRevision(context.Context, int64) (*routes.ConfigRevision, error) {
+	return nil, errors.New("database unreachable")
+}
+
+func TestRollout_RevisionUnreadableIs503(t *testing.T) {
+	ctx := context.Background()
+	pods := newFakePods()
+	_ = pods.SavePod(ctx, dataplane.Pod{Name: "caddy-0", Revision: 1, LastSeen: time.Now()})
+	svc := dataplane.NewService(failingRevisions{}, pods, pollInterval)
+
+	r, err := svc.Rollout(ctx)
+	ae, ok := apperror.As(err)
+	if !ok || ae.Status != http.StatusServiceUnavailable || ae.Code != apperror.CodeUnavailable {
+		t.Fatalf("expected 503 instead of judging pods against revision 0, got %+v, %v", r, err)
 	}
 }
 

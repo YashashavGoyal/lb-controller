@@ -66,7 +66,7 @@ cmd/api/              → HTTP process (thin main; wiring is in internal/app)
 cmd/migrate/          → SQL migrations
 internal/app/         → composition root: repositories → services → handlers → router
 internal/router/      → Core middleware chain + each module's MountRoutes under /api/v1
-internal/middleware/  → recovery, real client IP, request ID, logging, CORS, bearer token
+internal/middleware/  → recovery, request ID, logging, CORS, bearer token
 internal/http/response, internal/apperror → envelopes and typed errors
 internal/database/    → Postgres pool, transactions, change lock
 internal/config/      → typed env config
@@ -91,11 +91,9 @@ make docs
 
 `@Security BearerAuth` documents the token only. The platform checks the JWT before requests reach the controller; the controller itself only enforces `DATAPLANE_TOKEN` on `/api/v1/dataplane/config`.
 
-### Behind the platform gateway
+### Behind the platform's main server
 
-Behind a proxy every request comes from the proxy's IP, so set `TRUSTED_PROXIES` to the gateway's IPs or CIDRs: the controller then takes the client IP from `X-Forwarded-For` (rightmost address that is not a trusted proxy) for request logs only; everything else, including pod status, keeps the TCP peer address. Only list addresses clients cannot connect from, or they could forge their IP.
-
-The controller has no rate limiting yet (roadmap #52); the gateway in front of it is expected to throttle clients.
+lb-controller runs behind the platform's main server, which handles user auth (JWT), rate limiting and client-facing concerns. The controller does none of that itself; it only checks `DATAPLANE_TOKEN` for the pods.
 
 ---
 

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
 	"time"
 
@@ -31,4 +32,14 @@ func Logger(next http.Handler) http.Handler {
 			"request_id":  chimw.GetReqID(r.Context()),
 		}).Info("HTTP Request")
 	})
+}
+
+// ClientIP is the TCP peer address without its port. Behind the platform's main server this
+// is the server's address; the platform logs the end client.
+func ClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }

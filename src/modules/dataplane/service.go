@@ -3,11 +3,13 @@ package dataplane
 import (
 	"context"
 	"net"
+	"net/http"
 	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/lb/control-plane/internal/apperror"
 	"github.com/lb/control-plane/src/modules/routes"
 )
 
@@ -88,16 +90,31 @@ func (s *Service) Config(ctx context.Context, podName string, runningRevision in
 }
 
 // CurrentRevisionNumber returns the newest published revision number, or 0 before the first.
-func (s *Service) CurrentRevisionNumber(ctx context.Context) int64 {
-	if rev, err := s.revisions.LatestRevision(ctx, 0); err == nil && rev != nil {
-		return rev.RevisionNumber
+// If it cannot be read, it returns a 503 error rather than 0: judging pods against revision 0
+// would report every pod as up to date and a rollout as finished when it may not be.
+func (s *Service) CurrentRevisionNumber(ctx context.Context) (int64, error) {
+	rev, err := s.revisions.LatestRevision(ctx, 0)
+	if err != nil {
+		return 0, &apperror.AppError{
+			Status:  http.StatusServiceUnavailable,
+			Message: "Rollout status is unavailable: the current config revision cannot be read",
+			Code:    apperror.CodeUnavailable,
+			Err:     err,
+		}
 	}
-	return 0
+	if rev == nil {
+		return 0, nil
+	}
+	return rev.RevisionNumber, nil
 }
 
 // Pods returns every pod seen in the last hour with its rollout state.
 func (s *Service) Pods(ctx context.Context) ([]PodStatus, error) {
-	return s.podsAt(ctx, s.CurrentRevisionNumber(ctx))
+	current, err := s.CurrentRevisionNumber(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.podsAt(ctx, current)
 }
 
 // podsAt returns the pods with their state judged against revision current.
@@ -128,7 +145,10 @@ func (s *Service) podsAt(ctx context.Context, current int64) ([]PodStatus, error
 // Rollout summarizes how many pods run the newest revision. The revision is read once, so
 // the pod states and current_revision always agree.
 func (s *Service) Rollout(ctx context.Context) (*Rollout, error) {
-	current := s.CurrentRevisionNumber(ctx)
+	current, err := s.CurrentRevisionNumber(ctx)
+	if err != nil {
+		return nil, err
+	}
 	pods, err := s.podsAt(ctx, current)
 	if err != nil {
 		return nil, err

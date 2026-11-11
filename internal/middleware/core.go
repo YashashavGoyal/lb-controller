@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"net/http"
-	"net/netip"
 
 	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
@@ -12,15 +11,14 @@ import (
 type CoreOptions struct {
 	AllowedOrigins []string
 	RequestCounter *RequestCounter // nil disables request counting
-	TrustedProxies []netip.Prefix  // proxies whose X-Forwarded-For is believed
 }
 
-// Core is the global middleware chain, outermost first: recover, client IP for logs, request ID,
-// request logging, request counting and CORS. There is no rate limiting yet (roadmap #52).
+// Core is the global middleware chain, outermost first: recover, request ID, request
+// logging, request counting and CORS. Auth and rate limiting belong to the platform's main
+// server in front of the controller.
 func Core(opts CoreOptions) []func(http.Handler) http.Handler {
 	chain := []func(http.Handler) http.Handler{
 		Recovery,
-		RealIP(opts.TrustedProxies),
 		chimw.RequestID,
 		EchoRequestID,
 		Logger,

@@ -426,6 +426,10 @@ paths:
                 data:
                   $ref: '#/definitions/dataplane.Rollout'
               type: object
+        "503":
+          description: Current revision cannot be read (SERVICE_UNAVAILABLE)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
       security:
       - BearerAuth: []
       summary: Rollout state of the data-plane pods

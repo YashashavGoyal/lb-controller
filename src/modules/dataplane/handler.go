@@ -76,6 +76,7 @@ func (h *Handler) Config(w http.ResponseWriter, r *http.Request) {
 //	@Tags			dataplane
 //	@Produce		json
 //	@Success		200	{object}	response.SuccessBody{data=Rollout}	"Pod status fetched"
+//	@Failure		503	{object}	response.ErrorBody	"Current revision cannot be read (SERVICE_UNAVAILABLE)"
 //	@Security		BearerAuth
 //	@Router			/api/v1/dataplane/pods [get]
 func (h *Handler) Pods(w http.ResponseWriter, r *http.Request) {

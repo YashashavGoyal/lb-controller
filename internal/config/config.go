@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -26,9 +25,6 @@ type ServerConfig struct {
 	IdleTimeout     time.Duration
 	ShutdownTimeout time.Duration
 	AllowedOrigins  []string
-	// TrustedProxies are the proxies (the platform gateway) whose X-Forwarded-For is
-	// believed. Empty means the TCP peer is the client.
-	TrustedProxies []netip.Prefix
 }
 
 type StorageConfig struct {
@@ -65,34 +61,10 @@ func Load() (*Config, error) {
 		},
 	}
 
-	proxies, err := parsePrefixes(getEnvAsList("TRUSTED_PROXIES", nil))
-	if err != nil {
-		return nil, fmt.Errorf("TRUSTED_PROXIES: %w", err)
-	}
-	cfg.Server.TrustedProxies = proxies
-
 	if cfg.DataPlane.Token == "" {
 		return nil, fmt.Errorf("DATAPLANE_TOKEN is required: Caddy pods send it to fetch their config")
 	}
 	return cfg, nil
-}
-
-// parsePrefixes parses CIDRs ("10.0.0.0/8") and bare IPs ("10.0.0.5", one address).
-func parsePrefixes(items []string) ([]netip.Prefix, error) {
-	out := make([]netip.Prefix, 0, len(items))
-	for _, item := range items {
-		if p, err := netip.ParsePrefix(item); err == nil {
-			out = append(out, p.Masked())
-			continue
-		}
-		addr, err := netip.ParseAddr(item)
-		if err != nil {
-			return nil, fmt.Errorf("%q is not an IP address or CIDR", item)
-		}
-		addr = addr.Unmap()
-		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
-	}
-	return out, nil
 }
 
 func (c *ServerConfig) Address() string {

@@ -37,7 +37,6 @@ func New(d Deps) http.Handler {
 	r.Use(middleware.Core(middleware.CoreOptions{
 		AllowedOrigins: d.Config.Server.AllowedOrigins,
 		RequestCounter: d.RequestCounter,
-		TrustedProxies: d.Config.Server.TrustedProxies,
 	})...)
 
 	health.MountRoutes(r, d.HealthHandler)
