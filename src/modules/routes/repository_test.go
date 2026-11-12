@@ -28,8 +28,11 @@ func TestRepository_Integration(t *testing.T) {
 	defer db.Close()
 	repo := routes.NewRepository(db)
 
+	// Routes of the "default" load balancer, which migration 000004 always creates.
+	const lb = "default"
 	testRoute := &routes.CaddyRoute{
 		ID:          "test-route-neon-1",
+		LBID:        lb,
 		Name:        "neon-test-api",
 		Domains:     []string{"test.corp.internal"},
 		ListenPorts: []string{":80", ":443"},
@@ -60,7 +63,10 @@ func TestRepository_Integration(t *testing.T) {
 		t.Fatalf("failed to save route: %v", err)
 	}
 
-	fetched, err := repo.GetRouteByID(ctx, "test-route-neon-1")
+	if _, err := repo.GetRouteByID(ctx, "lb-other", "test-route-neon-1"); !errors.Is(err, routes.ErrRouteNotFound) {
+		t.Fatalf("a route must not be visible through another load balancer, got %v", err)
+	}
+	fetched, err := repo.GetRouteByID(ctx, lb, "test-route-neon-1")
 	if err != nil {
 		t.Fatalf("failed to fetch route: %v", err)
 	}
@@ -68,13 +74,13 @@ func TestRepository_Integration(t *testing.T) {
 		t.Fatalf("route did not round-trip: %+v", fetched)
 	}
 
-	if err := repo.DeleteRoute(ctx, "test-route-neon-1"); err != nil {
+	if err := repo.DeleteRoute(ctx, lb, "test-route-neon-1"); err != nil {
 		t.Fatalf("failed to delete test route: %v", err)
 	}
-	if _, err := repo.GetRouteByID(ctx, "test-route-neon-1"); !errors.Is(err, routes.ErrRouteNotFound) {
+	if _, err := repo.GetRouteByID(ctx, lb, "test-route-neon-1"); !errors.Is(err, routes.ErrRouteNotFound) {
 		t.Fatalf("expected ErrRouteNotFound after delete, got %v", err)
 	}
-	if _, err := repo.LatestRevisionNumber(ctx); err != nil {
+	if _, err := repo.LatestRevisionNumber(ctx, lb); err != nil {
 		t.Fatalf("LatestRevisionNumber failed: %v", err)
 	}
 }

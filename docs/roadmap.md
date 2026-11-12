@@ -30,7 +30,7 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 | --- | --- | --- | --- |
 | 8 | Management cluster: K3s on 3 VMs with `lb-controller`, Postgres and ClickHouse | ❌ | |
 | 9 | LB VM with 2 Caddy + Coraza pods | 🟡 | `setup.sh` installs K3s and 2 pods; becomes the golden image in #16 |
-| 10 | Multi-tenancy: each organization sees and changes only its own LBs | ❌ | Host360 token gives `org_id`; new `lbs` table; routes belong to an `lb_id` |
+| 10 | Multi-tenancy: each project sees and changes only its own LBs | ✅ | `project_id` and `region_id` query parameters (like the platform's cloud APIs); `lbs` table; routes, revisions and pods belong to an `lb_id` |
 | 11 | Signed ticket per VM for config polls | 🟡 | Today every pod shares one `DATAPLANE_TOKEN` |
 | 12 | Active health checks on backends | 🟡 | Health check path and interval are stored but not yet sent to Caddy |
 | 13 | Backend health in the console | ❌ | Pods report it on each poll; needs #12 |

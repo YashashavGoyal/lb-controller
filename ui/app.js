@@ -1,745 +1,872 @@
 /* ============================================================
-   LB Control Plane — Dashboard JavaScript
-   Talks to: GET/POST/DELETE /api/v1/routes, /healthz, /readyz,
-             /metrics, /api/v1/routes/preview, /api/v1/dataplane/pods
+   Load Balancer Console
+   A small hash-routed app: one page per task.
+
+   #/overview                         project insights across all load balancers
+   #/lbs                              load balancer list
+   #/lbs/new                          create a load balancer
+   #/lbs/{id}[/{tab}]                 one load balancer (routes, backends, security,
+                                      rollout, history, config)
+   #/lbs/{id}/routes/new              add a route
+   #/lbs/{id}/routes/{rid}            route details
+   #/lbs/{id}/routes/{rid}/edit       edit a route
+   #/system                           control plane health
+
+   API: /api/v1/lbs?project_id=..&region_id=.. and /api/v1/lbs/{id}/routes|revisions|pods|preview.
    ============================================================ */
 
 'use strict';
 
 // ===== STATE =====
-// The controller serves this page, so the API is on the same origin.
-const API_BASE = window.location.origin;
-let allRoutes = [];
-let targetCounter = 0;
+const scope = { projectId: '', regionId: '' };
+let renderSeq = 0; // the newest render wins; older async renders drop their output
+
+// ===== ICONS =====
+const icon = {
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+  lb: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4M12 11.5l-6 5M12 11.5l6 5"/></svg>',
+  route: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/></svg>',
+  publish: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  chart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="20" x2="20" y2="20"/><rect x="6" y="11" width="3" height="6"/><rect x="11" y="7" width="3" height="10"/><rect x="16" y="13" width="3" height="4"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+};
+
+// ===== UTILS =====
+function esc(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+}
+const enc = encodeURIComponent;
+
+function ago(iso) {
+  if (!iso) return '—';
+  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 45) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + ' min ago';
+  if (s < 86400) return Math.round(s / 3600) + ' h ago';
+  return Math.round(s / 86400) + ' d ago';
+}
+function dateTime(iso) {
+  return iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '—';
+}
+function plural(n, word) { return `${n} ${word}${n === 1 ? '' : 's'}`; }
+function pct(part, whole) { return whole ? Math.round((part / whole) * 100) : 0; }
+
+function storageGet(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
+function storageSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* not remembered */ } }
+
+function toast(kind, message) {
+  const el = document.createElement('div');
+  el.className = 'toast ' + (kind || '');
+  el.textContent = message;
+  document.getElementById('toasts').appendChild(el);
+  setTimeout(() => el.remove(), 4500);
+}
+
+// ===== API =====
+class ApiError extends Error {
+  constructor(message, status, code) { super(message); this.status = status; this.code = code; }
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+  });
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch (e) { body = text; }
+  if (!res.ok) {
+    throw new ApiError((body && body.message) || `HTTP ${res.status}`, res.status, body && body.code);
+  }
+  return body;
+}
+
+function q() { return `?project_id=${enc(scope.projectId)}&region_id=${enc(scope.regionId)}`; }
+const lbAPI = (id, path = '') => `/api/v1/lbs/${enc(id)}${path}${q()}`;
+
+const data = {
+  listLBs: () => api('/api/v1/lbs' + q()).then(b => b.data || []),
+  getLB: id => api(lbAPI(id)).then(b => b.data),
+  createLB: body => api('/api/v1/lbs' + q(), { method: 'POST', body: JSON.stringify(body) }).then(b => b.data),
+  deleteLB: id => api(lbAPI(id), { method: 'DELETE' }),
+  routes: id => api(lbAPI(id, '/routes')).then(b => b.data || []),
+  route: (id, rid) => api(lbAPI(id, '/routes/' + enc(rid))).then(b => b.data),
+  saveRoute: (id, rid, body) => api(lbAPI(id, rid ? '/routes/' + enc(rid) : '/routes'), { method: rid ? 'PUT' : 'POST', body: JSON.stringify(body) }).then(b => b.data),
+  patchRoute: (id, rid, body) => api(lbAPI(id, '/routes/' + enc(rid)), { method: 'PATCH', body: JSON.stringify(body) }).then(b => b.data),
+  deleteRoute: (id, rid) => api(lbAPI(id, '/routes/' + enc(rid)), { method: 'DELETE' }),
+  revisions: (id, limit = 20) => api(lbAPI(id, '/revisions') + '&limit=' + limit).then(b => b.data || []),
+  pods: id => api(lbAPI(id, '/pods')).then(b => b.data),
+  preview: id => api(lbAPI(id, '/preview')).then(b => b.data),
+};
+
+// loadLBBundle fetches everything shown about one load balancer. Parts that fail come back
+// empty with an error flag, so one slow endpoint never blanks the page.
+async function loadLBBundle(lb) {
+  const [routes, pods, revisions] = await Promise.allSettled([data.routes(lb.id), data.pods(lb.id), data.revisions(lb.id, 10)]);
+  return {
+    lb,
+    routes: routes.status === 'fulfilled' ? routes.value : [],
+    pods: pods.status === 'fulfilled' ? pods.value : { current_revision: 0, pods: [], updated: 0, total: 0 },
+    revisions: revisions.status === 'fulfilled' ? revisions.value : [],
+    partial: [routes, pods, revisions].some(r => r.status === 'rejected'),
+  };
+}
+
+// ===== DERIVED NUMBERS =====
+function podCounts(pods) {
+  const c = { current: 0, updating: 0, stale: 0 };
+  (pods || []).forEach(p => { c[p.state] = (c[p.state] || 0) + 1; });
+  return c;
+}
+function wafCounts(routes) {
+  const c = { On: 0, DetectionOnly: 0, Off: 0 };
+  routes.forEach(r => { c[r.waf?.engine_mode || 'On'] = (c[r.waf?.engine_mode || 'On'] || 0) + 1; });
+  return c;
+}
+function targetsOf(routes) { return routes.flatMap(r => (r.pool?.targets || []).map(t => ({ ...t, route: r }))); }
+
+// ===== SMALL COMPONENTS =====
+function stateBadge(state) {
+  const kind = { ACTIVE: 'good', ERROR: 'bad' }[state] || 'warn';
+  const label = { ACTIVE: 'Active', ERROR: 'Error' }[state] || (state || 'Unknown').toLowerCase().replace(/_/g, ' ');
+  return `<span class="badge ${kind}"><span class="status-dot ${kind}"></span>${esc(label)}</span>`;
+}
+function podBadge(state) {
+  const kind = { current: 'good', updating: 'warn', stale: 'bad' }[state] || '';
+  const label = { current: 'Up to date', updating: 'Updating', stale: 'Not reporting' }[state] || state;
+  return `<span class="badge ${kind}">${esc(label)}</span>`;
+}
+function wafBadge(mode) {
+  if (mode === 'On') return `<span class="badge good">${icon.shield}Blocking</span>`;
+  if (mode === 'DetectionOnly') return `<span class="badge warn">${icon.shield}Detect only</span>`;
+  return `<span class="badge bad">${icon.shield}Off</span>`;
+}
+const algoLabel = {
+  round_robin: 'Round robin', weighted_round_robin: 'Weighted round robin', least_conn: 'Least connections',
+  ip_hash: 'Client IP hash', uri_hash: 'URL hash', random: 'Random', first: 'First available',
+};
+const triggerLabel = {
+  create: 'Route added', update: 'Route replaced', patch: 'Route changed', delete: 'Route removed',
+  startup: 'Republished at startup', 'lb-create': 'Load balancer created',
+};
+
+// meter renders a part-of-whole bar with a labeled legend (labels carry the meaning, not color).
+function meter(parts) {
+  const total = parts.reduce((s, p) => s + p.value, 0);
+  if (!total) return '<div class="meter"></div><div class="legend"><span class="faint">Nothing to show yet</span></div>';
+  const bar = parts.filter(p => p.value > 0)
+    .map(p => `<span class="${p.kind}" style="flex:${p.value}" title="${esc(p.label)}: ${p.value}"></span>`).join('');
+  const legend = parts.map(p => `<span class="legend-item"><span class="swatch ${p.kind}"></span>${esc(p.label)} <b>${p.value}</b></span>`).join('');
+  return `<div class="meter" role="img" aria-label="${esc(parts.map(p => `${p.label} ${p.value}`).join(', '))}">${bar}</div><div class="legend">${legend}</div>`;
+}
+
+function kpi(label, value, foot) {
+  return `<div class="card"><div class="kpi-label">${esc(label)}</div><div class="kpi-value">${value}</div>${foot ? `<div class="kpi-foot">${foot}</div>` : ''}</div>`;
+}
+
+function empty(iconSvg, title, text, action) {
+  return `<div class="empty"><div class="empty-icon">${iconSvg}</div><div class="empty-title">${esc(title)}</div><p class="empty-text">${esc(text)}</p>${action || ''}</div>`;
+}
+
+function pageHead(title, sub, actions = '') {
+  return `<div class="page-head"><div><h1 class="page-title">${title}</h1>${sub ? `<p class="page-sub">${sub}</p>` : ''}</div><div class="page-actions">${actions}</div></div>`;
+}
+
+function setCrumbs(items) {
+  const html = items.map((it, i) => i === items.length - 1
+    ? `<span class="current">${esc(it.label)}</span>`
+    : `<a href="${it.href}">${esc(it.label)}</a><span class="sep">/</span>`).join('');
+  document.getElementById('crumbs').innerHTML = html;
+}
+
+function setNav(key) {
+  document.querySelectorAll('.nav-link').forEach(a => a.classList.toggle('active', a.dataset.nav === key));
+  document.getElementById('sidebar').classList.remove('open');
+}
+
+function renderInto(seq, html) {
+  if (seq !== renderSeq) return false; // the user already moved on
+  const view = document.getElementById('view');
+  view.innerHTML = html;
+  return true;
+}
+
+function errorView(e) {
+  return `<div class="card">${empty(icon.lb, 'Could not load this page', e.message || String(e), '<button class="btn" onclick="route()">Try again</button>')}</div>`;
+}
+
+function needScopeView() {
+  return `<div class="card">${empty(icon.folder, 'Choose a project to start',
+    'Load balancers belong to an OpenStack project and region. Enter yours to see and create load balancers.',
+    '<button class="btn btn-primary" onclick="openScopeDialog()">Choose project</button>')}</div>`;
+}
+
+// ===== SCOPE (project / region) =====
+function restoreScope() {
+  scope.projectId = storageGet('lb.projectId');
+  scope.regionId = storageGet('lb.regionId') || '1';
+  renderScopeChip();
+}
+function renderScopeChip() {
+  document.getElementById('scope-chip-value').textContent =
+    scope.projectId ? `${scope.projectId.slice(0, 12)}${scope.projectId.length > 12 ? '…' : ''} · region ${scope.regionId}` : 'Not set';
+}
+function openScopeDialog() {
+  document.getElementById('scope-project').value = scope.projectId;
+  document.getElementById('scope-region').value = scope.regionId;
+  document.getElementById('scope-dialog').showModal();
+}
+function closeScopeDialog() { document.getElementById('scope-dialog').close(); }
+function saveScope(e) {
+  e.preventDefault();
+  scope.projectId = document.getElementById('scope-project').value.trim();
+  scope.regionId = document.getElementById('scope-region').value.trim();
+  storageSet('lb.projectId', scope.projectId);
+  storageSet('lb.regionId', scope.regionId);
+  renderScopeChip();
+  closeScopeDialog();
+  if (location.hash.startsWith('#/lbs/')) location.hash = '#/overview';
+  else route();
+}
+function hasScope() { return Boolean(scope.projectId && scope.regionId); }
+
+function setLBCount(n) {
+  const el = document.getElementById('nav-lb-count');
+  el.hidden = n == null;
+  if (n != null) el.textContent = n;
+}
+
+// ===== ROUTER =====
+const pages = [
+  [/^#\/overview$/, renderOverview],
+  [/^#\/lbs$/, renderLBList],
+  [/^#\/lbs\/new$/, renderLBCreate],
+  [/^#\/lbs\/([^/]+)\/routes\/new$/, (id) => renderRouteForm(id, null)],
+  [/^#\/lbs\/([^/]+)\/routes\/([^/]+)\/edit$/, (id, rid) => renderRouteForm(id, rid)],
+  [/^#\/lbs\/([^/]+)\/routes\/([^/]+)$/, renderRouteDetail],
+  [/^#\/lbs\/([^/]+)(?:\/([a-z]+))?$/, renderLBDetail],
+  [/^#\/system$/, renderSystem],
+];
+
+function route() {
+  const hash = location.hash || '#/overview';
+  const seq = ++renderSeq;
+  for (const [re, fn] of pages) {
+    const m = hash.match(re);
+    if (m) {
+      document.getElementById('view').innerHTML = '<div class="skeleton">Loading…</div>';
+      Promise.resolve(fn(...m.slice(1).map(v => v && decodeURIComponent(v)), seq))
+        .catch(e => renderInto(seq, errorView(e)));
+      window.scrollTo(0, 0);
+      return;
+    }
+  }
+  location.replace('#/overview');
+}
+
+// ===== PAGE: OVERVIEW =====
+async function renderOverview(seq) {
+  seq = renderSeq;
+  setNav('overview');
+  setCrumbs([{ label: 'Overview' }]);
+  if (!hasScope()) { setLBCount(null); return renderInto(seq, pageHead('Overview', 'Insights across every load balancer in your project.') + needScopeView()); }
+
+  const lbs = await data.listLBs();
+  setLBCount(lbs.length);
+  if (!lbs.length) {
+    return renderInto(seq, pageHead('Overview', 'Insights across every load balancer in your project.') +
+      `<div class="card">${empty(icon.lb, 'No load balancers yet',
+        'Create a load balancer, then add routes that send traffic for your domains to your backend servers.',
+        '<a class="btn btn-primary" href="#/lbs/new">' + icon.plus + 'Create load balancer</a>')}</div>`);
+  }
+
+  const bundles = await Promise.all(lbs.map(loadLBBundle));
+  const routes = bundles.flatMap(b => b.routes);
+  const targets = targetsOf(routes);
+  const allPods = bundles.flatMap(b => b.pods.pods || []);
+  const pc = podCounts(allPods);
+  const wc = wafCounts(routes);
+  const active = lbs.filter(l => l.state === 'ACTIVE').length;
+  const domains = new Set(routes.flatMap(r => r.domains || []));
+  const crs = routes.filter(r => r.waf?.enable_crs).length;
+  const customRules = routes.filter(r => (r.waf?.custom_directives || '').trim()).length;
+  const algos = {};
+  routes.forEach(r => { const a = r.pool?.selection_policy || 'round_robin'; algos[a] = (algos[a] || 0) + 1; });
+
+  const changes = bundles.flatMap(b => b.revisions.map(r => ({ ...r, lb: b.lb })))
+    .sort((a, b) => b.revision_number - a.revision_number).slice(0, 8);
+
+  const podFoot = !allPods.length ? 'No pods have checked in yet'
+    : pc.stale ? `<span class="status-dot bad"></span>${plural(pc.stale, 'pod')} not reporting`
+    : pc.updating ? `<span class="status-dot warn"></span>${pc.updating} still updating`
+    : '<span class="status-dot good"></span>All on the newest config';
+
+  const lbRows = bundles.map(b => {
+    const c = podCounts(b.pods.pods);
+    const last = b.revisions[0];
+    return `<tr class="clickable" onclick="location.hash='#/lbs/${enc(b.lb.id)}'">
+      <td><div class="cell-main">${esc(b.lb.name)}</div><div class="cell-sub">${esc(b.lb.id)}</div></td>
+      <td>${stateBadge(b.lb.state)}</td>
+      <td class="num">${b.routes.length}</td>
+      <td style="min-width:140px">${b.pods.total ? `<div class="meter">${[['good', c.current], ['warn', c.updating], ['bad', c.stale]].filter(x => x[1]).map(([k, v]) => `<span class="${k}" style="flex:${v}"></span>`).join('')}</div><div class="cell-sub" style="margin-top:4px">${c.current}/${b.pods.total} up to date</div>` : '<span class="faint">No pods yet</span>'}</td>
+      <td class="faint">${last ? ago(last.applied_at) : '—'}</td>
+    </tr>`;
+  }).join('');
+
+  const feed = changes.length ? changes.map(r => `
+    <div class="feed-item">
+      <div class="feed-icon">${r.trigger === 'delete' ? icon.trash : r.trigger === 'lb-create' ? icon.lb : icon.publish}</div>
+      <div><div class="feed-text">${esc(triggerLabel[r.trigger] || r.trigger)} on <a href="#/lbs/${enc(r.lb.id)}">${esc(r.lb.name)}</a></div>
+      <div class="feed-meta">Config #${r.revision_number} published · ${ago(r.applied_at)}</div></div>
+    </div>`).join('') : '<p class="faint">No changes yet.</p>';
+
+  const algoRows = Object.entries(algos).sort((a, b) => b[1] - a[1]).map(([a, n]) => `
+    <div><div class="bar-row-head"><span>${esc(algoLabel[a] || a)}</span><span>${plural(n, 'route')}</span></div>
+    <div class="meter"><span class="neutral" style="flex:${n}"></span><span style="flex:${routes.length - n};background:transparent"></span></div></div>`).join('');
+
+  renderInto(seq, `
+    ${pageHead('Overview', `Insights across the ${plural(lbs.length, 'load balancer')} in project <span class="mono">${esc(scope.projectId)}</span>, region ${esc(scope.regionId)}.`,
+      '<a class="btn" href="#/lbs/new">' + icon.plus + 'New load balancer</a>')}
+
+    <div class="grid grid-kpi">
+      ${kpi('Load balancers', `${lbs.length}`, `${active} active`)}
+      ${kpi('Routes', `${routes.length}`, `${plural(domains.size, 'domain')} served`)}
+      ${kpi('Backend servers', `${targets.length}`, `in ${plural(routes.length, 'pool')}`)}
+      ${kpi('Data-plane pods', `${pc.current}<small>/${allPods.length}</small>`, podFoot)}
+      ${kpi('WAF protection', `${pct(wc.On, routes.length)}<small>%</small>`, routes.length ? `${wc.On} of ${plural(routes.length, 'route')} blocking attacks` : 'No routes yet')}
+    </div>
+
+    <div class="grid grid-main">
+      <div class="card card-flush">
+        <div class="card-head"><span class="card-title">Load balancers</span><a class="card-sub" href="#/lbs">View all</a></div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Name</th><th>State</th><th class="num">Routes</th><th>Config rollout</th><th>Last change</th></tr></thead>
+          <tbody>${lbRows}</tbody>
+        </table></div>
+      </div>
+      <div class="stack">
+        <div class="card">
+          <div class="card-head"><span class="card-title">Config rollout</span><span class="card-sub">all pods</span></div>
+          ${meter([{ label: 'Up to date', value: pc.current, kind: 'good' }, { label: 'Updating', value: pc.updating, kind: 'warn' }, { label: 'Not reporting', value: pc.stale, kind: 'bad' }])}
+        </div>
+        <div class="card">
+          <div class="card-head"><span class="card-title">Security posture</span><span class="card-sub">WAF mode per route</span></div>
+          ${meter([{ label: 'Blocking', value: wc.On, kind: 'good' }, { label: 'Detect only', value: wc.DetectionOnly, kind: 'warn' }, { label: 'Off', value: wc.Off, kind: 'bad' }])}
+          <dl class="dl" style="margin-top:16px">
+            <dt>OWASP Core Rule Set</dt><dd>${crs} of ${plural(routes.length, 'route')}</dd>
+            <dt>Custom rules</dt><dd>${plural(customRules, 'route')}</dd>
+          </dl>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid grid-2">
+      <div class="card">
+        <div class="card-head"><span class="card-title">Recent changes</span><span class="card-sub">newest first</span></div>
+        <div class="feed">${feed}</div>
+      </div>
+      <div class="stack">
+        <div class="card">
+          <div class="card-head"><span class="card-title">Traffic</span><span class="card-sub">requests, errors, latency, blocked attacks</span></div>
+          <div class="placeholder">${icon.chart.replace('<svg', '<svg width="16" height="16" style="vertical-align:-3px;margin-right:6px"')}
+            Traffic charts appear here once the LB VMs ship their access and WAF logs to ClickHouse (roadmap #14 and #43–46).</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><span class="card-title">Load-balancing algorithms</span></div>
+          <div class="bar-list">${algoRows || '<p class="faint">No routes yet.</p>'}</div>
+        </div>
+      </div>
+    </div>`);
+}
+
+// ===== PAGE: LOAD BALANCER LIST =====
+async function renderLBList(seq) {
+  seq = renderSeq;
+  setNav('lbs');
+  setCrumbs([{ label: 'Load balancers' }]);
+  const head = pageHead('Load balancers', 'Each load balancer gets its own VM and public IP, and serves the routes you add to it.',
+    hasScope() ? '<a class="btn btn-primary" href="#/lbs/new">' + icon.plus + 'Create load balancer</a>' : '');
+  if (!hasScope()) return renderInto(seq, head + needScopeView());
+
+  const lbs = await data.listLBs();
+  setLBCount(lbs.length);
+  if (!lbs.length) {
+    return renderInto(seq, head + `<div class="card">${empty(icon.lb, 'No load balancers yet', 'Create your first load balancer to start routing traffic.',
+      '<a class="btn btn-primary" href="#/lbs/new">' + icon.plus + 'Create load balancer</a>')}</div>`);
+  }
+  const counts = await Promise.all(lbs.map(lb => data.routes(lb.id).then(r => r.length).catch(() => null)));
+  const rows = lbs.map((lb, i) => `
+    <tr class="clickable" onclick="location.hash='#/lbs/${enc(lb.id)}'">
+      <td><div class="cell-main">${esc(lb.name)}</div><div class="cell-sub">${esc(lb.id)}</div></td>
+      <td>${stateBadge(lb.state)}</td>
+      <td class="num">${counts[i] ?? '—'}</td>
+      <td>${lb.floating_ip ? `<span class="mono">${esc(lb.floating_ip)}</span>` : '<span class="faint">Assigned when the VM is created</span>'}</td>
+      <td class="faint">${dateTime(lb.created_at)}</td>
+    </tr>`).join('');
+  renderInto(seq, head + `<div class="card card-flush"><div class="table-wrap"><table class="table">
+    <thead><tr><th>Name</th><th>State</th><th class="num">Routes</th><th>Public IP</th><th>Created</th></tr></thead>
+    <tbody>${rows}</tbody></table></div></div>`);
+}
+
+// ===== PAGE: CREATE LOAD BALANCER =====
+function renderLBCreate(seq) {
+  seq = renderSeq;
+  setNav('lbs');
+  setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: 'Create' }]);
+  if (!hasScope()) return renderInto(seq, pageHead('Create load balancer') + needScopeView());
+
+  renderInto(seq, `
+    ${pageHead('Create load balancer', 'A load balancer receives traffic on a public IP and sends it to your backend servers, with WAF protection in front.')}
+    <div class="card">
+      <form class="form" id="lb-form" novalidate>
+        <div id="form-error" class="form-error" hidden></div>
+        <div class="form-section">
+          <label class="field">
+            <span class="field-label">Name</span>
+            <input class="input" name="name" required maxlength="128" placeholder="customer-portal" autocomplete="off" autofocus />
+            <span class="field-hint">Unique in this project and region. Letters, digits, spaces, dots, dashes and underscores.</span>
+          </label>
+          <label class="field">
+            <span class="field-label">Network ID <span class="faint">(optional)</span></span>
+            <input class="input mono" name="network_id" maxlength="64" placeholder="OpenStack network your backends are on" autocomplete="off" />
+            <span class="field-hint">The load balancer reaches your backends over this network once VMs are created automatically.</span>
+          </label>
+        </div>
+        <div class="form-section">
+          <dl class="dl">
+            <dt>Project</dt><dd class="mono">${esc(scope.projectId)}</dd>
+            <dt>Region</dt><dd class="mono">${esc(scope.regionId)}</dd>
+          </dl>
+        </div>
+        <div class="form-actions">
+          <button class="btn btn-primary" type="submit">Create load balancer</button>
+          <a class="btn btn-ghost" href="#/lbs">Cancel</a>
+        </div>
+      </form>
+    </div>`);
+
+  document.getElementById('lb-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const errEl = document.getElementById('form-error');
+    errEl.hidden = true;
+    const name = f.name.value.trim();
+    if (!name) { errEl.textContent = 'Give the load balancer a name.'; errEl.hidden = false; return; }
+    const btn = f.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      const lb = await data.createLB({ name, network_id: f.network_id.value.trim() });
+      toast('good', `Load balancer "${lb.name}" created`);
+      location.hash = `#/lbs/${enc(lb.id)}`;
+    } catch (err) {
+      errEl.textContent = err.message; errEl.hidden = false; btn.disabled = false;
+    }
+  });
+}
+
+// ===== PAGE: ONE LOAD BALANCER =====
+const lbTabs = [
+  ['routes', 'Routes'], ['backends', 'Backends'], ['security', 'Security'],
+  ['rollout', 'Rollout'], ['history', 'History'], ['config', 'Config'],
+];
+
+async function renderLBDetail(id, tab, seq) {
+  seq = renderSeq;
+  tab = tab || 'routes';
+  setNav('lbs');
+  if (!hasScope()) return renderInto(seq, needScopeView());
+
+  const lb = await data.getLB(id);
+  setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name }]);
+  const b = await loadLBBundle(lb);
+  const c = podCounts(b.pods.pods);
+  const targets = targetsOf(b.routes);
+
+  const head = pageHead(
+    `<span class="title-row">${esc(lb.name)} ${stateBadge(lb.state)}</span>`,
+    `<span class="mono">${esc(lb.id)}</span> · region ${esc(lb.region_id)} · created ${ago(lb.created_at)}${lb.floating_ip ? ` · <span class="mono">${esc(lb.floating_ip)}</span>` : ''}`,
+    `<a class="btn btn-primary" href="#/lbs/${enc(id)}/routes/new">${icon.plus}Add route</a>
+     <button class="btn btn-danger" onclick="removeLB('${esc(lb.id)}', ${esc(JSON.stringify(lb.name))})">${icon.trash}Delete</button>`);
+
+  const kpis = `<div class="grid grid-kpi">
+    ${kpi('Routes', `${b.routes.length}`, `${plural(new Set(b.routes.flatMap(r => r.domains || [])).size, 'domain')}`)}
+    ${kpi('Backend servers', `${targets.length}`, '')}
+    ${kpi('Pods up to date', `${c.current}<small>/${b.pods.total}</small>`, c.stale ? `<span class="status-dot bad"></span>${c.stale} not reporting` : b.pods.total ? '<span class="status-dot good"></span>Healthy' : 'No pods have checked in')}
+    ${kpi('Current config', `#${b.pods.current_revision || '—'}`, b.revisions[0] ? `published ${ago(b.revisions[0].applied_at)}` : '')}
+  </div>`;
+
+  const tabsHtml = `<nav class="tabs">${lbTabs.map(([k, label]) =>
+    `<a class="tab ${k === tab ? 'active' : ''}" href="#/lbs/${enc(id)}/${k}">${label}${k === 'routes' ? `<span class="nav-count">${b.routes.length}</span>` : ''}</a>`).join('')}</nav>`;
+
+  let body = '';
+  if (tab === 'routes') body = routesTab(lb, b.routes);
+  else if (tab === 'backends') body = backendsTab(lb, b.routes);
+  else if (tab === 'security') body = securityTab(lb, b.routes);
+  else if (tab === 'rollout') body = rolloutTab(b.pods);
+  else if (tab === 'history') body = historyTab(await data.revisions(id, 50));
+  else if (tab === 'config') body = '<div class="card"><div class="card-head"><span class="card-title">Compiled Caddy config</span><button class="btn btn-sm" onclick="copyConfig()">' + icon.copy + 'Copy</button></div><pre class="code" id="config-json">Loading…</pre></div>';
+  else body = routesTab(lb, b.routes);
+
+  if (!renderInto(seq, head + kpis + tabsHtml + body)) return;
+  if (tab === 'config') {
+    data.preview(id)
+      .then(cfg => { const el = document.getElementById('config-json'); if (el) el.textContent = JSON.stringify(cfg, null, 2); })
+      .catch(e => { const el = document.getElementById('config-json'); if (el) el.textContent = 'Could not load the config: ' + e.message; });
+  }
+}
+
+function routesTab(lb, routes) {
+  if (!routes.length) {
+    return `<div class="card">${empty(icon.route, 'No routes yet',
+      'A route says which domains and ports this load balancer answers on, and which backend servers get the traffic.',
+      `<a class="btn btn-primary" href="#/lbs/${enc(lb.id)}/routes/new">${icon.plus}Add route</a>`)}</div>`;
+  }
+  const rows = routes.map(r => `
+    <tr class="clickable" onclick="location.hash='#/lbs/${enc(lb.id)}/routes/${enc(r.id)}'">
+      <td><div class="cell-main">${esc(r.name)}</div><div class="cell-sub">${esc(r.id)}</div></td>
+      <td><div class="chips">${(r.domains || []).length ? r.domains.map(d => `<span class="chip">${esc(d)}</span>`).join('') : '<span class="chip">any host</span>'}</div></td>
+      <td><div class="chips">${(r.listen_ports || []).map(p => `<span class="chip">${esc(p === ':443' ? 'HTTPS 443' : p === ':80' ? 'HTTP 80' : p)}</span>`).join('')}</div></td>
+      <td class="num">${(r.pool?.targets || []).length}</td>
+      <td>${wafBadge(r.waf?.engine_mode)}</td>
+    </tr>`).join('');
+  return `<div class="card card-flush"><div class="table-wrap"><table class="table">
+    <thead><tr><th>Route</th><th>Domains</th><th>Ports</th><th class="num">Backends</th><th>WAF</th></tr></thead>
+    <tbody>${rows}</tbody></table></div></div>`;
+}
+
+function backendsTab(lb, routes) {
+  const targets = targetsOf(routes);
+  if (!targets.length) return `<div class="card">${empty(icon.lb, 'No backend servers yet', 'Backends are added as part of a route.', `<a class="btn btn-primary" href="#/lbs/${enc(lb.id)}/routes/new">${icon.plus}Add route</a>`)}</div>`;
+  const rows = targets.map(t => `
+    <tr class="clickable" onclick="location.hash='#/lbs/${enc(lb.id)}/routes/${enc(t.route.id)}'">
+      <td class="mono">${esc(t.dial)}</td>
+      <td class="num">${t.weight}</td>
+      <td>${esc(t.route.name)}</td>
+      <td>${esc(algoLabel[t.route.pool?.selection_policy] || t.route.pool?.selection_policy)}</td>
+      <td class="faint">Health checks coming soon</td>
+    </tr>`).join('');
+  return `<div class="card card-flush"><div class="table-wrap"><table class="table">
+    <thead><tr><th>Address</th><th class="num">Weight</th><th>Route</th><th>Algorithm</th><th>Health</th></tr></thead>
+    <tbody>${rows}</tbody></table></div></div>`;
+}
+
+function securityTab(lb, routes) {
+  if (!routes.length) return `<div class="card">${empty(icon.shield, 'Nothing to protect yet', 'Each route has its own WAF settings. Add a route first.')}</div>`;
+  const wc = wafCounts(routes);
+  const rows = routes.map(r => {
+    const rules = (r.waf?.custom_directives || '').split('\n').filter(l => l.trim()).length;
+    return `<tr>
+      <td><a class="cell-main" href="#/lbs/${enc(lb.id)}/routes/${enc(r.id)}">${esc(r.name)}</a></td>
+      <td><select class="select" style="width:auto" onchange="setWafMode('${esc(lb.id)}','${esc(r.id)}',this.value)" aria-label="WAF mode for ${esc(r.name)}">
+        ${['On', 'DetectionOnly', 'Off'].map(m => `<option value="${m}" ${r.waf?.engine_mode === m ? 'selected' : ''}>${{ On: 'Blocking', DetectionOnly: 'Detect only', Off: 'Off' }[m]}</option>`).join('')}
+      </select></td>
+      <td>${r.waf?.enable_crs ? '<span class="badge good">On</span>' : '<span class="badge">Off</span>'}</td>
+      <td class="num">${rules}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="card" style="margin-bottom:16px">
+      <div class="card-head"><span class="card-title">WAF mode per route</span></div>
+      ${meter([{ label: 'Blocking', value: wc.On, kind: 'good' }, { label: 'Detect only', value: wc.DetectionOnly, kind: 'warn' }, { label: 'Off', value: wc.Off, kind: 'bad' }])}
+    </div>
+    <div class="card card-flush"><div class="table-wrap"><table class="table">
+      <thead><tr><th>Route</th><th>Mode</th><th>OWASP Core Rule Set</th><th class="num">Custom rule lines</th></tr></thead>
+      <tbody>${rows}</tbody></table></div></div>`;
+}
+
+function rolloutTab(rollout) {
+  const c = podCounts(rollout.pods);
+  const rows = (rollout.pods || []).map(p => `<tr>
+    <td class="mono">${esc(p.name)}</td><td>${podBadge(p.state)}</td>
+    <td class="num">#${p.revision}</td><td class="faint">${ago(p.last_seen)}</td><td class="mono faint">${esc(p.remote_addr)}</td></tr>`).join('');
+  return `<div class="card" style="margin-bottom:16px">
+      <div class="card-head"><span class="card-title">Config #${rollout.current_revision || '—'} rollout</span><span class="card-sub">pods fetch the newest config every few seconds</span></div>
+      ${meter([{ label: 'Up to date', value: c.current, kind: 'good' }, { label: 'Updating', value: c.updating, kind: 'warn' }, { label: 'Not reporting', value: c.stale, kind: 'bad' }])}
+    </div>
+    ${rows ? `<div class="card card-flush"><div class="table-wrap"><table class="table">
+      <thead><tr><th>Pod</th><th>State</th><th class="num">Running config</th><th>Last seen</th><th>Address</th></tr></thead>
+      <tbody>${rows}</tbody></table></div></div>`
+    : `<div class="card">${empty(icon.lb, 'No pods have checked in', 'Pods appear here once the load balancer VM starts fetching its config.')}</div>`}`;
+}
+
+function historyTab(revs) {
+  if (!revs.length) return `<div class="card">${empty(icon.publish, 'No history yet', 'Every change publishes a new numbered config.')}</div>`;
+  const rows = revs.map(r => `<tr>
+    <td class="num mono">#${r.revision_number}</td><td>${esc(triggerLabel[r.trigger] || r.trigger)}</td>
+    <td>${r.caddy_status === 'PUBLISHED' ? '<span class="badge good">Published</span>' : `<span class="badge">${esc(r.caddy_status)}</span>`}</td>
+    <td class="faint">${dateTime(r.applied_at)}</td></tr>`).join('');
+  return `<div class="card card-flush"><div class="table-wrap"><table class="table">
+    <thead><tr><th class="num">Config</th><th>Change</th><th>Status</th><th>Published</th></tr></thead>
+    <tbody>${rows}</tbody></table></div></div>`;
+}
+
+async function setWafMode(lbId, rid, mode) {
+  try {
+    await data.patchRoute(lbId, rid, { waf: { engine_mode: mode } });
+    toast('good', 'WAF mode saved. Pods pick it up within a few seconds.');
+    route();
+  } catch (e) {
+    toast('bad', 'Could not change the WAF mode: ' + e.message);
+    route();
+  }
+}
+
+async function removeLB(id, name) {
+  if (!confirm(`Delete load balancer "${name}" and all its routes? This cannot be undone.`)) return;
+  try {
+    await data.deleteLB(id);
+    toast('good', `Load balancer "${name}" deleted`);
+    location.hash = '#/lbs';
+  } catch (e) { toast('bad', 'Delete failed: ' + e.message); }
+}
+
+function copyConfig() {
+  const text = document.getElementById('config-json')?.textContent || '';
+  navigator.clipboard.writeText(text).then(() => toast('good', 'Config copied'), () => toast('bad', 'Copy failed'));
+}
+
+// ===== PAGE: ROUTE DETAILS =====
+async function renderRouteDetail(id, rid, seq) {
+  seq = renderSeq;
+  setNav('lbs');
+  if (!hasScope()) return renderInto(seq, needScopeView());
+  const [lb, r] = await Promise.all([data.getLB(id), data.route(id, rid)]);
+  setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name, href: `#/lbs/${enc(id)}` }, { label: r.name }]);
+
+  const targets = (r.pool?.targets || []).map(t => `<tr><td class="mono">${esc(t.dial)}</td><td class="num">${t.weight}</td></tr>`).join('');
+  renderInto(seq, `
+    ${pageHead(`<span class="title-row">${esc(r.name)} ${wafBadge(r.waf?.engine_mode)}</span>`, `Route on <a href="#/lbs/${enc(id)}">${esc(lb.name)}</a> · updated ${ago(r.updated_at)}`,
+      `<a class="btn" href="#/lbs/${enc(id)}/routes/${enc(rid)}/edit">${icon.edit}Edit</a>
+       <button class="btn btn-danger" onclick="removeRoute('${esc(id)}','${esc(rid)}',${esc(JSON.stringify(r.name))})">${icon.trash}Delete</button>`)}
+    <div class="grid grid-2">
+      <div class="card">
+        <div class="card-head"><span class="card-title">Where traffic arrives</span></div>
+        <dl class="dl">
+          <dt>Domains</dt><dd><div class="chips">${(r.domains || []).length ? r.domains.map(d => `<span class="chip">${esc(d)}</span>`).join('') : '<span class="chip">any host (catch-all)</span>'}</div></dd>
+          <dt>Ports</dt><dd><div class="chips">${(r.listen_ports || []).map(p => `<span class="chip">${esc(p)}</span>`).join('')}</div></dd>
+          <dt>HTTPS</dt><dd>${(r.listen_ports || []).includes(':443') ? 'Automatic certificate (Let\'s Encrypt)' : 'Not enabled'}</dd>
+        </dl>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">Security</span></div>
+        <dl class="dl">
+          <dt>WAF mode</dt><dd>${wafBadge(r.waf?.engine_mode)}</dd>
+          <dt>OWASP Core Rule Set</dt><dd>${r.waf?.enable_crs ? 'On' : 'Off'}</dd>
+          <dt>Custom rules</dt><dd>${(r.waf?.custom_directives || '').trim() ? `<pre class="code" style="max-height:160px">${esc(r.waf.custom_directives)}</pre>` : '<span class="faint">None</span>'}</dd>
+        </dl>
+      </div>
+    </div>
+    <div class="card card-flush">
+      <div class="card-head"><span class="card-title">Backend servers</span><span class="card-sub">${esc(algoLabel[r.pool?.selection_policy] || r.pool?.selection_policy)}</span></div>
+      <div class="table-wrap"><table class="table"><thead><tr><th>Address</th><th class="num">Weight</th></tr></thead><tbody>${targets}</tbody></table></div>
+    </div>`);
+}
+
+async function removeRoute(id, rid, name) {
+  if (!confirm(`Delete route "${name}"? Its traffic stops within a few seconds.`)) return;
+  try {
+    await data.deleteRoute(id, rid);
+    toast('good', `Route "${name}" deleted`);
+    location.hash = `#/lbs/${enc(id)}`;
+  } catch (e) { toast('bad', 'Delete failed: ' + e.message); }
+}
+
+// ===== PAGE: CREATE / EDIT ROUTE =====
+async function renderRouteForm(id, rid, seq) {
+  seq = renderSeq;
+  setNav('lbs');
+  if (!hasScope()) return renderInto(seq, needScopeView());
+  const [lb, existing] = await Promise.all([data.getLB(id), rid ? data.route(id, rid) : Promise.resolve(null)]);
+  const editing = Boolean(existing);
+  setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name, href: `#/lbs/${enc(id)}` },
+    ...(editing ? [{ label: existing.name, href: `#/lbs/${enc(id)}/routes/${enc(rid)}` }, { label: 'Edit' }] : [{ label: 'Add route' }])]);
+
+  const r = existing || { name: '', domains: [], listen_ports: [':80', ':443'], pool: { selection_policy: 'round_robin', targets: [{ dial: '', weight: 100 }] }, waf: { engine_mode: 'On', enable_crs: true, custom_directives: '' } };
+  const ports = r.listen_ports || [];
+  const algoOptions = Object.entries(algoLabel).map(([v, l]) => `<option value="${v}" ${r.pool?.selection_policy === v ? 'selected' : ''}>${l}</option>`).join('');
+  const back = editing ? `#/lbs/${enc(id)}/routes/${enc(rid)}` : `#/lbs/${enc(id)}`;
+
+  renderInto(seq, `
+    ${pageHead(editing ? `Edit ${esc(existing.name)}` : 'Add route', `On load balancer <a href="#/lbs/${enc(id)}">${esc(lb.name)}</a>. Saving checks the full config with the same Caddy + WAF code the load balancer runs, and publishes it only if it loads.`)}
+    <div class="card">
+      <form class="form" id="route-form" novalidate>
+        <div id="form-error" class="form-error" hidden></div>
+
+        <div class="form-section">
+          <div class="form-section-title">Basics</div>
+          <label class="field"><span class="field-label">Name</span>
+            <input class="input" name="name" required maxlength="128" value="${esc(r.name)}" placeholder="customer-portal-api" autocomplete="off" /></label>
+        </div>
+
+        <div class="form-section">
+          <div class="form-section-title">Where traffic arrives</div>
+          <label class="field"><span class="field-label">Domains</span>
+            <textarea class="textarea" name="domains" rows="3" placeholder="api.example.com&#10;www.example.com">${esc((r.domains || []).join('\n'))}</textarea>
+            <span class="field-hint">One per line. Leave empty to answer on the load balancer's IP for any host (HTTP only).</span></label>
+          <div class="field"><span class="field-label">Ports</span>
+            <div class="choice-group">
+              <label class="choice"><input type="checkbox" name="port80" ${ports.includes(':80') ? 'checked' : ''} /><span>HTTP · 80</span></label>
+              <label class="choice"><input type="checkbox" name="port443" ${ports.includes(':443') ? 'checked' : ''} /><span>HTTPS · 443</span></label>
+            </div>
+            <span class="field-hint">HTTPS gets an automatic certificate once the domain's DNS points at the load balancer. HTTP requests for an HTTPS-only domain are redirected.</span>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="form-section-title">Backend servers</div>
+          <p class="form-section-sub">Where the traffic goes: IP and port of each server.</p>
+          <div id="targets" class="stack" style="gap:8px"></div>
+          <div><button class="btn btn-sm" type="button" onclick="addTargetRow()">${icon.plus}Add server</button></div>
+          <label class="field"><span class="field-label">Load-balancing algorithm</span>
+            <select class="select" name="policy">${algoOptions}</select>
+            <span class="field-hint">Weights only matter for weighted round robin.</span></label>
+        </div>
+
+        <div class="form-section">
+          <div class="form-section-title">Web application firewall</div>
+          <div class="choice-group" role="radiogroup" aria-label="WAF mode">
+            ${[['On', 'Block attacks'], ['DetectionOnly', 'Detect only (log, don\'t block)'], ['Off', 'Off']].map(([v, l]) =>
+              `<label class="choice"><input type="radio" name="waf" value="${v}" ${r.waf?.engine_mode === v ? 'checked' : ''} /><span>${l}</span></label>`).join('')}
+          </div>
+          <label class="checkbox"><input type="checkbox" name="crs" ${r.waf?.enable_crs ? 'checked' : ''} /> Use the OWASP Core Rule Set (recommended)</label>
+          <label class="field"><span class="field-label">Custom rules <span class="faint">(optional, SecLang)</span></span>
+            <textarea class="textarea" name="directives" placeholder='SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"'>${esc(r.waf?.custom_directives || '')}</textarea></label>
+        </div>
+
+        <div class="form-actions">
+          <button class="btn btn-primary" type="submit">${editing ? 'Save and publish' : 'Add and publish'}</button>
+          <a class="btn btn-ghost" href="${back}">Cancel</a>
+        </div>
+      </form>
+    </div>`);
+
+  (r.pool?.targets?.length ? r.pool.targets : [{ dial: '', weight: 100 }]).forEach(t => addTargetRow(t));
+
+  document.getElementById('route-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const errEl = document.getElementById('form-error');
+    const fail = (msg) => { errEl.textContent = msg; errEl.hidden = false; errEl.scrollIntoView({ block: 'center', behavior: 'smooth' }); };
+    errEl.hidden = true;
+
+    const domains = f.domains.value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+    const listenPorts = [f.port80.checked && ':80', f.port443.checked && ':443'].filter(Boolean);
+    const targets = [...document.querySelectorAll('#targets .target-row')].map(row => ({
+      dial: row.querySelector('[name=dial]').value.trim(),
+      weight: parseInt(row.querySelector('[name=weight]').value, 10) || 100,
+    })).filter(t => t.dial);
+
+    if (!f.name.value.trim()) return fail('Give the route a name.');
+    if (!listenPorts.length) return fail('Pick at least one port.');
+    if (!targets.length) return fail('Add at least one backend server, like 10.0.0.15:8080.');
+
+    const body = {
+      name: f.name.value.trim(),
+      domains,
+      listen_ports: listenPorts,
+      selection_policy: f.policy.value,
+      targets,
+      waf: { engine_mode: f.waf.value, enable_crs: f.crs.checked, custom_directives: f.directives.value },
+    };
+    const btn = f.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      const saved = await data.saveRoute(id, rid, body);
+      toast('good', `Route "${saved.name}" published. Pods pick it up within a few seconds.`);
+      location.hash = `#/lbs/${enc(id)}/routes/${enc(saved.id)}`;
+    } catch (err) {
+      btn.disabled = false;
+      fail(err.code === 'CONFIG_REJECTED' ? 'The load balancer would not accept this config, so nothing changed: ' + err.message : err.message);
+    }
+  });
+}
+
+function addTargetRow(t = { dial: '', weight: 100 }) {
+  const wrap = document.getElementById('targets');
+  if (!wrap) return;
+  const row = document.createElement('div');
+  row.className = 'target-row';
+  row.innerHTML = `
+    <input class="input mono" name="dial" value="${esc(t.dial)}" placeholder="10.0.0.15:8080" aria-label="Server address" autocomplete="off" />
+    <input class="input" name="weight" type="number" min="1" max="1000" value="${esc(t.weight || 100)}" aria-label="Weight" />
+    <button class="btn btn-ghost btn-sm" type="button" aria-label="Remove server" onclick="this.parentElement.remove()">${icon.trash}</button>`;
+  wrap.appendChild(row);
+}
+
+// ===== PAGE: SYSTEM HEALTH =====
+async function renderSystem(seq) {
+  seq = renderSeq;
+  setNav('system');
+  setCrumbs([{ label: 'System health' }]);
+  const [live, ready, metrics] = await Promise.allSettled([
+    api('/healthz').then(b => b.data),
+    fetch('/readyz').then(r => r.json()),
+    fetch('/metrics').then(r => r.text()),
+  ]);
+  const m = {};
+  if (metrics.status === 'fulfilled') {
+    metrics.value.split('\n').forEach(line => {
+      const match = line.match(/^([a-z_]+)(\{state="(\w+)"\})?\s+(\d+(?:\.\d+)?)$/);
+      if (match) m[match[1] + (match[3] ? ':' + match[3] : '')] = Number(match[4]);
+    });
+  }
+  const readyData = ready.status === 'fulfilled' ? (ready.value.data || ready.value.details || {}) : {};
+  const isReady = readyData.status === 'READY';
+  const mb = m.lb_control_plane_memory_alloc_bytes != null ? (m.lb_control_plane_memory_alloc_bytes / 1048576).toFixed(1) : '—';
+
+  renderInto(seq, `
+    ${pageHead('System health', 'The control plane that stores configs and serves them to every load balancer.')}
+    <div class="grid grid-kpi">
+      ${kpi('API', live.status === 'fulfilled' ? 'Up' : 'Down', live.status === 'fulfilled' ? '<span class="status-dot good"></span>Responding' : '<span class="status-dot bad"></span>Not responding')}
+      ${kpi('Database', isReady ? 'Ready' : 'Not ready', isReady ? '<span class="status-dot good"></span>Reachable' : `<span class="status-dot bad"></span>${esc(readyData.error || 'Unreachable')}`)}
+      ${kpi('Uptime', esc((readyData.uptime || '—').replace(/\.\d+s$/, 's')), '')}
+      ${kpi('Requests served', m.lb_control_plane_requests_total != null ? m.lb_control_plane_requests_total.toLocaleString() : '—', 'since start')}
+    </div>
+    <div class="grid grid-2">
+      <div class="card">
+        <div class="card-head"><span class="card-title">Data-plane pods</span><span class="card-sub">all projects</span></div>
+        ${meter([{ label: 'Up to date', value: m['lb_control_plane_dataplane_pods:current'] || 0, kind: 'good' }, { label: 'Updating', value: m['lb_control_plane_dataplane_pods:updating'] || 0, kind: 'warn' }, { label: 'Not reporting', value: m['lb_control_plane_dataplane_pods:stale'] || 0, kind: 'bad' }])}
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">Process</span></div>
+        <dl class="dl">
+          <dt>Memory in use</dt><dd>${mb} MB</dd>
+          <dt>Goroutines</dt><dd>${m.lb_control_plane_goroutines ?? '—'}</dd>
+          <dt>Newest config</dt><dd>#${readyData.current_revision || '—'}</dd>
+        </dl>
+      </div>
+    </div>
+    <details class="card"><summary class="card-title" style="cursor:pointer">Raw Prometheus metrics</summary>
+      <pre class="code" style="margin-top:14px">${esc(metrics.status === 'fulfilled' ? metrics.value : 'Unavailable')}</pre></details>`);
+}
+
+// ===== CONTROL PLANE STATUS (sidebar) =====
+async function pollHealth() {
+  const dot = document.getElementById('cp-dot');
+  const text = document.getElementById('cp-text');
+  try {
+    const res = await fetch('/readyz');
+    dot.className = 'status-dot ' + (res.ok ? 'good' : 'warn');
+    text.textContent = res.ok ? 'Control plane healthy' : 'Database unreachable';
+  } catch (e) {
+    dot.className = 'status-dot bad';
+    text.textContent = 'Control plane offline';
+  }
+}
+
+function toggleSidebar() { document.getElementById('sidebar').classList.toggle('open'); }
 
 // ===== INIT =====
 document.addEventListener('DOMContentLoaded', () => {
-  updateTimestamp();
-  setInterval(updateTimestamp, 1000);
-
-  updateServerUrlDisplay();
-
-  addTarget(); // start with 1 target in form
-  loadAll();
+  restoreScope();
+  window.addEventListener('hashchange', route);
+  route();
+  pollHealth();
   setInterval(pollHealth, 15000);
+  if (!hasScope()) openScopeDialog();
 });
-
-function updateTimestamp() {
-  const el = document.getElementById('topbar-timestamp');
-  if (el) el.textContent = new Date().toLocaleString('en-IN', { hour12: false });
-}
-
-function updateServerUrlDisplay() {
-  const el = document.getElementById('server-url-display');
-  if (el) el.textContent = API_BASE.replace(/^https?:\/\//, '');
-}
-
-// ===== NAVIGATION =====
-function navigate(page) {
-  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-
-  const pageEl = document.getElementById('page-' + page);
-  if (pageEl) pageEl.classList.add('active');
-
-  const navEl = document.getElementById('nav-' + page);
-  if (navEl) navEl.classList.add('active');
-
-  const titles = {
-    dashboard: ['Dashboard', 'Enterprise L7 Load Balancer & Coraza WAF'],
-    routes: ['Routes', 'Manage and deploy routing configurations'],
-    waf: ['WAF Policies', 'Coraza WAF engine modes and OWASP CRS settings'],
-    upstreams: ['Upstream Pools', 'Backend targets and load balancing pools'],
-    preview: ['Config Preview', 'Compiled Caddy JSON the pods pull every few seconds'],
-    health: ['Health & Metrics', 'Liveness, readiness, and Prometheus probes'],
-  };
-
-  const t = titles[page] || [page, ''];
-  document.getElementById('page-title').textContent = t[0];
-  document.getElementById('page-subtitle').textContent = t[1];
-
-  if (page === 'preview') loadCaddyPreview();
-  if (page === 'health') { checkLiveness(); checkReadiness(); }
-  if (page === 'routes') renderRoutesPage();
-  if (page === 'waf') renderWAFPage();
-  if (page === 'upstreams') renderUpstreamsPage();
-
-  return false;
-}
-
-// ===== API HELPERS =====
-async function apiFetch(path, options = {}) {
-  const url = API_BASE + path;
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...options.headers },
-    ...options,
-  });
-  return res;
-}
-
-// ===== LOAD ALL DATA =====
-async function loadAll() {
-  await Promise.all([loadRoutes(), pollHealth()]);
-}
-
-// ===== ROUTES =====
-async function loadRoutes() {
-  try {
-    const res = await apiFetch('/api/v1/routes');
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const body = await res.json();
-    allRoutes = body.data || [];
-    renderDashboard();
-    renderRoutesPage();
-    renderWAFPage();
-    renderUpstreamsPage();
-    updateRouteBadge();
-  } catch (e) {
-    console.warn('Routes load failed:', e.message);
-    allRoutes = [];
-    renderDashboard();
-    renderRoutesPage();
-    renderWAFPage();
-    renderUpstreamsPage();
-    updateRouteBadge();
-  }
-}
-
-function updateRouteBadge() {
-  const badge = document.getElementById('routes-count-badge');
-  if (badge) badge.textContent = allRoutes.length;
-}
-
-// ===== DASHBOARD RENDER =====
-function renderDashboard() {
-  // Stats
-  const totalTargets = allRoutes.reduce((acc, r) => acc + ((r.pool?.targets || r.targets || []).length), 0);
-  const wafActive = allRoutes.filter(r => r.waf?.engine_mode === 'On').length;
-
-  setEl('stat-routes-val', allRoutes.length);
-  setEl('stat-routes-sub', `${allRoutes.filter(r => r.is_active !== false).length} active routes`);
-  setEl('stat-upstreams-val', totalTargets);
-  setEl('stat-upstreams-sub', `Across ${allRoutes.length} route pools`);
-  setEl('stat-waf-val', wafActive);
-  setEl('stat-waf-sub', `${allRoutes.length - wafActive} in Detection/Off mode`);
-
-  // Dashboard table (last 5)
-  const tbody = document.getElementById('dashboard-routes-tbody');
-  if (!tbody) return;
-
-  const preview = allRoutes.slice(0, 5);
-  if (preview.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-row">No routes deployed yet. Click <strong>Deploy New Route</strong> to get started.</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = preview.map(r => routeRow(r, true)).join('');
-}
-
-// ===== ROUTES PAGE RENDER =====
-function renderRoutesPage() {
-  const query = (document.getElementById('routes-search')?.value || '').toLowerCase();
-  const filtered = allRoutes.filter(r => {
-    const domains = (r.domains && r.domains.length > 0) ? r.domains.join(' ') : 'direct ip default';
-    return (r.name || '').toLowerCase().includes(query) || domains.toLowerCase().includes(query);
-  });
-
-  const tbody = document.getElementById('routes-tbody');
-  if (!tbody) return;
-
-  if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="10" class="empty-row">${query ? 'No routes match your search.' : 'No routes found. Deploy your first route!'}</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = filtered.map(r => routeRow(r, false)).join('');
-}
-
-function filterRoutes() {
-  renderRoutesPage();
-}
-
-function routeRow(r, compact) {
-  const id = r.id || '';
-  const name = r.name || 'Unnamed';
-  const domains = (r.domains && r.domains.length > 0)
-    ? r.domains.map(d => `<span class="domain-badge">${esc(d)}</span>`).join('')
-    : '<span class="domain-badge ip-fallback-badge" title="Accessible directly on server IP address">🌐 Direct IP (Default)</span>';
-  const policy = r.pool?.selection_policy || r.selection_policy || 'round_robin';
-  const targets = r.pool?.targets || r.targets || [];
-  const waf = r.waf || {};
-  const wafMode = waf.engine_mode || 'Off';
-  const crs = waf.enable_crs ? '<span class="crs-badge crs-on">CRS ON</span>' : '<span class="crs-badge crs-off">CRS OFF</span>';
-  const isActive = r.is_active !== false;
-  const created = r.created_at ? new Date(r.created_at).toLocaleDateString('en-IN') : '—';
-
-  const policyBadge = {
-    round_robin: '<span class="policy-badge policy-rr">Round Robin</span>',
-    least_conn: '<span class="policy-badge policy-lc">Least Conn</span>',
-    ip_hash: '<span class="policy-badge policy-ih">IP Hash</span>',
-  }[policy] || `<span class="policy-badge policy-rr">${policy}</span>`;
-
-  const wafBadge = {
-    On: '<span class="waf-badge waf-on">🛡 BLOCKING</span>',
-    DetectionOnly: '<span class="waf-badge waf-detect">👁 DETECT ONLY</span>',
-    Off: '<span class="waf-badge waf-off">OFF</span>',
-  }[wafMode] || `<span class="waf-badge waf-off">${wafMode}</span>`;
-
-  const statusBadge = isActive
-    ? '<span class="status-badge status-active"><span class="status-dot"></span> Active</span>'
-    : '<span class="status-badge status-inactive"><span class="status-dot"></span> Inactive</span>';
-
-  const targetCount = `<span style="font-weight:600;color:var(--text-primary)">${targets.length}</span> <span style="color:var(--text-muted);font-size:10px">target${targets.length !== 1 ? 's' : ''}</span>`;
-
-  if (compact) {
-    return `<tr>
-      <td><div class="route-name">${esc(name)}</div><div class="route-id-hint">${id.slice(0,8)}...</div></td>
-      <td>${domains || '—'}</td>
-      <td>${policyBadge}</td>
-      <td>${targetCount}</td>
-      <td>${wafBadge}</td>
-      <td>${statusBadge}</td>
-      <td><div class="tbl-actions">
-        <button class="tbl-btn" onclick="viewRouteDetails('${esc(id)}')" title="GET details">View</button>
-        <button class="tbl-btn" onclick="editRoute('${esc(id)}')" title="PUT/PATCH route">Edit</button>
-        <button class="tbl-btn danger" onclick="deleteRoute('${esc(id)}', '${esc(name)}')" title="DELETE route">Delete</button>
-      </div></td>
-    </tr>`;
-  }
-
-  const listenPorts = (r.listen_ports || []).map(p => `<span class="domain-badge">${p}</span>`).join('');
-
-  return `<tr>
-    <td><div class="route-name">${esc(name)}</div><div class="route-id-hint">${id.slice(0,8) || '—'}...</div></td>
-    <td>${domains || '—'}</td>
-    <td>${listenPorts || '<span style="color:var(--text-muted)">—</span>'}</td>
-    <td>${policyBadge}</td>
-    <td>${targetCount}</td>
-    <td>${wafBadge}</td>
-    <td>${crs}</td>
-    <td>${statusBadge}</td>
-    <td style="color:var(--text-muted);font-size:11px">${created}</td>
-    <td><div class="tbl-actions">
-      <button class="tbl-btn" onclick="viewRouteDetails('${esc(id)}')" title="GET details">View</button>
-      <button class="tbl-btn" onclick="editRoute('${esc(id)}')" title="PUT/PATCH route">Edit</button>
-      <button class="tbl-btn danger" onclick="deleteRoute('${esc(id)}', '${esc(name)}')" title="DELETE route">Delete</button>
-    </div></td>
-  </tr>`;
-}
-
-// ===== WAF PAGE =====
-function renderWAFPage() {
-  const tbody = document.getElementById('waf-tbody');
-  if (!tbody) return;
-
-  if (allRoutes.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-row">No WAF policies configured.</td></tr>`;
-    return;
-  }
-
-  tbody.innerHTML = allRoutes.map(r => {
-    const waf = r.waf || {};
-    const mode = waf.engine_mode || 'Off';
-
-    const wafSelect = `
-      <select class="form-input form-select" style="padding:3px 8px; font-size:11px; width:135px; background:rgba(255,255,255,0.04); font-weight:600;" onchange="quickPatchWAF('${esc(r.id)}', this.value)">
-        <option value="On" ${mode === 'On' ? 'selected' : ''}>🛡 On (Block)</option>
-        <option value="DetectionOnly" ${mode === 'DetectionOnly' ? 'selected' : ''}>👁 Detect Only</option>
-        <option value="Off" ${mode === 'Off' ? 'selected' : ''}>Off</option>
-      </select>
-    `;
-
-    const crs = waf.enable_crs
-      ? '<span class="crs-badge crs-on">Enabled</span>'
-      : '<span class="crs-badge crs-off">Disabled</span>';
-
-    const directives = waf.custom_directives
-      ? `<code style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-code);white-space:pre-wrap;word-break:break-all;">${esc(waf.custom_directives.slice(0, 120))}${waf.custom_directives.length > 120 ? '…' : ''}</code>`
-      : '<span style="color:var(--text-muted)">—</span>';
-
-    const updated = r.updated_at ? new Date(r.updated_at).toLocaleString('en-IN') : '—';
-
-    return `<tr>
-      <td><div class="route-name">${esc(r.name || '—')}</div></td>
-      <td>${wafSelect}</td>
-      <td>${crs}</td>
-      <td style="max-width:280px">${directives}</td>
-      <td style="font-size:11px;color:var(--text-muted)">${updated}</td>
-      <td><div class="tbl-actions">
-        <button class="tbl-btn" onclick="editRoute('${esc(r.id)}')">Edit</button>
-        <button class="tbl-btn danger" onclick="deleteRoute('${esc(r.id)}', '${esc(r.name)}')">Delete</button>
-      </div></td>
-    </tr>`;
-  }).join('');
-}
-
-// ===== UPSTREAMS PAGE =====
-function renderUpstreamsPage() {
-  const container = document.getElementById('upstreams-content');
-  if (!container) return;
-
-  if (allRoutes.length === 0) {
-    container.innerHTML = `<div class="empty-row">No upstream pools configured.</div>`;
-    return;
-  }
-
-  container.innerHTML = allRoutes.map(r => {
-    const pool = r.pool || {};
-    const targets = pool.targets || r.targets || [];
-    const policy = pool.selection_policy || r.selection_policy || 'round_robin';
-
-    return `<div class="upstream-pool-block">
-      <div class="upstream-pool-header">
-        <div>
-          <div class="upstream-pool-name">${esc(pool.name || r.name || 'Pool')}</div>
-          <div class="upstream-pool-meta">Route: ${esc(r.name || '')} · Policy: ${policy}</div>
-        </div>
-        <div style="display:flex;align-items:center;gap:8px;">
-          ${{
-            round_robin: '<span class="policy-badge policy-rr">Round Robin</span>',
-            least_conn: '<span class="policy-badge policy-lc">Least Connections</span>',
-            ip_hash: '<span class="policy-badge policy-ih">IP Hash</span>',
-          }[policy] || policy}
-          <button class="tbl-btn" onclick="editRoute('${esc(r.id)}')">Edit</button>
-          <button class="tbl-btn danger" onclick="deleteRoute('${esc(r.id)}', '${esc(r.name)}')">Delete Route</button>
-        </div>
-      </div>
-      <div class="upstream-targets-list">
-        ${targets.length === 0
-          ? '<div style="color:var(--text-muted);font-size:12px;padding:4px 0;">No targets configured</div>'
-          : targets.map((t, i) => `
-          <div class="upstream-target-row">
-            <div>
-              <span style="font-size:10px;color:var(--text-muted);margin-right:6px;">T${i + 1}</span>
-              <span class="target-dial">${esc(t.dial || '—')}</span>
-            </div>
-            <span class="target-weight">Weight: ${t.weight ?? 100}</span>
-          </div>`).join('')}
-      </div>
-    </div>`;
-  }).join('');
-}
-
-// ===== DELETE ROUTE =====
-async function deleteRoute(id, name) {
-  if (!id || id === 'undefined') { toast('error', 'Invalid route ID'); return; }
-  if (!confirm(`Delete route "${name}"? This will trigger an atomic Caddy reload.`)) return;
-
-  try {
-    const res = await apiFetch('/api/v1/routes/' + id, { method: 'DELETE' });
-    if (res.ok) {
-      toast('success', `Route "${name}" deleted. Pods pick it up within a few seconds.`);
-      loadRoutes();
-    } else {
-      const err = await res.json().catch(() => ({}));
-      toast('error', `Delete failed: ${err.message || res.status}`);
-    }
-  } catch (e) {
-    toast('error', 'Delete failed: ' + e.message);
-  }
-}
-
-// ===== POD STATUS =====
-// Caddy pods pull their config every few seconds; this shows how far a change has rolled out.
-async function checkPods() {
-  const btn = document.getElementById('sync-btn');
-  if (btn) btn.classList.add('syncing');
-
-  try {
-    const res = await apiFetch('/api/v1/dataplane/pods');
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      toast('error', `Pod status failed: ${err.message || res.status}`);
-      return;
-    }
-    const data = (await res.json()).data;
-    if (data.total === 0) {
-      toast('info', `Rev ${data.current_revision} published · no pods have checked in yet`);
-      return;
-    }
-    const stale = data.pods.filter(p => p.state === 'stale').map(p => p.name);
-    const summary = `Rev ${data.current_revision} · ${data.updated}/${data.total} pods updated`;
-    if (stale.length > 0) {
-      toast('error', `${summary} · stale: ${stale.join(', ')}`);
-    } else {
-      toast(data.updated === data.total ? 'success' : 'info', summary);
-    }
-  } catch (e) {
-    toast('error', 'Pod status failed: ' + e.message);
-  } finally {
-    if (btn) btn.classList.remove('syncing');
-  }
-}
-
-// ===== QUICK PATCH WAF =====
-async function quickPatchWAF(id, mode) {
-  try {
-    toast('info', `Sending PATCH: WAF mode -> ${mode}...`);
-    const res = await apiFetch('/api/v1/routes/' + encodeURIComponent(id), {
-      method: 'PATCH',
-      body: JSON.stringify({ waf: { engine_mode: mode } }),
-    });
-    if (res.ok) {
-      toast('success', `WAF set to ${mode}. Pods pick it up within a few seconds ✓`);
-      loadRoutes();
-    } else {
-      const err = await res.json().catch(() => ({}));
-      toast('error', `PATCH failed: ${err.message || res.status}`);
-      loadRoutes(); // revert UI on failure
-    }
-  } catch (e) {
-    toast('error', 'PATCH request failed: ' + e.message);
-    loadRoutes();
-  }
-}
-
-// ===== VIEW ROUTE DETAILS (GET) =====
-async function viewRouteDetails(id) {
-  const overlay = document.getElementById('view-modal-overlay');
-  const jsonPre = document.getElementById('view-modal-json');
-  const title = document.getElementById('view-modal-title');
-  const editBtn = document.getElementById('view-modal-edit-btn');
-
-  if (overlay) overlay.classList.add('open');
-  document.body.style.overflow = 'hidden';
-  if (jsonPre) jsonPre.textContent = 'Loading route details via GET /api/v1/routes/' + id + '...';
-
-  try {
-    const res = await apiFetch('/api/v1/routes/' + encodeURIComponent(id));
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = (await res.json()).data;
-    if (title) title.textContent = 'Route: ' + (data.name || id);
-    if (jsonPre) jsonPre.textContent = JSON.stringify(data, null, 2);
-    if (editBtn) {
-      editBtn.onclick = () => {
-        closeViewModal();
-        editRoute(id);
-      };
-    }
-  } catch (e) {
-    if (jsonPre) jsonPre.textContent = 'Failed to load route: ' + e.message;
-    toast('error', 'GET route failed: ' + e.message);
-  }
-}
-
-function closeViewModal(e) {
-  if (!e || e.target === document.getElementById('view-modal-overlay') || e.type === 'click') {
-    const overlay = document.getElementById('view-modal-overlay');
-    if (overlay) overlay.classList.remove('open');
-    document.body.style.overflow = '';
-  }
-}
-
-// ===== CADDY PREVIEW =====
-async function loadCaddyPreview() {
-  const pre = document.getElementById('caddy-preview-json');
-  if (!pre) return;
-  pre.textContent = 'Loading...';
-
-  try {
-    const res = await apiFetch('/api/v1/routes/preview');
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const json = (await res.json()).data;
-    pre.textContent = JSON.stringify(json, null, 2);
-    toast('info', 'Caddy config loaded');
-  } catch (e) {
-    pre.textContent = `Error: ${e.message}\n\nMake sure the LB Control Plane server is running and accessible at:\n${API_BASE}`;
-    toast('error', 'Preview load failed: ' + e.message);
-  }
-}
-
-function copyPreviewJson() {
-  const pre = document.getElementById('caddy-preview-json');
-  if (!pre) return;
-  navigator.clipboard.writeText(pre.textContent)
-    .then(() => toast('success', 'JSON copied to clipboard'))
-    .catch(() => toast('error', 'Copy failed'));
-}
-
-// ===== HEALTH CHECKS =====
-async function pollHealth() {
-  try {
-    const res = await apiFetch('/healthz');
-    setHealthIndicator(res.ok ? 'healthy' : 'unhealthy', res.ok ? 'Healthy' : 'Degraded');
-    const data = res.ok ? (await res.json().catch(() => ({}))).data || {} : {};
-    setEl('stat-health-val', res.ok ? 'UP' : 'DOWN');
-    setEl('stat-health-sub', data.timestamp ? 'As of ' + new Date(data.timestamp).toLocaleTimeString() : res.ok ? 'Control plane is alive' : 'Control plane unreachable');
-  } catch {
-    setHealthIndicator('unhealthy', 'Unreachable');
-    setEl('stat-health-val', 'ERR');
-    setEl('stat-health-sub', 'Cannot reach server');
-  }
-}
-
-function setHealthIndicator(state, text) {
-  const dot = document.getElementById('health-dot');
-  const statusText = document.getElementById('health-status-text');
-  if (dot) { dot.className = 'health-dot ' + state; }
-  if (statusText) statusText.textContent = text;
-}
-
-async function checkLiveness() {
-  setCardLoading('liveness', 'Checking...');
-  try {
-    const res = await apiFetch('/healthz');
-    const data = res.ok ? (await res.json().catch(() => ({}))).data || {} : {};
-    setHealthCard('liveness', res.ok, data.status || (res.ok ? 'UP' : 'DOWN'), data.timestamp ? 'Checked at ' + new Date(data.timestamp).toLocaleTimeString() : 'HTTP ' + res.status);
-  } catch (e) {
-    setHealthCard('liveness', false, 'ERR', e.message);
-  }
-}
-
-async function checkReadiness() {
-  setCardLoading('readiness', 'Checking...');
-  try {
-    const res = await apiFetch('/readyz');
-    const data = res.ok ? (await res.json().catch(() => ({}))).data || {} : {};
-    setHealthCard('readiness', res.ok, data.status || (res.ok ? 'READY' : 'NOT READY'), data.uptime ? 'Uptime: ' + data.uptime : 'HTTP ' + res.status);
-  } catch (e) {
-    setHealthCard('readiness', false, 'ERR', e.message);
-  }
-}
-
-async function checkMetrics() {
-  setCardLoading('metrics', 'Checking...');
-  try {
-    const res = await apiFetch('/metrics');
-    const text = await res.text();
-    setHealthCard('metrics', res.ok, res.ok ? 'OK' : 'ERR', res.ok ? 'Prometheus metrics available' : 'HTTP ' + res.status);
-    const pre = document.getElementById('metrics-output');
-    if (pre) pre.textContent = text || '(empty response)';
-  } catch (e) {
-    setHealthCard('metrics', false, 'ERR', e.message);
-  }
-}
-
-function setCardLoading(id, msg) {
-  const s = document.getElementById(id + '-status');
-  const d = document.getElementById(id + '-detail');
-  if (s) { s.textContent = '...'; s.className = 'health-card-status'; }
-  if (d) d.textContent = msg;
-}
-
-function setHealthCard(id, ok, status, detail) {
-  const s = document.getElementById(id + '-status');
-  const d = document.getElementById(id + '-detail');
-  if (s) { s.textContent = status; s.className = 'health-card-status ' + (ok ? 'ok' : 'err'); }
-  if (d) d.textContent = detail;
-}
-
-// ===== CREATE / EDIT ROUTE MODAL =====
-function openCreateRouteModal() {
-  document.getElementById('r-edit-id').value = '';
-  document.getElementById('modal-title').textContent = 'Deploy New Route';
-  document.getElementById('submit-route-text').textContent = 'Deploy Route';
-  document.getElementById('create-route-form').reset();
-  document.getElementById('targets-list').innerHTML = '';
-  targetCounter = 0;
-  addTarget();
-  document.getElementById('modal-overlay').classList.add('open');
-  document.body.style.overflow = 'hidden';
-}
-
-function editRoute(id) {
-  const r = allRoutes.find(x => x.id === id);
-  if (!r) { toast('error', 'Route not found'); return; }
-
-  document.getElementById('r-edit-id').value = r.id;
-  document.getElementById('modal-title').textContent = 'Edit Route: ' + (r.name || r.id);
-  document.getElementById('submit-route-text').textContent = 'Save Changes';
-
-  document.getElementById('r-name').value = r.name || '';
-  document.getElementById('r-domains').value = (r.domains || []).join(', ');
-  document.getElementById('r-ports').value = (r.listen_ports || []).join(', ');
-  document.getElementById('r-policy').value = r.pool?.selection_policy || 'round_robin';
-  document.getElementById('r-waf-mode').value = r.waf?.engine_mode || 'On';
-  document.getElementById('r-crs').checked = r.waf?.enable_crs !== false;
-  document.getElementById('r-directives').value = r.waf?.custom_directives || '';
-
-  // Populate targets
-  const list = document.getElementById('targets-list');
-  list.innerHTML = '';
-  targetCounter = 0;
-  const targets = r.pool?.targets || [];
-  if (targets.length === 0) {
-    addTarget();
-  } else {
-    targets.forEach(t => {
-      const idx = targetCounter++;
-      const row = document.createElement('div');
-      row.className = 'target-form-row';
-      row.id = 'target-row-' + idx;
-      row.innerHTML = `
-        <input type="text" class="form-input target-dial-input" placeholder="10.0.0.15:8080" value="${esc(t.dial || '')}" required />
-        <input type="number" class="form-input" style="width:90px" placeholder="Weight" value="${t.weight || 100}" min="1" max="1000" />
-        <button type="button" class="target-remove-btn" onclick="removeTarget(${idx})" title="Remove target">✕</button>
-      `;
-      list.appendChild(row);
-    });
-  }
-
-  document.getElementById('modal-overlay').classList.add('open');
-  document.body.style.overflow = 'hidden';
-}
-
-function closeCreateRouteModal() {
-  document.getElementById('modal-overlay').classList.remove('open');
-  document.body.style.overflow = '';
-}
-
-function closeModal(e) {
-  if (e.target === document.getElementById('modal-overlay')) closeCreateRouteModal();
-}
-
-// ===== TARGETS FORM =====
-function addTarget() {
-  const list = document.getElementById('targets-list');
-  if (!list) return;
-  const idx = targetCounter++;
-  const row = document.createElement('div');
-  row.className = 'target-form-row';
-  row.id = 'target-row-' + idx;
-  row.innerHTML = `
-    <input type="text" class="form-input target-dial-input" placeholder="10.0.0.${15 + idx}:8080" required />
-    <input type="number" class="form-input" style="width:90px" placeholder="Weight" value="100" min="1" max="1000" />
-    <button type="button" class="target-remove-btn" onclick="removeTarget(${idx})" title="Remove target">✕</button>
-  `;
-  list.appendChild(row);
-}
-
-function removeTarget(idx) {
-  const row = document.getElementById('target-row-' + idx);
-  if (row) {
-    const list = document.getElementById('targets-list');
-    if (list && list.children.length <= 1) { toast('error', 'At least one upstream target is required.'); return; }
-    row.remove();
-  }
-}
-
-// ===== SUBMIT ROUTE =====
-async function submitRoute(e) {
-  e.preventDefault();
-
-  const editId = document.getElementById('r-edit-id')?.value;
-  const isEditing = Boolean(editId);
-
-  const btn = document.getElementById('submit-route-btn');
-  const txt = document.getElementById('submit-route-text');
-  btn.disabled = true;
-  txt.textContent = isEditing ? 'Saving...' : 'Deploying...';
-
-  try {
-    const name = document.getElementById('r-name').value.trim();
-    const domainsRaw = document.getElementById('r-domains').value.trim();
-    const portsRaw = document.getElementById('r-ports').value.trim();
-    const policy = document.getElementById('r-policy').value;
-    const wafMode = document.getElementById('r-waf-mode').value;
-    const enableCRS = document.getElementById('r-crs').checked;
-    const directives = document.getElementById('r-directives').value.trim();
-
-    const domains = domainsRaw.split(',').map(s => s.trim()).filter(Boolean);
-    const listenPorts = portsRaw ? portsRaw.split(',').map(s => s.trim()).filter(Boolean) : [':80', ':443'];
-
-    // Collect targets
-    const rows = document.querySelectorAll('.target-form-row');
-    const targets = [];
-    for (const row of rows) {
-      const inputs = row.querySelectorAll('input');
-      const dial = inputs[0]?.value.trim();
-      const weight = parseInt(inputs[1]?.value) || 100;
-      if (dial) targets.push({ dial, weight });
-    }
-
-    if (!name) { toast('error', 'Route name is required'); return; }
-    if (targets.length === 0) { toast('error', 'At least one upstream target is required'); return; }
-
-    const payload = {
-      name,
-      domains,
-      listen_ports: listenPorts,
-      selection_policy: policy,
-      targets,
-      waf: {
-        engine_mode: wafMode,
-        enable_crs: enableCRS,
-        custom_directives: directives || '',
-      },
-    };
-
-    const url = isEditing ? `/api/v1/routes/${encodeURIComponent(editId)}` : '/api/v1/routes';
-    const method = isEditing ? 'PUT' : 'POST';
-
-    const res = await apiFetch(url, {
-      method,
-      body: JSON.stringify(payload),
-    });
-
-    if (res.ok || res.status === 200 || res.status === 201) {
-      toast('success', `Route "${name}" ${isEditing ? 'updated' : 'deployed'}. Pods pick it up within a few seconds ✓`);
-      closeCreateRouteModal();
-      document.getElementById('create-route-form').reset();
-      document.getElementById('targets-list').innerHTML = '';
-      targetCounter = 0;
-      addTarget();
-      loadRoutes();
-    } else {
-      const err = await res.json().catch(() => ({}));
-      const msg = err.message || ('HTTP ' + res.status);
-      toast('error', `${isEditing ? 'Update' : 'Deploy'} failed: ${msg}`);
-      if (err.code === 'CONFIG_REJECTED') showAlert('The config would not load in Caddy, so nothing was changed. Error: ' + msg);
-    }
-  } catch (e) {
-    toast('error', 'Request failed: ' + e.message);
-  } finally {
-    btn.disabled = false;
-    txt.textContent = isEditing ? 'Save Changes' : 'Deploy Route';
-  }
-}
-
-// ===== ALERT BANNER =====
-function showAlert(msg) {
-  const banner = document.getElementById('alert-banner');
-  const msgEl = document.getElementById('alert-message');
-  if (banner && msgEl) {
-    msgEl.textContent = msg;
-    banner.style.display = 'flex';
-  }
-}
-
-// ===== SIDEBAR TOGGLE =====
-document.getElementById('sidebar-toggle')?.addEventListener('click', () => {
-  document.getElementById('sidebar').classList.toggle('collapsed');
-});
-
-// ===== TOAST SYSTEM =====
-function toast(type, message) {
-  const icons = {
-    success: `<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`,
-    error: `<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>`,
-    info: `<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`,
-  };
-
-  const container = document.getElementById('toast-container');
-  const el = document.createElement('div');
-  el.className = 'toast ' + type;
-  el.innerHTML = (icons[type] || '') + `<span>${esc(message)}</span>`;
-  container.appendChild(el);
-
-  setTimeout(() => {
-    el.style.animation = 'toastOut 0.22s ease forwards';
-    setTimeout(() => el.remove(), 220);
-  }, 3800);
-}
-
-// ===== UTILS =====
-function esc(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-}
-
-function setEl(id, val) {
-  const el = document.getElementById(id);
-  if (el) el.textContent = val;
-}

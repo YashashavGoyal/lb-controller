@@ -12,59 +12,72 @@ import (
 
 	"github.com/lb/control-plane/internal/apperror"
 	"github.com/lb/control-plane/internal/http/response"
+	"github.com/lb/control-plane/internal/tenant"
 	"github.com/lb/control-plane/src/modules/routes"
 )
 
-// stubRouteService records the ID it was called with and returns canned results.
+// stubRouteService records the load balancer and ID it was called with and returns canned results.
 type stubRouteService struct {
+	gotLB string
 	gotID string
 }
 
-func (s *stubRouteService) CreateRoute(_ context.Context, req routes.CreateRouteRequest) (*routes.CaddyRoute, error) {
+func (s *stubRouteService) CreateRoute(_ context.Context, lbID string, req routes.CreateRouteRequest) (*routes.CaddyRoute, error) {
+	s.gotLB = lbID
 	if req.Name == "" {
 		return nil, apperror.Validation("invalid input data: route name cannot be empty")
 	}
 	return &routes.CaddyRoute{ID: "route-1", Name: req.Name}, nil
 }
 
-func (s *stubRouteService) UpdateRoute(_ context.Context, id string, _ routes.CreateRouteRequest) (*routes.CaddyRoute, error) {
-	s.gotID = id
+func (s *stubRouteService) UpdateRoute(_ context.Context, lbID, id string, _ routes.CreateRouteRequest) (*routes.CaddyRoute, error) {
+	s.gotLB, s.gotID = lbID, id
 	return &routes.CaddyRoute{ID: id}, nil
 }
 
-func (s *stubRouteService) PatchRoute(_ context.Context, id string, _ routes.PatchRouteRequest) (*routes.CaddyRoute, error) {
-	s.gotID = id
+func (s *stubRouteService) PatchRoute(_ context.Context, lbID, id string, _ routes.PatchRouteRequest) (*routes.CaddyRoute, error) {
+	s.gotLB, s.gotID = lbID, id
 	return &routes.CaddyRoute{ID: id}, nil
 }
 
-func (s *stubRouteService) GetRoute(_ context.Context, id string) (*routes.CaddyRoute, error) {
-	s.gotID = id
+func (s *stubRouteService) GetRoute(_ context.Context, lbID, id string) (*routes.CaddyRoute, error) {
+	s.gotLB, s.gotID = lbID, id
 	if id == "missing" {
 		return nil, routes.ErrRouteNotFound
 	}
 	return &routes.CaddyRoute{ID: id}, nil
 }
 
-func (s *stubRouteService) ListRoutes(context.Context) ([]routes.CaddyRoute, error) {
+func (s *stubRouteService) ListRoutes(_ context.Context, lbID string) ([]routes.CaddyRoute, error) {
+	s.gotLB = lbID
 	return []routes.CaddyRoute{{ID: "a"}, {ID: "b"}}, nil
 }
 
-func (s *stubRouteService) DeleteRoute(_ context.Context, id string) error {
-	s.gotID = id
+func (s *stubRouteService) DeleteRoute(_ context.Context, lbID, id string) error {
+	s.gotLB, s.gotID = lbID, id
 	return nil
 }
 
-func (s *stubRouteService) PreviewCaddyConfig(context.Context) ([]byte, error) {
+func (s *stubRouteService) PreviewCaddyConfig(_ context.Context, lbID string) ([]byte, error) {
+	s.gotLB = lbID
 	return []byte(`{"preview":true}`), nil
 }
 
-func (s *stubRouteService) ListRevisions(context.Context, int) ([]routes.ConfigRevision, error) {
+func (s *stubRouteService) ListRevisions(_ context.Context, lbID string, _ int) ([]routes.ConfigRevision, error) {
+	s.gotLB = lbID
 	return nil, nil
 }
 
+// newRouter mounts the routes under /api/v1/lbs/{lb_id} with a stand-in for the ownership
+// check, which stores the path's load balancer the way lbs.Handler.RequireLB does.
 func newRouter(svc routes.RouteService) http.Handler {
 	r := chi.NewRouter()
-	r.Route("/api/v1", func(r chi.Router) {
+	r.Route("/api/v1/lbs/{lb_id}", func(r chi.Router) {
+		r.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				next.ServeHTTP(w, req.WithContext(tenant.WithLB(req.Context(), chi.URLParam(req, "lb_id"))))
+			})
+		})
 		routes.MountRoutes(r, routes.RouteDeps{Handler: routes.NewHandler(svc)})
 	})
 	return r
@@ -89,15 +102,13 @@ func TestRouteEndpoints(t *testing.T) {
 		{http.MethodPut, "/api/v1/routes/route-2", `{}`, http.StatusOK, "route-2", "Route updated"},
 		{http.MethodPatch, "/api/v1/routes/route-3", `{}`, http.StatusOK, "route-3", "Route updated"},
 		{http.MethodDelete, "/api/v1/routes/route-4", "", http.StatusOK, "route-4", "Route deleted"},
-		{http.MethodGet, "/api/v1/routes/preview", "", http.StatusOK, "", "Config preview fetched"},
+		{http.MethodGet, "/api/v1/preview", "", http.StatusOK, "", "Config preview fetched"},
 		{http.MethodGet, "/api/v1/revisions", "", http.StatusOK, "", "Revisions fetched"},
-		// Legacy aliases
-		{http.MethodGet, "/api/v1/caddy/routes/route-5", "", http.StatusOK, "route-5", "Route fetched"},
-		{http.MethodGet, "/api/v1/caddy/preview", "", http.StatusOK, "", "Config preview fetched"},
 	}
 
 	for _, tc := range cases {
-		svc.gotID = ""
+		tc.path = strings.Replace(tc.path, "/api/v1/", "/api/v1/lbs/lb-7/", 1)
+		svc.gotID, svc.gotLB = "", ""
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -107,6 +118,9 @@ func TestRouteEndpoints(t *testing.T) {
 		}
 		if svc.gotID != tc.wantID {
 			t.Errorf("%s %s: expected id %q, got %q", tc.method, tc.path, tc.wantID, svc.gotID)
+		}
+		if rec.Code != http.StatusBadRequest && svc.gotLB != "lb-7" {
+			t.Errorf("%s %s: expected the service to get load balancer lb-7, got %q", tc.method, tc.path, svc.gotLB)
 		}
 
 		if rec.Code < 400 {
@@ -125,7 +139,7 @@ func TestRouteEndpoints(t *testing.T) {
 
 func TestListRoutes_DataAndMeta(t *testing.T) {
 	rec := httptest.NewRecorder()
-	newRouter(&stubRouteService{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/routes", nil))
+	newRouter(&stubRouteService{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/lbs/lb-1/routes", nil))
 
 	var body struct {
 		Data []routes.CaddyRoute `json:"data"`
@@ -141,7 +155,7 @@ func TestListRoutes_DataAndMeta(t *testing.T) {
 
 func TestPreview_ConfigIsData(t *testing.T) {
 	rec := httptest.NewRecorder()
-	newRouter(&stubRouteService{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/routes/preview", nil))
+	newRouter(&stubRouteService{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/lbs/lb-1/preview", nil))
 
 	var body struct {
 		Data map[string]any `json:"data"`
@@ -158,14 +172,14 @@ func TestSwaggerTypesMatchResponses(t *testing.T) {
 		path string
 		into any
 	}{
-		{"/api/v1/routes", &routes.RouteListResponse{}},
-		{"/api/v1/revisions", &routes.RevisionListResponse{}},
-		{"/api/v1/routes/preview", &routes.PreviewResponse{}},
+		{"/api/v1/lbs/lb-1/routes", &routes.RouteListResponse{}},
+		{"/api/v1/lbs/lb-1/revisions", &routes.RevisionListResponse{}},
+		{"/api/v1/lbs/lb-1/preview", &routes.PreviewResponse{}},
 	}
 	want := map[string]string{
-		"/api/v1/routes":         "Routes fetched",
-		"/api/v1/revisions":      "Revisions fetched",
-		"/api/v1/routes/preview": "Config preview fetched",
+		"/api/v1/lbs/lb-1/routes":    "Routes fetched",
+		"/api/v1/lbs/lb-1/revisions": "Revisions fetched",
+		"/api/v1/lbs/lb-1/preview":   "Config preview fetched",
 	}
 	for _, tc := range cases {
 		rec := httptest.NewRecorder()

@@ -7,33 +7,25 @@ type RouteDeps struct {
 	Handler *Handler
 }
 
-// MountRoutes registers the route and revision endpoints on r (mounted under /api/v1).
+// MountRoutes registers the route, revision and preview endpoints of one load balancer on r.
+// r must be mounted under /lbs/{lb_id} behind the middleware that checks the load balancer
+// belongs to the caller's project.
 func MountRoutes(r chi.Router, d RouteDeps) {
 	if d.Handler == nil {
 		return
 	}
 	h := d.Handler
 
-	r.Route("/routes", crud(h))
-	r.Get("/revisions", h.ListRevisions)
-
-	// Legacy aliases kept for backward compatibility.
-	r.Route("/caddy", func(r chi.Router) {
-		r.Route("/routes", crud(h))
-		r.Get("/preview", h.Preview)
-	})
-}
-
-func crud(h *Handler) func(chi.Router) {
-	return func(r chi.Router) {
+	r.Route("/routes", func(r chi.Router) {
 		r.Get("/", h.ListRoutes)
 		r.Post("/", h.CreateRoute)
-		r.Get("/preview", h.Preview)
 		r.Route("/{id}", func(r chi.Router) {
 			r.Get("/", h.GetRoute)
 			r.Put("/", h.UpdateRoute)
 			r.Patch("/", h.PatchRoute)
 			r.Delete("/", h.DeleteRoute)
 		})
-	}
+	})
+	r.Get("/revisions", h.ListRevisions)
+	r.Get("/preview", h.Preview)
 }

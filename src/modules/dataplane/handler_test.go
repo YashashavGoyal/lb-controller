@@ -10,17 +10,29 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/lb/control-plane/internal/caddy"
+	"github.com/lb/control-plane/internal/tenant"
 	"github.com/lb/control-plane/src/modules/dataplane"
 	"github.com/lb/control-plane/src/modules/routes"
 )
 
 const testToken = "test-dataplane-token"
 
-func newRouter(revs *fakeRevisions) http.Handler {
+func newRouter(revs dataplane.RevisionSource) http.Handler {
 	svc := dataplane.NewService(revs, newFakePods(), pollInterval)
+	deps := dataplane.RouteDeps{Handler: dataplane.NewHandler(svc), Token: testToken}
 	r := chi.NewRouter()
 	r.Route("/api/v1", func(r chi.Router) {
-		dataplane.MountRoutes(r, dataplane.RouteDeps{Handler: dataplane.NewHandler(svc), Token: testToken})
+		dataplane.MountRoutes(r, deps)
+		// Stand-in for the ownership check of lbs.Handler.RequireLB.
+		r.Route("/lbs/{lb_id}", func(r chi.Router) {
+			r.Use(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					next.ServeHTTP(w, req.WithContext(tenant.WithLB(req.Context(), chi.URLParam(req, "lb_id"))))
+				})
+			})
+			dataplane.MountPerLB(r, deps)
+		})
 	})
 	return r
 }
@@ -76,12 +88,34 @@ func TestConfig_NothingPublished(t *testing.T) {
 
 func TestPods_Envelope(t *testing.T) {
 	h := newRouter(&fakeRevisions{rev: &routes.ConfigRevision{RevisionNumber: 3}})
-	rec := get(h, "/api/v1/dataplane/pods", nil) // dashboard endpoint: no token
+	rec := get(h, "/api/v1/lbs/lb-a/pods", nil) // dashboard endpoint: no token
 	var body struct {
 		Success bool              `json:"success"`
 		Data    dataplane.Rollout `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || !body.Success || body.Data.CurrentRevision != 3 {
 		t.Fatalf("unexpected pods response %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestConfig_LBHeaderPicksTheConfig(t *testing.T) {
+	h := newRouter(perLBRevisions{
+		"lb-a":              {LBID: "lb-a", RevisionNumber: 3, CompiledJSON: `{"lb":"a"}`},
+		dataplane.DefaultLB: {LBID: dataplane.DefaultLB, RevisionNumber: 1, CompiledJSON: `{"lb":"default"}`},
+	})
+	auth := "Bearer " + testToken
+
+	rec := get(h, "/api/v1/dataplane/config", map[string]string{"Authorization": auth, caddy.LBIDHeader: "lb-a"})
+	if rec.Body.String() != `{"lb":"a"}` {
+		t.Fatalf("expected lb-a's config, got %d %s", rec.Code, rec.Body.String())
+	}
+	// The VM's bootstrap config sends no X-LB-ID yet: it gets the default load balancer.
+	rec = get(h, "/api/v1/dataplane/config", map[string]string{"Authorization": auth})
+	if rec.Body.String() != `{"lb":"default"}` {
+		t.Fatalf("expected the default config, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = get(h, "/api/v1/dataplane/config", map[string]string{"Authorization": auth, caddy.LBIDHeader: "lb-unknown"})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for an unknown load balancer, got %d", rec.Code)
 	}
 }

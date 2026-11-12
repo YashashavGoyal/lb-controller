@@ -68,6 +68,7 @@ type UpstreamPool struct {
 // CaddyRoute defines an ingress domain, ports, upstream pool, and WAF policy.
 type CaddyRoute struct {
 	ID          string       `json:"id"`
+	LBID        string       `json:"lb_id"`
 	Name        string       `json:"name"`
 	Domains     []string     `json:"domains"`      // e.g. ["api.corp.internal"]
 	ListenPorts []string     `json:"listen_ports"` // e.g. [":80", ":443"]
@@ -84,6 +85,7 @@ const RevisionPublished = "PUBLISHED"
 // ConfigRevision is one validated, numbered config. Pods fetch the newest published one.
 type ConfigRevision struct {
 	ID             string    `json:"id"`
+	LBID           string    `json:"lb_id"`
 	RevisionNumber int64     `json:"revision_number"`
 	Trigger        string    `json:"trigger" enums:"create,update,patch,delete,startup"`
 	CompiledJSON   string    `json:"compiled_json,omitempty"`

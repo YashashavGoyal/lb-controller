@@ -5,6 +5,7 @@ import "time"
 
 // Pod is the last config fetch seen from one Caddy pod, shared by every controller instance.
 type Pod struct {
+	LBID       string // load balancer the pod serves
 	Name       string
 	Revision   int64 // revision the pod reported running
 	RemoteAddr string
@@ -20,6 +21,7 @@ const (
 
 // PodStatus is what the controller knows about one data-plane pod.
 type PodStatus struct {
+	LBID       string    `json:"lb_id"`
 	Name       string    `json:"name"`
 	Revision   int64     `json:"revision"`
 	LastSeen   time.Time `json:"last_seen"`
@@ -27,7 +29,7 @@ type PodStatus struct {
 	State      string    `json:"state" enums:"current,updating,stale"`
 }
 
-// Rollout is how far the newest revision has reached the pods.
+// Rollout is how far a load balancer's newest revision has reached its pods.
 type Rollout struct {
 	CurrentRevision int64       `json:"current_revision"`
 	Pods            []PodStatus `json:"pods"`

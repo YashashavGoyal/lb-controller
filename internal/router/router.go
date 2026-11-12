@@ -14,6 +14,7 @@ import (
 	"github.com/lb/control-plane/internal/handlers/health"
 	"github.com/lb/control-plane/internal/middleware"
 	"github.com/lb/control-plane/src/modules/dataplane"
+	"github.com/lb/control-plane/src/modules/lbs"
 	"github.com/lb/control-plane/src/modules/routes"
 )
 
@@ -25,6 +26,7 @@ type Deps struct {
 
 	HealthHandler    *health.Handler
 	DocsHandler      *docs.Handler
+	LBsHandler       *lbs.Handler // nil also leaves the per-LB route and pod endpoints unregistered
 	RoutesHandler    *routes.Handler
 	DataPlaneHandler *dataplane.Handler
 
@@ -43,8 +45,18 @@ func New(d Deps) http.Handler {
 	docs.MountRoutes(r, d.DocsHandler)
 
 	r.Route("/api/v1", func(r chi.Router) {
-		routes.MountRoutes(r, routes.RouteDeps{Handler: d.RoutesHandler})
-		dataplane.MountRoutes(r, dataplane.RouteDeps{Handler: d.DataPlaneHandler, Token: d.Config.DataPlane.Token})
+		// Tenant API: /lbs?project_id=..&region_id=.., with routes, revisions, preview and
+		// pods of each load balancer under /lbs/{lb_id}.
+		dataPlane := dataplane.RouteDeps{Handler: d.DataPlaneHandler, Token: d.Config.DataPlane.Token}
+		lbs.MountRoutes(r, lbs.RouteDeps{
+			Handler: d.LBsHandler,
+			PerLB: []func(chi.Router){
+				func(r chi.Router) { routes.MountRoutes(r, routes.RouteDeps{Handler: d.RoutesHandler}) },
+				func(r chi.Router) { dataplane.MountPerLB(r, dataPlane) },
+			},
+		})
+		// Pods fetch their config here with the data-plane token.
+		dataplane.MountRoutes(r, dataPlane)
 	})
 
 	mountUI(r, d.UI)

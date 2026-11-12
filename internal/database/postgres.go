@@ -118,17 +118,19 @@ func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context) error) er
 	return tx.Commit(ctx)
 }
 
-// changeLockKey identifies the cluster-wide "one change at a time" advisory lock.
-const changeLockKey int64 = 0x6c62_6374_726c // "lbctrl"
+// changeLockClass is the first key of every "one change at a time" advisory lock; the
+// second is a hash of what is being changed (a load balancer ID).
+const changeLockClass int32 = 0x6c62 // "lb"
 
-// LockChanges takes a transaction-level advisory lock, so every controller instance sharing
-// the database applies changes one at a time. Postgres releases it when the transaction ends,
-// even if the instance dies, and it works through a transaction-mode pooler.
-func (db *DB) LockChanges(ctx context.Context) error {
+// LockChanges takes a transaction-level advisory lock on key, so every controller instance
+// sharing the database applies changes to the same key (one load balancer) one at a time,
+// while changes to different keys run in parallel. Postgres releases it when the transaction
+// ends, even if the instance dies, and it works through a transaction-mode pooler.
+func (db *DB) LockChanges(ctx context.Context, key string) error {
 	tx, ok := ctx.Value(txKey{}).(pgx.Tx)
 	if !ok {
 		return errors.New("LockChanges must be called inside WithTx")
 	}
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, changeLockKey)
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`, changeLockClass, key)
 	return err
 }

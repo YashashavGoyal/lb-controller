@@ -30,7 +30,7 @@ func TestChangeLock(t *testing.T) {
 	defer cancel()
 	db := openTestDB(t, ctx)
 
-	if err := db.LockChanges(ctx); err == nil {
+	if err := db.LockChanges(ctx, "lb-test"); err == nil {
 		t.Fatalf("LockChanges outside a transaction must fail")
 	}
 
@@ -40,7 +40,7 @@ func TestChangeLock(t *testing.T) {
 	firstDone := make(chan time.Time, 1)
 	go func() {
 		_ = db.WithTx(ctx, func(txCtx context.Context) error {
-			if err := db.LockChanges(txCtx); err != nil {
+			if err := db.LockChanges(txCtx, "lb-test"); err != nil {
 				t.Errorf("first lock failed: %v", err)
 			}
 			close(locked)
@@ -52,7 +52,7 @@ func TestChangeLock(t *testing.T) {
 	<-locked
 	var acquired time.Time
 	if err := db.WithTx(ctx, func(txCtx context.Context) error {
-		err := db.LockChanges(txCtx)
+		err := db.LockChanges(txCtx, "lb-test")
 		acquired = time.Now()
 		return err
 	}); err != nil {
