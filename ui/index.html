@@ -3,508 +3,84 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LB Control Plane — Enterprise Load Balancer Dashboard</title>
-  <meta name="description" content="Enterprise Layer 7 Load Balancer and Coraza WAF Control Plane dashboard for orchestrating upstream pools, routes, and real-time WAF policies." />
+  <title>Load Balancer Console</title>
+  <meta name="description" content="Create and monitor L7 load balancers, routes, backends and WAF policies for your OpenStack project." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <!-- Sidebar -->
-  <aside class="sidebar" id="sidebar">
-    <div class="sidebar-header">
-      <div class="logo">
-        <div class="logo-icon">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
-          </svg>
-        </div>
-        <span class="logo-text">LB Control<span class="logo-accent">Plane</span></span>
+  <div class="shell">
+    <!-- Sidebar: one entry per area of work -->
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="#/overview">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        </span>
+        <span class="brand-name">Load Balancers</span>
+      </a>
+
+      <nav class="nav" aria-label="Main">
+        <a class="nav-link" data-nav="overview" href="#/overview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+          <span>Overview</span>
+        </a>
+        <a class="nav-link" data-nav="lbs" href="#/lbs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4M12 11.5l-6 5M12 11.5l6 5"/></svg>
+          <span>Load balancers</span>
+          <span class="nav-count" id="nav-lb-count" hidden></span>
+        </a>
+        <a class="nav-link" data-nav="system" href="#/system">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>System health</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-foot">
+        <span class="status-dot" id="cp-dot" aria-hidden="true"></span>
+        <span class="sidebar-foot-text" id="cp-text">Checking control plane…</span>
       </div>
-      <button class="sidebar-toggle" id="sidebar-toggle" aria-label="Toggle sidebar">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
-        </svg>
-      </button>
-    </div>
+    </aside>
 
-    <div class="sidebar-section-label">OVERVIEW</div>
-    <nav class="sidebar-nav">
-      <a href="#" class="nav-item active" id="nav-dashboard" onclick="navigate('dashboard')">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
-        <span class="nav-label">Dashboard</span>
-      </a>
-      <a href="#" class="nav-item" id="nav-routes" onclick="navigate('routes')">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
-        <span class="nav-label">Routes</span>
-        <span class="nav-badge" id="routes-count-badge">0</span>
-      </a>
-      <a href="#" class="nav-item" id="nav-waf" onclick="navigate('waf')">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        <span class="nav-label">WAF Policies</span>
-      </a>
-      <a href="#" class="nav-item" id="nav-upstreams" onclick="navigate('upstreams')">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
-        <span class="nav-label">Upstreams</span>
-      </a>
-    </nav>
-
-    <div class="sidebar-section-label">SYSTEM</div>
-    <nav class="sidebar-nav">
-      <a href="#" class="nav-item" id="nav-preview" onclick="navigate('preview')">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-        <span class="nav-label">Config Preview</span>
-      </a>
-      <a href="#" class="nav-item" id="nav-health" onclick="navigate('health')">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-        <span class="nav-label">Health & Metrics</span>
-      </a>
-    </nav>
-
-    <div class="sidebar-footer">
-      <div class="health-indicator" id="health-indicator">
-        <div class="health-dot pulsing" id="health-dot"></div>
-        <div class="health-info">
-          <span class="health-label">Control Plane</span>
-          <span class="health-status" id="health-status-text">Checking...</span>
-        </div>
-      </div>
-      <div class="server-url" id="server-url-display">localhost:8080</div>
-    </div>
-  </aside>
-
-  <!-- Main Content -->
-  <div class="main-wrapper">
-    <!-- Top Bar -->
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="page-title-group">
-          <h1 class="page-title" id="page-title">Dashboard</h1>
-          <span class="page-subtitle" id="page-subtitle">Enterprise L7 Load Balancer & Coraza WAF</span>
-        </div>
-      </div>
-      <div class="topbar-right">
-        <button class="sync-btn" id="sync-btn" onclick="checkPods()" title="Show which config revision each Caddy pod runs">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-          Pod Status
+    <div class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" type="button" aria-label="Open menu" onclick="toggleSidebar()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
         </button>
-        <div class="topbar-timestamp" id="topbar-timestamp"></div>
-      </div>
-    </header>
+        <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+        <button class="scope-chip" type="button" id="scope-chip" onclick="openScopeDialog()" title="Change project or region">
+          <span class="scope-chip-label">Project</span>
+          <span class="scope-chip-value" id="scope-chip-value">Not set</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+      </header>
 
-    <!-- Alert Banner -->
-    <div class="alert-banner" id="alert-banner" style="display:none;">
-      <div class="alert-content">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-        <span id="alert-message">Message</span>
-      </div>
-      <button class="alert-close" onclick="document.getElementById('alert-banner').style.display='none'">✕</button>
-    </div>
-
-    <!-- Main Scroll Area -->
-    <main class="main-content" id="main-content">
-
-      <!-- ============ DASHBOARD PAGE ============ -->
-      <section class="page active" id="page-dashboard">
-        <!-- Stats Row -->
-        <div class="stats-grid">
-          <div class="stat-card" id="stat-routes">
-            <div class="stat-header">
-              <span class="stat-label">ACTIVE ROUTES</span>
-              <div class="stat-icon routes-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
-              </div>
-            </div>
-            <div class="stat-value" id="stat-routes-val">—</div>
-            <div class="stat-sub" id="stat-routes-sub">Loading...</div>
-          </div>
-          <div class="stat-card" id="stat-upstreams">
-            <div class="stat-header">
-              <span class="stat-label">UPSTREAM TARGETS</span>
-              <div class="stat-icon upstreams-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
-              </div>
-            </div>
-            <div class="stat-value" id="stat-upstreams-val">—</div>
-            <div class="stat-sub" id="stat-upstreams-sub">Loading...</div>
-          </div>
-          <div class="stat-card" id="stat-waf">
-            <div class="stat-header">
-              <span class="stat-label">WAF POLICIES</span>
-              <div class="stat-icon waf-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-              </div>
-            </div>
-            <div class="stat-value" id="stat-waf-val">—</div>
-            <div class="stat-sub" id="stat-waf-sub">Loading...</div>
-          </div>
-          <div class="stat-card" id="stat-health">
-            <div class="stat-header">
-              <span class="stat-label">SYSTEM HEALTH</span>
-              <div class="stat-icon health-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-              </div>
-            </div>
-            <div class="stat-value" id="stat-health-val">—</div>
-            <div class="stat-sub" id="stat-health-sub">Loading...</div>
-          </div>
-        </div>
-
-        <!-- Welcome + Quick Actions row -->
-        <div class="dashboard-row">
-          <div class="welcome-card">
-            <div class="welcome-top">
-              <div>
-                <div class="welcome-badge">ENTERPRISE GRADE</div>
-                <h2 class="welcome-title">Enterprise L7 Load Balancer<br>& Coraza WAF Control Plane</h2>
-                <p class="welcome-desc">Orchestrate Layer 7 routing, upstream pools, and real-time OWASP WAF policies on your Caddy + Rocky Linux 10 infrastructure with atomic 0-downtime reloads.</p>
-              </div>
-              <div class="welcome-badges-col">
-                <div class="feature-pill">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                  Atomic Reloads
-                </div>
-                <div class="feature-pill">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                  OWASP CRS
-                </div>
-                <div class="feature-pill">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                  Transactional Rollback
-                </div>
-                <div class="feature-pill">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                  Neon PostgreSQL
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="quick-actions-card">
-            <div class="card-header-row">
-              <span class="card-title">Quick Actions</span>
-            </div>
-            <div class="quick-actions-list">
-              <button class="qa-btn primary" onclick="openCreateRouteModal()">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                Deploy New Route
-              </button>
-              <button class="qa-btn" onclick="checkPods()">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-                Check Pod Status
-              </button>
-              <button class="qa-btn" onclick="navigate('preview')">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-                Preview Caddy Config
-              </button>
-              <button class="qa-btn" onclick="navigate('health')">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-                Health & Readiness
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Routes Table Preview -->
-        <div class="card">
-          <div class="card-header-row">
-            <span class="card-title">Recent Routes</span>
-            <button class="view-all-btn" onclick="navigate('routes')">View All →</button>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table" id="dashboard-routes-table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Domains</th>
-                  <th>Policy</th>
-                  <th>Targets</th>
-                  <th>WAF</th>
-                  <th>Status</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="dashboard-routes-tbody">
-                <tr><td colspan="7" class="empty-row"><div class="spinner"></div> Loading routes...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============ ROUTES PAGE ============ -->
-      <section class="page" id="page-routes">
-        <div class="page-actions-bar">
-          <div class="search-wrap">
-            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input type="text" id="routes-search" class="search-input" placeholder="Search routes, domains..." oninput="filterRoutes()" />
-          </div>
-          <button class="btn-primary" onclick="openCreateRouteModal()">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            Deploy Route
-          </button>
-        </div>
-        <div class="card">
-          <div class="table-wrap">
-            <table class="data-table" id="routes-table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Domains</th>
-                  <th>Listen Ports</th>
-                  <th>LB Policy</th>
-                  <th>Targets</th>
-                  <th>WAF Mode</th>
-                  <th>CRS</th>
-                  <th>Status</th>
-                  <th>Created</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="routes-tbody">
-                <tr><td colspan="10" class="empty-row"><div class="spinner"></div> Loading...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============ WAF PAGE ============ -->
-      <section class="page" id="page-waf">
-        <div class="card">
-          <div class="card-header-row">
-            <span class="card-title">WAF Policies</span>
-            <span class="card-desc">Coraza WAF per-route engine modes and OWASP CRS configuration</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Route</th>
-                  <th>Engine Mode</th>
-                  <th>OWASP CRS</th>
-                  <th>Custom Directives</th>
-                  <th>Updated</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="waf-tbody">
-                <tr><td colspan="6" class="empty-row"><div class="spinner"></div> Loading...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============ UPSTREAMS PAGE ============ -->
-      <section class="page" id="page-upstreams">
-        <div class="card">
-          <div class="card-header-row">
-            <span class="card-title">Upstream Pools & Targets</span>
-          </div>
-          <div id="upstreams-content">
-            <div class="empty-row"><div class="spinner"></div> Loading...</div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============ CONFIG PREVIEW PAGE ============ -->
-      <section class="page" id="page-preview">
-        <div class="card">
-          <div class="card-header-row">
-            <div>
-              <span class="card-title">Compiled Caddy JSON Configuration</span>
-              <p class="card-desc" style="margin: 4px 0 0 0;">This is the exact config the Caddy pods pull from <code class="inline-code">/api/v1/dataplane/config</code>.</p>
-            </div>
-            <div class="card-actions">
-              <button class="btn-ghost" onclick="loadCaddyPreview()">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-                Refresh
-              </button>
-              <button class="btn-ghost" onclick="copyPreviewJson()">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                Copy JSON
-              </button>
-            </div>
-          </div>
-          <div class="json-viewer-wrap" style="margin-top: 14px;">
-            <pre class="json-viewer" id="caddy-preview-json">Click "Refresh" to load the compiled Caddy configuration.</pre>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============ HEALTH PAGE ============ -->
-      <section class="page" id="page-health">
-        <div class="health-grid">
-          <div class="card health-card" id="liveness-card">
-            <div class="health-card-icon liveness">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-            </div>
-            <div class="health-card-title">Liveness Probe</div>
-            <div class="health-card-endpoint"><code>/healthz</code></div>
-            <div class="health-card-status" id="liveness-status">—</div>
-            <div class="health-card-detail" id="liveness-detail">Not checked</div>
-            <button class="btn-ghost" onclick="checkLiveness()">Check Now</button>
-          </div>
-          <div class="card health-card" id="readiness-card">
-            <div class="health-card-icon readiness">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-            </div>
-            <div class="health-card-title">Readiness Probe</div>
-            <div class="health-card-endpoint"><code>/readyz</code></div>
-            <div class="health-card-status" id="readiness-status">—</div>
-            <div class="health-card-detail" id="readiness-detail">Not checked</div>
-            <button class="btn-ghost" onclick="checkReadiness()">Check Now</button>
-          </div>
-          <div class="card health-card" id="metrics-card">
-            <div class="health-card-icon metrics">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-            </div>
-            <div class="health-card-title">Prometheus Metrics</div>
-            <div class="health-card-endpoint"><code>/metrics</code></div>
-            <div class="health-card-status" id="metrics-status">—</div>
-            <div class="health-card-detail" id="metrics-detail">Not checked</div>
-            <button class="btn-ghost" onclick="checkMetrics()">Check Now</button>
-          </div>
-        </div>
-        <div class="card" style="margin-top: 20px;">
-          <div class="card-header-row">
-            <span class="card-title">Prometheus Metrics Raw Output</span>
-          </div>
-          <div class="json-viewer-wrap">
-            <pre class="json-viewer" id="metrics-output" style="font-size: 11px; max-height: 400px;">Click "Check Now" on the Metrics card above to load metrics.</pre>
-          </div>
-        </div>
-      </section>
-
-    </main>
-  </div>
-
-  <!-- ============ CREATE / EDIT ROUTE MODAL (POST / PUT) ============ -->
-  <div class="modal-overlay" id="modal-overlay" onclick="closeModal(event)">
-    <div class="modal" id="create-modal">
-      <div class="modal-header">
-        <div>
-          <h2 class="modal-title" id="modal-title">Deploy New Route</h2>
-          <p class="modal-subtitle">Configure routing, upstream pool, and Coraza WAF policy</p>
-        </div>
-        <button class="modal-close" onclick="closeCreateRouteModal()">✕</button>
-      </div>
-
-      <div class="modal-body">
-        <form id="create-route-form" onsubmit="submitRoute(event)">
-          <input type="hidden" id="r-edit-id" value="" />
-          <div class="form-section">
-            <div class="form-section-title">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/></svg>
-              Route Configuration
-            </div>
-            <div class="form-grid-2">
-              <div class="form-group">
-                <label class="form-label" for="r-name">Route Name <span class="required">*</span></label>
-                <input type="text" id="r-name" class="form-input" placeholder="e.g. customer-portal-api" required />
-              </div>
-              <div class="form-group">
-                <label class="form-label" for="r-policy">Load Balancing Policy</label>
-                <select id="r-policy" class="form-input form-select">
-                  <option value="round_robin">Round Robin</option>
-                  <option value="weighted_round_robin">Weighted Round Robin</option>
-                  <option value="least_conn">Least Connections</option>
-                  <option value="ip_hash">IP Hash</option>
-                </select>
-              </div>
-            </div>
-            <div class="form-group">
-              <label class="form-label" for="r-domains">Domains <span class="form-hint">(optional — leave empty for direct VM/Host IP access)</span></label>
-              <input type="text" id="r-domains" class="form-input" placeholder="e.g. api.example.com (or leave empty for direct IP)" />
-              <div class="form-subhint">💡 Leaving this blank creates a default catch-all route accessible directly via the server's IP address.</div>
-            </div>
-            <div class="form-group">
-              <label class="form-label" for="r-ports">Listen Ports <span class="form-hint">(comma-separated, default :80,:443)</span></label>
-              <input type="text" id="r-ports" class="form-input" placeholder=":80, :443" />
-            </div>
-          </div>
-
-          <div class="form-section">
-            <div class="form-section-title">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
-              Upstream Targets <span class="required">*</span>
-            </div>
-            <div id="targets-list">
-              <!-- targets injected by JS -->
-            </div>
-            <button type="button" class="add-target-btn" onclick="addTarget()">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              Add Upstream Target
-            </button>
-          </div>
-
-          <div class="form-section">
-            <div class="form-section-title waf-title">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-              Coraza WAF Policy
-            </div>
-            <div class="form-grid-2">
-              <div class="form-group">
-                <label class="form-label" for="r-waf-mode">Engine Mode</label>
-                <select id="r-waf-mode" class="form-input form-select">
-                  <option value="On">On (Block Mode)</option>
-                  <option value="DetectionOnly">Detection Only</option>
-                  <option value="Off">Off</option>
-                </select>
-              </div>
-              <div class="form-group" style="display:flex; align-items: center; gap: 12px; padding-top: 28px;">
-                <label class="toggle-label">
-                  <input type="checkbox" id="r-crs" class="toggle-input" checked />
-                  <span class="toggle-track"></span>
-                  <span class="toggle-text">Enable OWASP CRS</span>
-                </label>
-              </div>
-            </div>
-            <div class="form-group">
-              <label class="form-label" for="r-directives">Custom SecLang Directives <span class="form-hint">(optional)</span></label>
-              <textarea id="r-directives" class="form-input form-textarea" rows="4" placeholder='SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"'></textarea>
-            </div>
-          </div>
-
-          <div class="modal-footer">
-            <button type="button" class="btn-ghost" onclick="closeCreateRouteModal()">Cancel</button>
-            <button type="submit" class="btn-primary" id="submit-route-btn">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-              <span id="submit-route-text">Deploy Route</span>
-            </button>
-          </div>
-        </form>
-      </div>
+      <main class="view" id="view" tabindex="-1"></main>
     </div>
   </div>
 
-  <!-- ============ VIEW ROUTE DETAILS MODAL (GET) ============ -->
-  <div class="modal-overlay" id="view-modal-overlay" onclick="closeViewModal(event)">
-    <div class="modal" id="view-modal" style="max-width: 620px;">
-      <div class="modal-header">
-        <div>
-          <h2 class="modal-title" id="view-modal-title">Route Details</h2>
-          <p class="modal-subtitle">Fetched via GET /api/v1/routes/{id}</p>
-        </div>
-        <button class="modal-close" onclick="closeViewModal()">✕</button>
+  <!-- Project / region picker -->
+  <dialog class="dialog" id="scope-dialog">
+    <form method="dialog" class="dialog-body" onsubmit="saveScope(event)">
+      <h2 class="dialog-title">Project and region</h2>
+      <p class="muted">Every load balancer belongs to one OpenStack project in one region. The platform will fill these in for you later.</p>
+      <label class="field">
+        <span class="field-label">Project ID</span>
+        <input class="input mono" id="scope-project" required pattern="[A-Za-z0-9_\-]{1,64}" placeholder="b64d5292e97c4ad8b59b11b5943e64c7" autocomplete="off" />
+      </label>
+      <label class="field">
+        <span class="field-label">Region ID</span>
+        <input class="input mono" id="scope-region" required pattern="[A-Za-z0-9_\-]{1,64}" placeholder="1" autocomplete="off" />
+      </label>
+      <div class="dialog-actions">
+        <button class="btn" type="button" onclick="closeScopeDialog()">Cancel</button>
+        <button class="btn btn-primary" type="submit">Use this project</button>
       </div>
-      <div class="modal-body">
-        <div class="json-viewer-wrap">
-          <pre class="json-viewer" id="view-modal-json" style="max-height: 400px;">Loading...</pre>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn-ghost" onclick="closeViewModal()">Close</button>
-        <button type="button" class="btn-primary" id="view-modal-edit-btn">Edit Route</button>
-      </div>
-    </div>
-  </div>
+    </form>
+  </dialog>
 
-  <!-- ============ TOAST ============ -->
-  <div id="toast-container" class="toast-container"></div>
-
+  <div class="toasts" id="toasts" aria-live="polite"></div>
   <script src="app.js"></script>
 </body>
 </html>
