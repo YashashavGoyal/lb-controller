@@ -51,12 +51,12 @@ func TestConfig_RequiresToken(t *testing.T) {
 	h := newRouter(&fakeRevisions{rev: &routes.ConfigRevision{RevisionNumber: 7, CompiledJSON: `{"apps":{}}`}})
 
 	for _, hdr := range []map[string]string{nil, {"Authorization": "Bearer wrong"}} {
-		if rec := get(h, "/api/v1/dataplane/config", hdr); rec.Code != http.StatusUnauthorized {
+		if rec := get(h, caddy.ConfigPath, hdr); rec.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 with %v, got %d", hdr, rec.Code)
 		}
 	}
 
-	rec := get(h, "/api/v1/dataplane/config", map[string]string{"Authorization": "Bearer " + testToken})
+	rec := get(h, caddy.ConfigPath, map[string]string{"Authorization": "Bearer " + testToken})
 	if rec.Code != http.StatusOK || rec.Header().Get("X-Config-Revision") != "7" {
 		t.Fatalf("expected config revision 7, got %d %q", rec.Code, rec.Header().Get("X-Config-Revision"))
 	}
@@ -68,7 +68,7 @@ func TestConfig_RequiresToken(t *testing.T) {
 
 func TestConfig_Gzip(t *testing.T) {
 	h := newRouter(&fakeRevisions{rev: &routes.ConfigRevision{RevisionNumber: 1, CompiledJSON: `{"apps":{}}`}})
-	rec := get(h, "/api/v1/dataplane/config", map[string]string{"Authorization": "Bearer " + testToken, "Accept-Encoding": "gzip"})
+	rec := get(h, caddy.ConfigPath, map[string]string{"Authorization": "Bearer " + testToken, "Accept-Encoding": "gzip"})
 	gz, err := gzip.NewReader(rec.Body)
 	if err != nil {
 		t.Fatalf("expected a gzip body: %v", err)
@@ -80,7 +80,7 @@ func TestConfig_Gzip(t *testing.T) {
 
 func TestConfig_NothingPublished(t *testing.T) {
 	h := newRouter(&fakeRevisions{})
-	rec := get(h, "/api/v1/dataplane/config", map[string]string{"Authorization": "Bearer " + testToken})
+	rec := get(h, caddy.ConfigPath, map[string]string{"Authorization": "Bearer " + testToken})
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 so Caddy keeps its config and retries, got %d", rec.Code)
 	}
@@ -105,16 +105,16 @@ func TestConfig_LBHeaderPicksTheConfig(t *testing.T) {
 	})
 	auth := "Bearer " + testToken
 
-	rec := get(h, "/api/v1/dataplane/config", map[string]string{"Authorization": auth, caddy.LBIDHeader: "lb-a"})
+	rec := get(h, caddy.ConfigPath, map[string]string{"Authorization": auth, caddy.LBIDHeader: "lb-a"})
 	if rec.Body.String() != `{"lb":"a"}` {
 		t.Fatalf("expected lb-a's config, got %d %s", rec.Code, rec.Body.String())
 	}
 	// The VM's bootstrap config sends no X-LB-ID yet: it gets the default load balancer.
-	rec = get(h, "/api/v1/dataplane/config", map[string]string{"Authorization": auth})
+	rec = get(h, caddy.ConfigPath, map[string]string{"Authorization": auth})
 	if rec.Body.String() != `{"lb":"default"}` {
 		t.Fatalf("expected the default config, got %d %s", rec.Code, rec.Body.String())
 	}
-	rec = get(h, "/api/v1/dataplane/config", map[string]string{"Authorization": auth, caddy.LBIDHeader: "lb-unknown"})
+	rec = get(h, caddy.ConfigPath, map[string]string{"Authorization": auth, caddy.LBIDHeader: "lb-unknown"})
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 for an unknown load balancer, got %d", rec.Code)
 	}

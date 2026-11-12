@@ -26,7 +26,7 @@ var (
 // the lb-node snapshot and starts lb-node, which deploys the Caddy pods for lbID.
 func UserDataFunc(p NodeParams) (func(lbID string) ([]byte, error), error) {
 	if !validControllerURL.MatchString(p.ControllerURL) {
-		return nil, fmt.Errorf("controller URL for VMs must look like http://<host>:<port> with no path (got %q); set LB_NODE_CONTROLLER_URL", p.ControllerURL)
+		return nil, fmt.Errorf("controller URL for VMs must look like http://<host>:<port> with no path (got %q); set CONTROLLER_URL", p.ControllerURL)
 	}
 	if !validToken.MatchString(p.Token) {
 		return nil, fmt.Errorf("DATAPLANE_TOKEN must be 16-512 characters of A-Z a-z 0-9 . _ ~ + / = - (lb-node rejects anything else), e.g. openssl rand -hex 32")

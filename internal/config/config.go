@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -34,9 +35,11 @@ type StorageConfig struct {
 
 // DataPlaneConfig controls how Caddy pods fetch their config from the controller.
 type DataPlaneConfig struct {
-	ConfigURL    string        // URL the pods call, written into every config
-	Token        string        // shared secret the pods send; required
-	PollInterval time.Duration // how often each pod asks for a new config
+	// ControllerURL is how the LB VMs and their pods reach this controller: http(s)://host:port,
+	// no path. The VM gets it at boot; the pods poll ControllerURL + caddy.ConfigPath.
+	ControllerURL string
+	Token         string        // shared secret the pods send; required
+	PollInterval  time.Duration // how often each pod asks for a new config
 }
 
 // CloudConfig selects where load balancer VMs are created.
@@ -44,9 +47,6 @@ type CloudConfig struct {
 	// Provider is "fake" (in memory, the default) or "openstack" (gophercloud).
 	Provider      string
 	FakeBootDelay time.Duration
-	// NodeControllerURL is how a new VM reaches this controller: http(s)://host:port, no path.
-	// Default: DATAPLANE_CONFIG_URL without its path.
-	NodeControllerURL string
 
 	// OpenStack. Credentials come from clouds.yaml: OS_CLOUD names the entry, and
 	// OS_CLIENT_CONFIG_FILE may point at the file. OS_PASSWORD fills in a missing password.
@@ -75,14 +75,13 @@ func Load() (*Config, error) {
 			DatabaseURL: getEnv("DATABASE_URL", ""),
 		},
 		DataPlane: DataPlaneConfig{
-			ConfigURL:    getEnv("DATAPLANE_CONFIG_URL", "http://lb-controller:8080/api/v1/dataplane/config"),
-			Token:        getEnv("DATAPLANE_TOKEN", ""),
-			PollInterval: getEnvAsDuration("DATAPLANE_POLL_INTERVAL", 5*time.Second),
+			ControllerURL: strings.TrimRight(getEnv("CONTROLLER_URL", "http://localhost:8080"), "/"),
+			Token:         getEnv("DATAPLANE_TOKEN", ""),
+			PollInterval:  getEnvAsDuration("DATAPLANE_POLL_INTERVAL", 5*time.Second),
 		},
 		Cloud: CloudConfig{
 			Provider:          getEnv("CLOUD_PROVIDER", "fake"),
 			FakeBootDelay:     getEnvAsDuration("FAKE_BOOT_DELAY", 5*time.Second),
-			NodeControllerURL: getEnv("LB_NODE_CONTROLLER_URL", ""),
 			Regions:           getEnvAsMap("REGIONS"),
 			ImageID:           getEnv("LB_IMAGE_ID", ""),
 			Flavor:            getEnv("LB_FLAVOR", ""),
@@ -92,8 +91,15 @@ func Load() (*Config, error) {
 		},
 	}
 
-	if cfg.Cloud.NodeControllerURL == "" {
-		cfg.Cloud.NodeControllerURL = strings.TrimSuffix(cfg.DataPlane.ConfigURL, "/api/v1/dataplane/config")
+	// The old pair was replaced by CONTROLLER_URL; fail loudly rather than silently fall back to
+	// localhost, which the VMs cannot reach.
+	for _, old := range []string{"DATAPLANE_CONFIG_URL", "LB_NODE_CONTROLLER_URL"} {
+		if getEnv(old, "") != "" {
+			return nil, fmt.Errorf("%s is no longer used: set CONTROLLER_URL=http(s)://<host>:<port> (no path) instead", old)
+		}
+	}
+	if err := checkControllerURL(cfg.DataPlane.ControllerURL); err != nil {
+		return nil, err
 	}
 	switch cfg.Cloud.Provider {
 	case "fake":
@@ -109,6 +115,16 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("DATAPLANE_TOKEN is required: Caddy pods send it to fetch their config")
 	}
 	return cfg, nil
+}
+
+// checkControllerURL accepts http(s)://host[:port] with nothing after it.
+func checkControllerURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return fmt.Errorf("CONTROLLER_URL must look like http(s)://<host>:<port> with no path (got %q)", raw)
+	}
+	return nil
 }
 
 func (c *ServerConfig) Address() string {

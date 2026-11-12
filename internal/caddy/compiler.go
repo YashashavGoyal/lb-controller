@@ -25,11 +25,15 @@ const (
 	// balancer's config. The bootstrap config on the VM does not send it yet; those pods get the
 	// "default" load balancer. Signed tickets replace it (roadmap #11).
 	LBIDHeader = "X-LB-ID"
+
+	// ConfigPath is where pods fetch their config, under CONTROLLER_URL. The dataplane module
+	// serves it; its tests request this constant, so the two cannot drift apart.
+	ConfigPath = "/api/v1/dataplane/config"
 )
 
 // DataPlaneSettings tells pods where and how often to fetch their config.
 type DataPlaneSettings struct {
-	ConfigURL    string        // e.g. http://lb-controller:8080/api/v1/dataplane/config
+	ConfigURL    string        // CONTROLLER_URL + ConfigPath, e.g. http://203.0.113.10:8080/api/v1/dataplane/config
 	PollInterval time.Duration // how often each pod asks for a new config
 }
 

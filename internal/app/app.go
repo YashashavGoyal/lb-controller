@@ -88,7 +88,7 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 
 	// Gateways to the data plane.
 	compiler := caddy.NewCompiler(caddy.DataPlaneSettings{
-		ConfigURL:    cfg.DataPlane.ConfigURL,
+		ConfigURL:    cfg.DataPlane.ControllerURL + caddy.ConfigPath,
 		PollInterval: cfg.DataPlane.PollInterval,
 	})
 	validator := caddy.NewValidator()
@@ -101,7 +101,7 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 		return nil, err
 	}
 	userData, err := lbs.UserDataFunc(lbs.NodeParams{
-		ControllerURL: cfg.Cloud.NodeControllerURL,
+		ControllerURL: cfg.DataPlane.ControllerURL,
 		Token:         cfg.DataPlane.Token,
 		PollInterval:  cfg.DataPlane.PollInterval,
 	})
@@ -117,7 +117,7 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 	lbRepo := lbs.NewRepository(db)
 	worker := lbs.NewWorker(lbRepo, provider, routeSvc, lbs.WorkerConfig{UserData: userData})
 	lbSvc := lbs.NewService(lbRepo, routeSvc, provider, worker)
-	logrus.WithFields(logrus.Fields{"provider": provider.Name(), "node_controller_url": cfg.Cloud.NodeControllerURL}).Info("Load balancer VMs are created by the cloud provider")
+	logrus.WithFields(logrus.Fields{"provider": provider.Name(), "controller_url": cfg.DataPlane.ControllerURL}).Info("Load balancer VMs are created by the cloud provider")
 	dataPlaneSvc := dataplane.NewService(routeSvc, dataplane.NewRepository(db), cfg.DataPlane.PollInterval)
 
 	// Serve each load balancer's newest published revision; publish a fresh one where the routes

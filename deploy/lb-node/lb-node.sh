@@ -28,8 +28,8 @@
 #   sudo lb-node prepare-snapshot      # then power off and take the snapshot
 #   New VMs get /etc/lb/lb.env from cloud-init (example at the bottom of this file).
 #
-# The controller must use the same token, and its DATAPLANE_CONFIG_URL must be
-#   ${CONTROLLER_URL}/api/v1/dataplane/config
+# The controller must use the same token, and its CONTROLLER_URL must be this same
+#   ${CONTROLLER_URL} (it adds /api/v1/dataplane/config itself)
 # because every config it serves tells the pods where to fetch the next one.
 #
 # Why pod-routes: some cloud images add "from <public-ip> lookup <table>" routing
@@ -284,7 +284,7 @@ write_env_example() {
 
 # Where the lb-controller API is: http(s)://<host>:<port>, no path, no trailing slash.
 # The pods fetch ${CONTROLLER_URL}/api/v1/dataplane/config, and the controller's own
-# DATAPLANE_CONFIG_URL must be exactly that URL.
+# CONTROLLER_URL must be exactly this ${CONTROLLER_URL}.
 #   Example: CONTROLLER_URL=http://10.0.0.5:8080
 CONTROLLER_URL=<http://controller-ip:port>
 
@@ -543,7 +543,7 @@ cmd_configure() {
     log_success "All Caddy pods are Ready."
   else
     log_warn "Pods are not Ready yet. They become Ready after fetching a config from the controller."
-    log_warn "Check that the controller has DATAPLANE_CONFIG_URL=${config_url}"
+    log_warn "Check that the controller has CONTROLLER_URL=${CONTROLLER_URL%/}"
   fi
   cmd_status
 }
