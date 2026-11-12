@@ -5,7 +5,7 @@ import "encoding/json"
 // Response shapes for the Swagger docs only. Handlers write these bodies through
 // response.WriteOK; handler_test.go checks the real bodies still match them.
 
-// RouteListResponse is the body of GET /api/v1/routes.
+// RouteListResponse is the body of GET /api/v1/lbs/{lb_id}/routes.
 type RouteListResponse struct {
 	Success bool         `json:"success" example:"true"`
 	Message string       `json:"message" example:"Routes fetched"`
@@ -13,7 +13,7 @@ type RouteListResponse struct {
 	Meta    ListMeta     `json:"meta"`
 }
 
-// RevisionListResponse is the body of GET /api/v1/revisions.
+// RevisionListResponse is the body of GET /api/v1/lbs/{lb_id}/revisions.
 type RevisionListResponse struct {
 	Success bool             `json:"success" example:"true"`
 	Message string           `json:"message" example:"Revisions fetched"`
@@ -21,7 +21,7 @@ type RevisionListResponse struct {
 	Meta    ListMeta         `json:"meta"`
 }
 
-// PreviewResponse is the body of GET /api/v1/routes/preview. Data is the compiled Caddy
+// PreviewResponse is the body of GET /api/v1/lbs/{lb_id}/preview. Data is the compiled Caddy
 // JSON config of the newest published revision.
 type PreviewResponse struct {
 	Success bool            `json:"success" example:"true"`

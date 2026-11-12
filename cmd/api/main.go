@@ -12,6 +12,9 @@
 //	@description				full Caddy config, validates it with the same Caddy + Coraza code the pods run, and
 //	@description				publishes it as a numbered revision. Pods fetch the newest revision every few seconds
 //	@description				from /api/v1/dataplane/config. A config that would not load is rejected and nothing is saved.
+//	@description				Each OpenStack project has its own load balancers: every /api/v1/lbs call takes the
+//	@description				project_id and region_id query parameters and only sees that project's load balancers,
+//	@description				with their routes, revisions and pods under /api/v1/lbs/{lb_id}.
 //	@BasePath					/
 //	@securityDefinitions.apikey	BearerAuth
 //	@in							header

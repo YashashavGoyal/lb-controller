@@ -42,7 +42,7 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 		},
 	}
 
-	jsonData, err := compiler.CompileJSON(active, 42)
+	jsonData, err := compiler.CompileJSON("lb-test", active, 42)
 	if err != nil {
 		t.Fatalf("compilation failed: %v", err)
 	}
@@ -68,6 +68,9 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 	}
 	if got := load.Load.Header["Authorization"]; len(got) != 1 || got[0] != "Bearer {env.DATAPLANE_TOKEN}" {
 		t.Fatalf("expected the token to come from the pod environment, got %v", got)
+	}
+	if got := load.Load.Header[caddy.LBIDHeader]; len(got) != 1 || got[0] != "lb-test" {
+		t.Fatalf("expected the config to name its load balancer, got %v", got)
 	}
 
 	// 2. Check one server per listen port plus the health server, TLS forced on :443 only
@@ -171,7 +174,7 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 		},
 	}
 
-	cfg, err := compiler.Compile(active, 1)
+	cfg, err := compiler.Compile("lb-test", active, 1)
 	if err != nil {
 		t.Fatalf("compilation failed: %v", err)
 	}
@@ -199,7 +202,7 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 	}
 
 	// Ensure JSON serialization omits "match" for the IP route
-	jsonBytes, err := compiler.CompileJSON(active, 1)
+	jsonBytes, err := compiler.CompileJSON("lb-test", active, 1)
 	if err != nil {
 		t.Fatalf("failed to compile JSON: %v", err)
 	}
@@ -239,7 +242,7 @@ func TestCompiler_WeightsAndCustomPorts(t *testing.T) {
 		},
 	}
 
-	cfg, err := compiler.Compile(active, 1)
+	cfg, err := compiler.Compile("lb-test", active, 1)
 	if err != nil {
 		t.Fatalf("compilation failed: %v", err)
 	}
@@ -284,7 +287,7 @@ func TestCompiler_UnknownHostFallback(t *testing.T) {
 	catchAll := domain
 	catchAll.ID, catchAll.Name, catchAll.Domains = "r2", "default", nil
 
-	cfg, err := compiler.Compile([]routes.CaddyRoute{domain}, 1)
+	cfg, err := compiler.Compile("lb-test", []routes.CaddyRoute{domain}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +296,7 @@ func TestCompiler_UnknownHostFallback(t *testing.T) {
 		t.Fatalf("without a catch-all, unknown hosts must get the 404, got %+v", srv.Routes)
 	}
 
-	cfg, err = compiler.Compile([]routes.CaddyRoute{catchAll, domain}, 1)
+	cfg, err = compiler.Compile("lb-test", []routes.CaddyRoute{catchAll, domain}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -27,7 +27,7 @@ Every user or organization gets its own VM for its L7 load balancer.
 | --- | --- |
 | API and console | REST API and web console for all LB and WAF settings. |
 | Config pipeline | Every change is checked with the same Caddy + Coraza code the pods run, then saved with a new numbered revision in one database transaction. Pods only ever receive valid revisions. |
-| Multi-tenancy | Users sign in with Host360. `lb-controller` reads the `org_id` from the Host360 token and only allows changes to LBs that org owns. Table: `lbs(lb_id, org_id, vm_id, floating_ip, state)`. The VM in OpenStack is also tagged with `org_id` and `lb_id`. |
+| Multi-tenancy | The tenant is the OpenStack project. The platform passes `project_id` and `region_id` with every call (query parameters, like its own cloud APIs), and `lb-controller` only shows and changes LBs of that project and region. Table: `lbs(id, project_id, region_id, name, state, node_id, server_id, network_id, port_id, floating_ip)`. The LB VM is created in the user's project with a token scoped to it, and tagged with `lb_id`. |
 | Certificates | Stored in the database and sent to pods with the config, so both pods and any replacement VM use the same certificates. |
 | Backend health | Shown in the console from what the pods report on each poll. |
 | Watchdog | Marks a VM down when its pods stop polling and `http://<floating-ip>/healthz` also fails. *Later:* hard reboot through the OpenStack API, and if that fails, delete the VM, create a new one from the image and move the floating IP to it. |

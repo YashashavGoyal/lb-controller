@@ -22,7 +22,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Caddy's http config loader calls this every poll interval. Returns the newest published\nrevision as raw Caddy JSON (no envelope), gzipped if the pod accepts it; Caddy skips\nthe reload when the body has not changed. Errors use the standard error envelope.\nAuthenticated with DATAPLANE_TOKEN as the bearer token.",
+                "description": "Caddy's http config loader calls this every poll interval. Returns the newest published\nrevision of the pod's load balancer (X-LB-ID; \"default\" when absent) as raw Caddy JSON\n(no envelope), gzipped if the pod accepts it; Caddy skips\nthe reload when the body has not changed. Errors use the standard error envelope.\nAuthenticated with DATAPLANE_TOKEN as the bearer token.",
                 "produces": [
                     "application/json"
                 ],
@@ -42,6 +42,12 @@ const docTemplate = `{
                         "description": "Pod name",
                         "name": "X-Pod-Name",
                         "in": "header"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer the pod serves (default: \\",
+                        "name": "X-LB-ID",
+                        "in": "header"
                     }
                 ],
                 "responses": {
@@ -58,7 +64,7 @@ const docTemplate = `{
                         }
                     },
                     "503": {
-                        "description": "No revision published yet (NO_CONFIG_PUBLISHED); the pod keeps its current config",
+                        "description": "No revision published yet, or unknown load balancer (NO_CONFIG_PUBLISHED); the pod keeps its current config",
                         "schema": {
                             "$ref": "#/definitions/response.ErrorBody"
                         }
@@ -66,7 +72,251 @@ const docTemplate = `{
                 }
             }
         },
-        "/api/v1/dataplane/pods": {
+        "/api/v1/lbs": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "loadbalancers"
+                ],
+                "summary": "List the load balancers of a project in a region",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/lbs.LBListResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Missing project_id or region_id",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Creates a load balancer in the project and region and publishes its first config\n(no routes: every host gets 404 until routes are added).",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "loadbalancers"
+                ],
+                "summary": "Create a load balancer",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "description": "Load balancer",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/lbs.CreateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Load balancer created",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/lbs.LoadBalancer"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Missing project_id or region_id, or malformed JSON",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "Name already used in this project and region (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "Invalid input (VALIDATION_ERROR)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/lbs/{lb_id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "loadbalancers"
+                ],
+                "summary": "Get a load balancer",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Load balancer fetched",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/lbs.LoadBalancer"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "404": {
+                        "description": "Not found in this project and region (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Deletes the load balancer with its routes, config revisions and pod status.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "loadbalancers"
+                ],
+                "summary": "Delete a load balancer",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Load balancer deleted",
+                        "schema": {
+                            "$ref": "#/definitions/response.SuccessBody"
+                        }
+                    },
+                    "404": {
+                        "description": "Not found in this project and region (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/lbs/{lb_id}/pods": {
             "get": {
                 "security": [
                     {
@@ -80,7 +330,30 @@ const docTemplate = `{
                 "tags": [
                     "dataplane"
                 ],
-                "summary": "Rollout state of the data-plane pods",
+                "summary": "Rollout state of a load balancer's data-plane pods",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
                 "responses": {
                     "200": {
                         "description": "Pod status fetched",
@@ -109,7 +382,61 @@ const docTemplate = `{
                 }
             }
         },
-        "/api/v1/revisions": {
+        "/api/v1/lbs/{lb_id}/preview": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Returns the newest published revision, which is what pods fetch, as data.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "routes"
+                ],
+                "summary": "Show the compiled Caddy config pods should be running",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/routes.PreviewResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Nothing has been published yet (NO_CONFIG_PUBLISHED)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/lbs/{lb_id}/revisions": {
             "get": {
                 "security": [
                     {
@@ -133,6 +460,27 @@ const docTemplate = `{
                         "description": "Max revisions",
                         "name": "limit",
                         "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
+                        "in": "path",
+                        "required": true
                     }
                 ],
                 "responses": {
@@ -145,7 +493,7 @@ const docTemplate = `{
                 }
             }
         },
-        "/api/v1/routes": {
+        "/api/v1/lbs/{lb_id}/routes": {
             "get": {
                 "security": [
                     {
@@ -159,6 +507,29 @@ const docTemplate = `{
                     "routes"
                 ],
                 "summary": "List active routes",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
                 "responses": {
                     "200": {
                         "description": "OK",
@@ -194,6 +565,27 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/routes.CreateRouteRequest"
                         }
+                    },
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
+                        "in": "path",
+                        "required": true
                     }
                 ],
                 "responses": {
@@ -242,38 +634,7 @@ const docTemplate = `{
                 }
             }
         },
-        "/api/v1/routes/preview": {
-            "get": {
-                "security": [
-                    {
-                        "BearerAuth": []
-                    }
-                ],
-                "description": "Returns the newest published revision, which is what pods fetch, as data.",
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "routes"
-                ],
-                "summary": "Show the compiled Caddy config pods should be running",
-                "responses": {
-                    "200": {
-                        "description": "OK",
-                        "schema": {
-                            "$ref": "#/definitions/routes.PreviewResponse"
-                        }
-                    },
-                    "503": {
-                        "description": "Nothing has been published yet (NO_CONFIG_PUBLISHED)",
-                        "schema": {
-                            "$ref": "#/definitions/response.ErrorBody"
-                        }
-                    }
-                }
-            }
-        },
-        "/api/v1/routes/{id}": {
+        "/api/v1/lbs/{lb_id}/routes/{id}": {
             "get": {
                 "security": [
                     {
@@ -292,6 +653,27 @@ const docTemplate = `{
                         "type": "string",
                         "description": "Route ID",
                         "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
                         "in": "path",
                         "required": true
                     }
@@ -356,6 +738,27 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/routes.CreateRouteRequest"
                         }
+                    },
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
+                        "in": "path",
+                        "required": true
                     }
                 ],
                 "responses": {
@@ -384,7 +787,7 @@ const docTemplate = `{
                         }
                     },
                     "404": {
-                        "description": "Route not found (NOT_FOUND)",
+                        "description": "Route or load balancer not found (NOT_FOUND)",
                         "schema": {
                             "$ref": "#/definitions/response.ErrorBody"
                         }
@@ -427,6 +830,27 @@ const docTemplate = `{
                         "type": "string",
                         "description": "Route ID",
                         "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
                         "in": "path",
                         "required": true
                     }
@@ -485,6 +909,27 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/routes.PatchRouteRequest"
                         }
+                    },
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Load balancer ID",
+                        "name": "lb_id",
+                        "in": "path",
+                        "required": true
                     }
                 ],
                 "responses": {
@@ -513,7 +958,7 @@ const docTemplate = `{
                         }
                     },
                     "404": {
-                        "description": "Route not found (NOT_FOUND)",
+                        "description": "Route or load balancer not found (NOT_FOUND)",
                         "schema": {
                             "$ref": "#/definitions/response.ErrorBody"
                         }
@@ -653,6 +1098,9 @@ const docTemplate = `{
                 "last_seen": {
                     "type": "string"
                 },
+                "lb_id": {
+                    "type": "string"
+                },
                 "name": {
                     "type": "string"
                 },
@@ -733,6 +1181,100 @@ const docTemplate = `{
                 }
             }
         },
+        "lbs.CreateRequest": {
+            "type": "object",
+            "required": [
+                "name"
+            ],
+            "properties": {
+                "name": {
+                    "description": "Unique within the project and region.",
+                    "type": "string",
+                    "maxLength": 128,
+                    "example": "customer-portal"
+                },
+                "network_id": {
+                    "description": "OpenStack network the load balancer reaches backends on. Optional until VMs are created.",
+                    "type": "string",
+                    "example": "6f1c0b0e-2b8a-4a51-9a52-1d2c3e4f5a6b"
+                }
+            }
+        },
+        "lbs.LBListResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/lbs.LoadBalancer"
+                    }
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Load balancers fetched"
+                },
+                "meta": {
+                    "$ref": "#/definitions/lbs.ListMeta"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "lbs.ListMeta": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                }
+            }
+        },
+        "lbs.LoadBalancer": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "error": {
+                    "description": "why the last provisioning step failed",
+                    "type": "string"
+                },
+                "floating_ip": {
+                    "description": "public address, once a VM exists",
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string",
+                    "example": "lb-3f9a1c2b7d4e"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "customer-portal"
+                },
+                "network_id": {
+                    "description": "user network the LB reaches backends on (used once VMs are created)",
+                    "type": "string"
+                },
+                "project_id": {
+                    "type": "string",
+                    "example": "b64d5292e97c4ad8b59b11b5943e64c7"
+                },
+                "region_id": {
+                    "type": "string",
+                    "example": "1"
+                },
+                "state": {
+                    "type": "string",
+                    "enum": [
+                        "ACTIVE"
+                    ]
+                },
+                "updated_at": {
+                    "type": "string"
+                }
+            }
+        },
         "response.ErrorBody": {
             "type": "object",
             "properties": {
@@ -777,6 +1319,9 @@ const docTemplate = `{
                 "is_active": {
                     "type": "boolean"
                 },
+                "lb_id": {
+                    "type": "string"
+                },
                 "listen_ports": {
                     "description": "e.g. [\":80\", \":443\"]",
                     "type": "array",
@@ -816,6 +1361,9 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "id": {
+                    "type": "string"
+                },
+                "lb_id": {
                     "type": "string"
                 },
                 "revision_number": {
@@ -1182,7 +1730,7 @@ var SwaggerInfo = &swag.Spec{
 	BasePath:         "/",
 	Schemes:          []string{},
 	Title:            "L7 Load Balancer & Coraza WAF Control Plane API",
-	Description:      "Manages routes, upstream pools and Coraza WAF policies for the Caddy data plane.\nEvery change runs in one database transaction: the controller saves it, compiles the\nfull Caddy config, validates it with the same Caddy + Coraza code the pods run, and\npublishes it as a numbered revision. Pods fetch the newest revision every few seconds\nfrom /api/v1/dataplane/config. A config that would not load is rejected and nothing is saved.",
+	Description:      "Manages routes, upstream pools and Coraza WAF policies for the Caddy data plane.\nEvery change runs in one database transaction: the controller saves it, compiles the\nfull Caddy config, validates it with the same Caddy + Coraza code the pods run, and\npublishes it as a numbered revision. Pods fetch the newest revision every few seconds\nfrom /api/v1/dataplane/config. A config that would not load is rejected and nothing is saved.\nEach OpenStack project has its own load balancers: every /api/v1/lbs call takes the\nproject_id and region_id query parameters and only sees that project's load balancers,\nwith their routes, revisions and pods under /api/v1/lbs/{lb_id}.",
 	InfoInstanceName: "swagger",
 	SwaggerTemplate:  docTemplate,
 	LeftDelim:        "{{",

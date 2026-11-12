@@ -20,6 +20,11 @@ const (
 	// its own revision number, so a pod that failed to load a newer one keeps reporting the old.
 	RevisionHeader = "X-Config-Revision"
 	PodNameHeader  = "X-Pod-Name"
+
+	// LBIDHeader tells the controller which load balancer a pod serves, so it gets that load
+	// balancer's config. The bootstrap config on the VM does not send it yet; those pods get the
+	// "default" load balancer. Signed tickets replace it (roadmap #11).
+	LBIDHeader = "X-LB-ID"
 )
 
 // DataPlaneSettings tells pods where and how often to fetch their config.
@@ -47,7 +52,7 @@ type portRoutes struct {
 
 // Compile translates the active routes into the strongly-typed CaddyConfig structure for one revision.
 // Each listen port becomes its own Caddy server so a route only answers on the ports it asked for.
-func (c *Compiler) Compile(active []routes.CaddyRoute, revision int64) (*CaddyConfig, error) {
+func (c *Compiler) Compile(lbID string, active []routes.CaddyRoute, revision int64) (*CaddyConfig, error) {
 	byPort := make(map[string]*portRoutes)
 
 	for _, r := range active {
@@ -105,7 +110,7 @@ func (c *Compiler) Compile(active []routes.CaddyRoute, revision int64) (*CaddyCo
 		Admin: AdminConfig{
 			Listen:        adminListen,
 			EnforceOrigin: false,
-			Config:        c.loadConfig(revision),
+			Config:        c.loadConfig(lbID, revision),
 		},
 		Apps: AppsConfig{
 			HTTP: HTTPApp{
@@ -117,7 +122,7 @@ func (c *Compiler) Compile(active []routes.CaddyRoute, revision int64) (*CaddyCo
 	return cfg, nil
 }
 
-func (c *Compiler) loadConfig(revision int64) *AdminLoadConfig {
+func (c *Compiler) loadConfig(lbID string, revision int64) *AdminLoadConfig {
 	return &AdminLoadConfig{
 		Load: HTTPLoader{
 			Module: "http",
@@ -126,6 +131,7 @@ func (c *Compiler) loadConfig(revision int64) *AdminLoadConfig {
 				// Caddy fills {env.*} in when it sends the request, so the token never lands in the config.
 				"Authorization": {"Bearer {env.DATAPLANE_TOKEN}"},
 				PodNameHeader:   {"{env.POD_NAME}"},
+				LBIDHeader:      {lbID},
 				RevisionHeader:  {strconv.FormatInt(revision, 10)},
 			},
 			Timeout: c.dataPlane.PollInterval.String(),
@@ -216,9 +222,9 @@ func compileReverseProxy(pool routes.UpstreamPool) ReverseProxyHandler {
 	}
 }
 
-// CompileJSON produces the JSON config for one revision.
-func (c *Compiler) CompileJSON(active []routes.CaddyRoute, revision int64) ([]byte, error) {
-	cfg, err := c.Compile(active, revision)
+// CompileJSON produces the JSON config of load balancer lbID for one revision.
+func (c *Compiler) CompileJSON(lbID string, active []routes.CaddyRoute, revision int64) ([]byte, error) {
+	cfg, err := c.Compile(lbID, active, revision)
 	if err != nil {
 		return nil, err
 	}

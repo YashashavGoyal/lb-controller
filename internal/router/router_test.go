@@ -75,7 +75,7 @@ func TestDocumentationEndpoints(t *testing.T) {
 		t.Fatalf("expected the Swagger UI at /docs/index.html, got %d", rec.Code)
 	}
 	rec := do(h, http.MethodGet, "/docs/doc.json", nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"/api/v1/routes"`) || !strings.Contains(rec.Body.String(), `"BearerAuth"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"/api/v1/lbs/{lb_id}/routes"`) || !strings.Contains(rec.Body.String(), `"BearerAuth"`) {
 		t.Fatalf("expected the generated spec at /docs/doc.json, got %d", rec.Code)
 	}
 }

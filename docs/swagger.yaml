@@ -4,6 +4,8 @@ definitions:
     properties:
       last_seen:
         type: string
+      lb_id:
+        type: string
       name:
         type: string
       remote_addr:
@@ -58,6 +60,73 @@ definitions:
       uptime:
         type: string
     type: object
+  lbs.CreateRequest:
+    properties:
+      name:
+        description: Unique within the project and region.
+        example: customer-portal
+        maxLength: 128
+        type: string
+      network_id:
+        description: OpenStack network the load balancer reaches backends on. Optional
+          until VMs are created.
+        example: 6f1c0b0e-2b8a-4a51-9a52-1d2c3e4f5a6b
+        type: string
+    required:
+    - name
+    type: object
+  lbs.LBListResponse:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/lbs.LoadBalancer'
+        type: array
+      message:
+        example: Load balancers fetched
+        type: string
+      meta:
+        $ref: '#/definitions/lbs.ListMeta'
+      success:
+        example: true
+        type: boolean
+    type: object
+  lbs.ListMeta:
+    properties:
+      count:
+        type: integer
+    type: object
+  lbs.LoadBalancer:
+    properties:
+      created_at:
+        type: string
+      error:
+        description: why the last provisioning step failed
+        type: string
+      floating_ip:
+        description: public address, once a VM exists
+        type: string
+      id:
+        example: lb-3f9a1c2b7d4e
+        type: string
+      name:
+        example: customer-portal
+        type: string
+      network_id:
+        description: user network the LB reaches backends on (used once VMs are created)
+        type: string
+      project_id:
+        example: b64d5292e97c4ad8b59b11b5943e64c7
+        type: string
+      region_id:
+        example: "1"
+        type: string
+      state:
+        enum:
+        - ACTIVE
+        type: string
+      updated_at:
+        type: string
+    type: object
   response.ErrorBody:
     properties:
       code:
@@ -88,6 +157,8 @@ definitions:
         type: string
       is_active:
         type: boolean
+      lb_id:
+        type: string
       listen_ports:
         description: e.g. [":80", ":443"]
         items:
@@ -115,6 +186,8 @@ definitions:
       compiled_json:
         type: string
       id:
+        type: string
+      lb_id:
         type: string
       revision_number:
         type: integer
@@ -370,6 +443,9 @@ info:
     full Caddy config, validates it with the same Caddy + Coraza code the pods run, and
     publishes it as a numbered revision. Pods fetch the newest revision every few seconds
     from /api/v1/dataplane/config. A config that would not load is rejected and nothing is saved.
+    Each OpenStack project has its own load balancers: every /api/v1/lbs call takes the
+    project_id and region_id query parameters and only sees that project's load balancers,
+    with their routes, revisions and pods under /api/v1/lbs/{lb_id}.
   title: L7 Load Balancer & Coraza WAF Control Plane API
   version: 2.0.0
 paths:
@@ -377,7 +453,8 @@ paths:
     get:
       description: |-
         Caddy's http config loader calls this every poll interval. Returns the newest published
-        revision as raw Caddy JSON (no envelope), gzipped if the pod accepts it; Caddy skips
+        revision of the pod's load balancer (X-LB-ID; "default" when absent) as raw Caddy JSON
+        (no envelope), gzipped if the pod accepts it; Caddy skips
         the reload when the body has not changed. Errors use the standard error envelope.
         Authenticated with DATAPLANE_TOKEN as the bearer token.
       parameters:
@@ -388,6 +465,10 @@ paths:
       - description: Pod name
         in: header
         name: X-Pod-Name
+        type: string
+      - description: 'Load balancer the pod serves (default: \'
+        in: header
+        name: X-LB-ID
         type: string
       produces:
       - application/json
@@ -401,8 +482,8 @@ paths:
           schema:
             $ref: '#/definitions/response.ErrorBody'
         "503":
-          description: No revision published yet (NO_CONFIG_PUBLISHED); the pod keeps
-            its current config
+          description: No revision published yet, or unknown load balancer (NO_CONFIG_PUBLISHED);
+            the pod keeps its current config
           schema:
             $ref: '#/definitions/response.ErrorBody'
       security:
@@ -410,10 +491,181 @@ paths:
       summary: Config for a Caddy pod
       tags:
       - dataplane
-  /api/v1/dataplane/pods:
+  /api/v1/lbs:
+    get:
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/lbs.LBListResponse'
+        "400":
+          description: Missing project_id or region_id
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: List the load balancers of a project in a region
+      tags:
+      - loadbalancers
+    post:
+      consumes:
+      - application/json
+      description: |-
+        Creates a load balancer in the project and region and publishes its first config
+        (no routes: every host gets 404 until routes are added).
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/lbs.CreateRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Load balancer created
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/lbs.LoadBalancer'
+              type: object
+        "400":
+          description: Missing project_id or region_id, or malformed JSON
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "409":
+          description: Name already used in this project and region (CONFLICT)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "422":
+          description: Invalid input (VALIDATION_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Create a load balancer
+      tags:
+      - loadbalancers
+  /api/v1/lbs/{lb_id}:
+    delete:
+      description: Deletes the load balancer with its routes, config revisions and
+        pod status.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Load balancer deleted
+          schema:
+            $ref: '#/definitions/response.SuccessBody'
+        "404":
+          description: Not found in this project and region (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Delete a load balancer
+      tags:
+      - loadbalancers
+    get:
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Load balancer fetched
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/lbs.LoadBalancer'
+              type: object
+        "404":
+          description: Not found in this project and region (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Get a load balancer
+      tags:
+      - loadbalancers
+  /api/v1/lbs/{lb_id}/pods:
     get:
       description: Pods seen in the last hour. A pod is stale when it has not fetched
         for 3 poll intervals.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
       produces:
       - application/json
       responses:
@@ -432,10 +684,46 @@ paths:
             $ref: '#/definitions/response.ErrorBody'
       security:
       - BearerAuth: []
-      summary: Rollout state of the data-plane pods
+      summary: Rollout state of a load balancer's data-plane pods
       tags:
       - dataplane
-  /api/v1/revisions:
+  /api/v1/lbs/{lb_id}/preview:
+    get:
+      description: Returns the newest published revision, which is what pods fetch,
+        as data.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/routes.PreviewResponse'
+        "503":
+          description: Nothing has been published yet (NO_CONFIG_PUBLISHED)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Show the compiled Caddy config pods should be running
+      tags:
+      - routes
+  /api/v1/lbs/{lb_id}/revisions:
     get:
       description: One revision per successful create, update, patch or delete, plus
         startup republishes.
@@ -447,6 +735,21 @@ paths:
         minimum: 1
         name: limit
         type: integer
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
       produces:
       - application/json
       responses:
@@ -459,8 +762,24 @@ paths:
       summary: List recent config revisions, newest first
       tags:
       - revisions
-  /api/v1/routes:
+  /api/v1/lbs/{lb_id}/routes:
     get:
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
       produces:
       - application/json
       responses:
@@ -487,6 +806,21 @@ paths:
         required: true
         schema:
           $ref: '#/definitions/routes.CreateRouteRequest'
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
       produces:
       - application/json
       responses:
@@ -522,12 +856,27 @@ paths:
       summary: Create a route and publish a new config revision
       tags:
       - routes
-  /api/v1/routes/{id}:
+  /api/v1/lbs/{lb_id}/routes/{id}:
     delete:
       parameters:
       - description: Route ID
         in: path
         name: id
+        required: true
+        type: string
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
         required: true
         type: string
       produces:
@@ -555,6 +904,21 @@ paths:
       - description: Route ID
         in: path
         name: id
+        required: true
+        type: string
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
         required: true
         type: string
       produces:
@@ -597,6 +961,21 @@ paths:
         required: true
         schema:
           $ref: '#/definitions/routes.PatchRouteRequest'
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
       produces:
       - application/json
       responses:
@@ -614,7 +993,7 @@ paths:
           schema:
             $ref: '#/definitions/response.ErrorBody'
         "404":
-          description: Route not found (NOT_FOUND)
+          description: Route or load balancer not found (NOT_FOUND)
           schema:
             $ref: '#/definitions/response.ErrorBody'
         "409":
@@ -653,6 +1032,21 @@ paths:
         required: true
         schema:
           $ref: '#/definitions/routes.CreateRouteRequest'
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
       produces:
       - application/json
       responses:
@@ -670,7 +1064,7 @@ paths:
           schema:
             $ref: '#/definitions/response.ErrorBody'
         "404":
-          description: Route not found (NOT_FOUND)
+          description: Route or load balancer not found (NOT_FOUND)
           schema:
             $ref: '#/definitions/response.ErrorBody'
         "409":
@@ -690,26 +1084,6 @@ paths:
       security:
       - BearerAuth: []
       summary: Replace a route and publish a new config revision
-      tags:
-      - routes
-  /api/v1/routes/preview:
-    get:
-      description: Returns the newest published revision, which is what pods fetch,
-        as data.
-      produces:
-      - application/json
-      responses:
-        "200":
-          description: OK
-          schema:
-            $ref: '#/definitions/routes.PreviewResponse'
-        "503":
-          description: Nothing has been published yet (NO_CONFIG_PUBLISHED)
-          schema:
-            $ref: '#/definitions/response.ErrorBody'
-      security:
-      - BearerAuth: []
-      summary: Show the compiled Caddy config pods should be running
       tags:
       - routes
   /healthz:

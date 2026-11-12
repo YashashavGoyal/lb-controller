@@ -30,11 +30,11 @@ func TestRepository_Pods(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	name := "test-pod-" + now.Format("150405.000000")
 	for rev := int64(1); rev <= 2; rev++ {
-		if err := repo.SavePod(ctx, dataplane.Pod{Name: name, Revision: rev, RemoteAddr: "10.0.0.1:1", LastSeen: now}); err != nil {
+		if err := repo.SavePod(ctx, dataplane.Pod{LBID: dataplane.DefaultLB, Name: name, Revision: rev, RemoteAddr: "10.0.0.1:1", LastSeen: now}); err != nil {
 			t.Fatalf("SavePod failed: %v", err)
 		}
 	}
-	pods, err := repo.ListPods(ctx, now.Add(-time.Second))
+	pods, err := repo.ListPods(ctx, dataplane.DefaultLB, now.Add(-time.Second))
 	if err != nil {
 		t.Fatalf("ListPods failed: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestRepository_Pods(t *testing.T) {
 	if err := repo.DeletePodsSeenBefore(ctx, now.Add(time.Second)); err != nil {
 		t.Fatalf("DeletePodsSeenBefore failed: %v", err)
 	}
-	if pods, _ := repo.ListPods(ctx, now.Add(-time.Second)); len(pods) != 0 {
+	if pods, _ := repo.ListPods(ctx, "", now.Add(-time.Second)); len(pods) != 0 {
 		t.Fatalf("expected old pods to be forgotten, got %+v", pods)
 	}
 }

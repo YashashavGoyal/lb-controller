@@ -17,6 +17,7 @@ import (
 	"github.com/lb/control-plane/internal/middleware"
 	"github.com/lb/control-plane/internal/router"
 	"github.com/lb/control-plane/src/modules/dataplane"
+	"github.com/lb/control-plane/src/modules/lbs"
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/ui"
 )
@@ -57,12 +58,13 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 
 	// Modules: repository -> service -> handler.
 	routeSvc := routes.NewService(routes.NewRepository(db), compiler, validator)
+	lbSvc := lbs.NewService(lbs.NewRepository(db), routeSvc)
 	dataPlaneSvc := dataplane.NewService(routeSvc, dataplane.NewRepository(db), cfg.DataPlane.PollInterval)
 
-	// Serve the newest published revision; publish a fresh one if the routes now compile
-	// differently. On failure keep running, so the bad route can be fixed through the API.
+	// Serve each load balancer's newest published revision; publish a fresh one where the routes
+	// now compile differently. On failure keep running, so the bad route can be fixed through the API.
 	if err := routeSvc.Init(ctx); err != nil {
-		logrus.WithError(err).Error("Could not publish config at startup; pods keep their current config until a valid one is published")
+		logrus.WithError(err).Error("Could not publish config at startup; affected pods keep their current config until a valid one is published")
 	}
 
 	requests := middleware.NewRequestCounter()
@@ -71,24 +73,16 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 		RequestCounter: requests,
 		HealthHandler: health.NewHandler(health.Deps{
 			DB:              db,
-			CurrentRevision: currentRevision(routeSvc),
+			CurrentRevision: routeSvc.NewestRevisionNumber,
 			Pods:            dataPlaneSvc,
 			Requests:        requests,
 		}),
 		DocsHandler:      docs.NewHandler(),
+		LBsHandler:       lbs.NewHandler(lbSvc),
 		RoutesHandler:    routes.NewHandler(routeSvc),
 		DataPlaneHandler: dataplane.NewHandler(dataPlaneSvc),
 		UI:               ui.FS,
 	})
 
 	return &App{Handler: handler, db: db}, nil
-}
-
-func currentRevision(svc *routes.Service) func() int64 {
-	return func() int64 {
-		if rev := svc.CurrentRevision(); rev != nil {
-			return rev.RevisionNumber
-		}
-		return 0
-	}
 }

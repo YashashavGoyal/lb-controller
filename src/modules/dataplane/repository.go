@@ -21,22 +21,23 @@ func NewRepository(db *database.DB) *Repository {
 // SavePod records a pod's latest config fetch.
 func (r *Repository) SavePod(ctx context.Context, pod Pod) error {
 	_, err := r.db.Conn(ctx).Exec(ctx, `
-		INSERT INTO dataplane_pods (name, revision, remote_addr, last_seen)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (name) DO UPDATE SET
+		INSERT INTO dataplane_pods (lb_id, name, revision, remote_addr, last_seen)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (lb_id, name) DO UPDATE SET
 			revision = EXCLUDED.revision,
 			remote_addr = EXCLUDED.remote_addr,
 			last_seen = EXCLUDED.last_seen
-	`, pod.Name, pod.Revision, pod.RemoteAddr, pod.LastSeen)
+	`, pod.LBID, pod.Name, pod.Revision, pod.RemoteAddr, pod.LastSeen)
 	return err
 }
 
-// ListPods returns the pods seen since seenSince, by name.
-func (r *Repository) ListPods(ctx context.Context, seenSince time.Time) ([]Pod, error) {
+// ListPods returns the pods of load balancer lbID ("" for every load balancer) seen since
+// seenSince, by load balancer and name.
+func (r *Repository) ListPods(ctx context.Context, lbID string, seenSince time.Time) ([]Pod, error) {
 	rows, err := r.db.Conn(ctx).Query(ctx, `
-		SELECT name, revision, remote_addr, last_seen FROM dataplane_pods
-		WHERE last_seen >= $1 ORDER BY name
-	`, seenSince)
+		SELECT lb_id, name, revision, remote_addr, last_seen FROM dataplane_pods
+		WHERE last_seen >= $1 AND ($2 = '' OR lb_id = $2) ORDER BY lb_id, name
+	`, seenSince, lbID)
 	if err != nil {
 		return nil, err
 	}
@@ -45,7 +46,7 @@ func (r *Repository) ListPods(ctx context.Context, seenSince time.Time) ([]Pod, 
 	pods := []Pod{}
 	for rows.Next() {
 		var p Pod
-		if err := rows.Scan(&p.Name, &p.Revision, &p.RemoteAddr, &p.LastSeen); err != nil {
+		if err := rows.Scan(&p.LBID, &p.Name, &p.Revision, &p.RemoteAddr, &p.LastSeen); err != nil {
 			return nil, err
 		}
 		pods = append(pods, p)

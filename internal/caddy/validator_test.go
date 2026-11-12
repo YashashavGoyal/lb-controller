@@ -29,7 +29,7 @@ func TestValidator_RealCaddy(t *testing.T) {
 	compiler := caddy.NewCompiler(testSettings)
 	v := caddy.NewValidator()
 
-	good, err := compiler.CompileJSON(validatorRoute(`SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"`), 1)
+	good, err := compiler.CompileJSON("lb-test", validatorRoute(`SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"`), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,7 @@ func TestValidator_RealCaddy(t *testing.T) {
 		t.Fatalf("expected a valid config to pass, got %v", err)
 	}
 
-	bad, err := compiler.CompileJSON(validatorRoute(`SecRule ARGS "@nonsense x" "id:1,deny"`), 2)
+	bad, err := compiler.CompileJSON("lb-test", validatorRoute(`SecRule ARGS "@nonsense x" "id:1,deny"`), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestValidator_RealCaddy(t *testing.T) {
 
 // Validation must not start servers: the health port has to stay free afterwards.
 func TestValidator_DoesNotBindPorts(t *testing.T) {
-	cfg, err := caddy.NewCompiler(testSettings).CompileJSON(validatorRoute(""), 1)
+	cfg, err := caddy.NewCompiler(testSettings).CompileJSON("lb-test", validatorRoute(""), 1)
 	if err != nil {
 		t.Fatal(err)
 	}

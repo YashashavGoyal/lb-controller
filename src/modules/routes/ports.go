@@ -3,32 +3,40 @@ package routes
 import "context"
 
 // Store is the persistence the route service depends on. Repository implements it on
-// PostgreSQL; tests use an in-memory fake.
+// PostgreSQL; tests use an in-memory fake. Every read and write is limited to one load
+// balancer (lbID): routes and revisions of other load balancers are never visible.
 type Store interface {
 	// WithTx runs fn in one transaction. Store calls made with the ctx passed to fn join
 	// that transaction; it commits only if fn returns nil.
 	WithTx(ctx context.Context, fn func(ctx context.Context) error) error
-	// LockChanges waits until no other controller instance is changing routes or revisions,
-	// then holds that lock until the surrounding WithTx transaction ends.
-	LockChanges(ctx context.Context) error
+	// LockChanges waits until no other controller instance is changing this load balancer's
+	// routes or revisions, then holds that lock until the surrounding WithTx transaction ends.
+	LockChanges(ctx context.Context, lbID string) error
 
+	// ListLBIDs returns every load balancer, so startup can publish a config for each.
+	ListLBIDs(ctx context.Context) ([]string, error)
+
+	// SaveRoute saves route under route.LBID.
 	SaveRoute(ctx context.Context, route *CaddyRoute) error
-	GetRouteByID(ctx context.Context, id string) (*CaddyRoute, error)
-	ListActiveRoutes(ctx context.Context) ([]CaddyRoute, error)
-	DeleteRoute(ctx context.Context, id string) error
+	GetRouteByID(ctx context.Context, lbID, id string) (*CaddyRoute, error)
+	ListActiveRoutes(ctx context.Context, lbID string) ([]CaddyRoute, error)
+	DeleteRoute(ctx context.Context, lbID, id string) error
 
+	// NextRevisionNumber reserves a number from one sequence shared by every load balancer,
+	// so numbers also only grow within each load balancer.
 	NextRevisionNumber(ctx context.Context) (int64, error)
+	// SaveRevision saves rev under rev.LBID.
 	SaveRevision(ctx context.Context, rev *ConfigRevision) error
-	LatestRevision(ctx context.Context) (*ConfigRevision, error)
+	LatestRevision(ctx context.Context, lbID string) (*ConfigRevision, error)
 	// LatestRevisionNumber is a cheap check for the newest published revision; 0 if there is none.
-	LatestRevisionNumber(ctx context.Context) (int64, error)
-	ListRevisions(ctx context.Context, limit int) ([]ConfigRevision, error)
+	LatestRevisionNumber(ctx context.Context, lbID string) (int64, error)
+	ListRevisions(ctx context.Context, lbID string, limit int) ([]ConfigRevision, error)
 }
 
-// ConfigCompiler turns the active routes into a data-plane config document.
+// ConfigCompiler turns one load balancer's active routes into its data-plane config document.
 // internal/caddy.Compiler implements it.
 type ConfigCompiler interface {
-	CompileJSON(routes []CaddyRoute, revision int64) ([]byte, error)
+	CompileJSON(lbID string, routes []CaddyRoute, revision int64) ([]byte, error)
 }
 
 // ConfigValidator checks a compiled config the way a data-plane pod would load it.

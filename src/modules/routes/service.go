@@ -29,16 +29,30 @@ const (
 	revisionCheckTimeout  = 2 * time.Second
 )
 
+// Triggers recorded on revisions that no route change caused.
+const (
+	TriggerStartup  = "startup"
+	TriggerLBCreate = "lb-create"
+)
+
 // Service owns the route lifecycle: every change is validated, compiled into a new
 // config revision and published atomically with the data it was compiled from.
-// Errors it returns for the client are *apperror.AppError.
+// Each load balancer has its own routes and its own revisions; a change to one never
+// touches another. Errors it returns for the client are *apperror.AppError.
 type Service struct {
 	repo      Store
 	compiler  ConfigCompiler
 	validator ConfigValidator
 
+	statesMu sync.Mutex
+	states   map[string]*lbState // by load balancer ID
+}
+
+// lbState is what this instance holds in memory for one load balancer.
+type lbState struct {
 	// mu serializes changes within this instance. Across instances, every change also takes the
-	// database change lock (repo.LockChanges), so each revision is compiled from the latest state.
+	// database change lock for the load balancer (repo.LockChanges), so each revision is
+	// compiled from the latest state.
 	mu sync.Mutex
 
 	// current is the newest published revision this instance knows of, served to pods from memory.
@@ -53,50 +67,77 @@ func NewService(repo Store, compiler ConfigCompiler, validator ConfigValidator) 
 		repo:      repo,
 		compiler:  compiler,
 		validator: validator,
+		states:    map[string]*lbState{},
 	}
 }
 
-// CreateRoute validates and saves a route and publishes the new config revision.
-// Nothing is saved if the resulting config would not load in Caddy.
-func (s *Service) CreateRoute(ctx context.Context, req CreateRouteRequest) (*CaddyRoute, error) {
-	route, err := buildRoute(generateID("route"), req, nil)
+// state returns the in-memory state of lbID, creating it if needed.
+func (s *Service) state(lbID string) *lbState {
+	s.statesMu.Lock()
+	defer s.statesMu.Unlock()
+	st, ok := s.states[lbID]
+	if !ok {
+		st = &lbState{}
+		s.states[lbID] = st
+	}
+	return st
+}
+
+// lookup returns the in-memory state of lbID, or nil if this instance has none.
+func (s *Service) lookup(lbID string) *lbState {
+	s.statesMu.Lock()
+	defer s.statesMu.Unlock()
+	return s.states[lbID]
+}
+
+// Forget drops what this instance holds in memory for a deleted load balancer.
+func (s *Service) Forget(lbID string) {
+	s.statesMu.Lock()
+	defer s.statesMu.Unlock()
+	delete(s.states, lbID)
+}
+
+// CreateRoute validates and saves a route on load balancer lbID and publishes its new config
+// revision. Nothing is saved if the resulting config would not load in Caddy.
+func (s *Service) CreateRoute(ctx context.Context, lbID string, req CreateRouteRequest) (*CaddyRoute, error) {
+	route, err := buildRoute(lbID, generateID("route"), req, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	err = s.apply(ctx, "create", route.ID, func(ctx context.Context) error {
+	err = s.apply(ctx, lbID, "create", route.ID, func(ctx context.Context) error {
 		return s.repo.SaveRoute(ctx, route)
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	logrus.WithFields(logrus.Fields{"trigger": "create", "route_id": route.ID, "domains": route.Domains}).Info("Published config")
+	logrus.WithFields(logrus.Fields{"trigger": "create", "lb_id": lbID, "route_id": route.ID, "domains": route.Domains}).Info("Published config")
 	return route, nil
 }
 
 // UpdateRoute replaces an existing route. If the resulting config would not load, nothing changes.
-func (s *Service) UpdateRoute(ctx context.Context, id string, req CreateRouteRequest) (*CaddyRoute, error) {
-	return s.replaceRoute(ctx, "update", id, func(*CaddyRoute) CreateRouteRequest { return req })
+func (s *Service) UpdateRoute(ctx context.Context, lbID, id string, req CreateRouteRequest) (*CaddyRoute, error) {
+	return s.replaceRoute(ctx, lbID, "update", id, func(*CaddyRoute) CreateRouteRequest { return req })
 }
 
 // PatchRoute changes only the fields present in req, merging with the stored route.
-func (s *Service) PatchRoute(ctx context.Context, id string, req PatchRouteRequest) (*CaddyRoute, error) {
-	return s.replaceRoute(ctx, "patch", id, func(existing *CaddyRoute) CreateRouteRequest {
+func (s *Service) PatchRoute(ctx context.Context, lbID, id string, req PatchRouteRequest) (*CaddyRoute, error) {
+	return s.replaceRoute(ctx, lbID, "patch", id, func(existing *CaddyRoute) CreateRouteRequest {
 		return mergePatch(existing, req)
 	})
 }
 
 // replaceRoute reads the stored route and writes its replacement in the same transaction,
 // so concurrent updates cannot overwrite each other with stale data.
-func (s *Service) replaceRoute(ctx context.Context, trigger, id string, next func(existing *CaddyRoute) CreateRouteRequest) (*CaddyRoute, error) {
+func (s *Service) replaceRoute(ctx context.Context, lbID, trigger, id string, next func(existing *CaddyRoute) CreateRouteRequest) (*CaddyRoute, error) {
 	var updated *CaddyRoute
-	err := s.apply(ctx, trigger, id, func(ctx context.Context) error {
-		existing, err := s.repo.GetRouteByID(ctx, id)
+	err := s.apply(ctx, lbID, trigger, id, func(ctx context.Context) error {
+		existing, err := s.repo.GetRouteByID(ctx, lbID, id)
 		if err != nil {
 			return err
 		}
-		updated, err = buildRoute(id, next(existing), existing)
+		updated, err = buildRoute(lbID, id, next(existing), existing)
 		if err != nil {
 			return err
 		}
@@ -106,7 +147,7 @@ func (s *Service) replaceRoute(ctx context.Context, trigger, id string, next fun
 		return nil, err
 	}
 
-	logrus.WithFields(logrus.Fields{"trigger": trigger, "route_id": id, "domains": updated.Domains}).Info("Published config")
+	logrus.WithFields(logrus.Fields{"trigger": trigger, "lb_id": lbID, "route_id": id, "domains": updated.Domains}).Info("Published config")
 	return updated, nil
 }
 
@@ -154,39 +195,40 @@ func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest 
 	return merged
 }
 
-// GetRoute returns a single route by ID.
-func (s *Service) GetRoute(ctx context.Context, id string) (*CaddyRoute, error) {
-	return s.repo.GetRouteByID(ctx, id)
+// GetRoute returns a single route of load balancer lbID.
+func (s *Service) GetRoute(ctx context.Context, lbID, id string) (*CaddyRoute, error) {
+	return s.repo.GetRouteByID(ctx, lbID, id)
 }
 
-// ListRoutes returns all active configured routes.
-func (s *Service) ListRoutes(ctx context.Context) ([]CaddyRoute, error) {
-	return s.repo.ListActiveRoutes(ctx)
+// ListRoutes returns the active routes of load balancer lbID.
+func (s *Service) ListRoutes(ctx context.Context, lbID string) ([]CaddyRoute, error) {
+	return s.repo.ListActiveRoutes(ctx, lbID)
 }
 
 // DeleteRoute removes a route and publishes the new config revision.
-func (s *Service) DeleteRoute(ctx context.Context, id string) error {
-	err := s.apply(ctx, "delete", "", func(ctx context.Context) error {
-		return s.repo.DeleteRoute(ctx, id)
+func (s *Service) DeleteRoute(ctx context.Context, lbID, id string) error {
+	err := s.apply(ctx, lbID, "delete", "", func(ctx context.Context) error {
+		return s.repo.DeleteRoute(ctx, lbID, id)
 	})
 	if err != nil {
 		return err
 	}
-	logrus.WithFields(logrus.Fields{"trigger": "delete", "route_id": id}).Info("Published config")
+	logrus.WithFields(logrus.Fields{"trigger": "delete", "lb_id": lbID, "route_id": id}).Info("Published config")
 	return nil
 }
 
-// ListRevisions returns recent published revisions, newest first.
-func (s *Service) ListRevisions(ctx context.Context, limit int) ([]ConfigRevision, error) {
+// ListRevisions returns recent published revisions of load balancer lbID, newest first.
+func (s *Service) ListRevisions(ctx context.Context, lbID string, limit int) ([]ConfigRevision, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	return s.repo.ListRevisions(ctx, limit)
+	return s.repo.ListRevisions(ctx, lbID, limit)
 }
 
-// PreviewCaddyConfig returns the config pods should be running: the newest published revision.
-func (s *Service) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
-	rev, err := s.LatestRevision(ctx, 0)
+// PreviewCaddyConfig returns the config the load balancer's pods should be running: its
+// newest published revision.
+func (s *Service) PreviewCaddyConfig(ctx context.Context, lbID string) ([]byte, error) {
+	rev, err := s.LatestRevision(ctx, lbID, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -196,35 +238,59 @@ func (s *Service) PreviewCaddyConfig(ctx context.Context) ([]byte, error) {
 	return []byte(rev.CompiledJSON), nil
 }
 
-// Init loads the newest published revision at startup. If none exists, or the stored routes
-// now compile differently (for example after a controller upgrade), it publishes a fresh one.
-// It holds the change lock, so instances starting together publish at most one fresh revision.
+// Init loads the newest published revision of every load balancer at startup. A load balancer
+// without one, or whose stored routes now compile differently (for example after a controller
+// upgrade), gets a fresh one. A failure on one load balancer does not stop the others.
 func (s *Service) Init(ctx context.Context) error {
+	ids, err := s.repo.ListLBIDs(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, id := range ids {
+		if err := s.initLB(ctx, id, TriggerStartup); err != nil {
+			errs = append(errs, fmt.Errorf("load balancer %s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// PublishInitial publishes the first config of a new load balancer, so its pods have
+// something to fetch before any route exists.
+func (s *Service) PublishInitial(ctx context.Context, lbID string) error {
+	return s.initLB(ctx, lbID, TriggerLBCreate)
+}
+
+// initLB serves the stored revision of lbID, publishing a fresh one if there is none or the
+// routes now compile differently. It holds the change lock, so instances starting together
+// publish at most one fresh revision.
+func (s *Service) initLB(ctx context.Context, lbID, trigger string) error {
 	ctx, cancel := context.WithTimeout(ctx, applyTimeout)
 	defer cancel()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	st := s.state(lbID)
+	st.mu.Lock()
+	defer st.mu.Unlock()
 
 	var rev *ConfigRevision
 	reused := false
 	err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
-		if err := s.repo.LockChanges(txCtx); err != nil {
+		if err := s.repo.LockChanges(txCtx, lbID); err != nil {
 			return err
 		}
-		latest, err := s.repo.LatestRevision(txCtx)
+		latest, err := s.repo.LatestRevision(txCtx, lbID)
 		if err != nil && !errors.Is(err, ErrNoRevision) {
 			return err
 		}
-		routes, err := s.repo.ListActiveRoutes(txCtx)
+		routes, err := s.repo.ListActiveRoutes(txCtx, lbID)
 		if err != nil {
 			return err
 		}
 		if latest != nil {
 			// Serve the stored revision right away, even if publishing a fresh one fails below.
-			s.storeIfNewer(latest)
+			st.storeIfNewer(latest)
 
-			recompiled, err := s.compiler.CompileJSON(routes, latest.RevisionNumber)
+			recompiled, err := s.compiler.CompileJSON(lbID, routes, latest.RevisionNumber)
 			if err != nil {
 				return err
 			}
@@ -233,141 +299,171 @@ func (s *Service) Init(ctx context.Context) error {
 				return nil
 			}
 		}
-		rev, err = s.publish(txCtx, "startup", routes)
+		rev, err = s.publish(txCtx, lbID, trigger, routes)
 		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	s.storeIfNewer(rev)
-	s.checkedAt.Store(time.Now().UnixNano())
+	st.storeIfNewer(rev)
+	st.checkedAt.Store(time.Now().UnixNano())
 	if reused {
-		logrus.WithFields(logrus.Fields{"revision": rev.RevisionNumber}).Info("Serving published config")
+		logrus.WithFields(logrus.Fields{"lb_id": lbID, "revision": rev.RevisionNumber}).Info("Serving published config")
 	} else {
-		logrus.WithFields(logrus.Fields{"trigger": "startup", "revision": rev.RevisionNumber}).Info("Published config")
+		logrus.WithFields(logrus.Fields{"trigger": trigger, "lb_id": lbID, "revision": rev.RevisionNumber}).Info("Published config")
 	}
 	return nil
 }
 
-// CurrentRevision returns the newest revision this instance has in memory, or nil before the
-// first one. Use LatestRevision where revisions published by other instances matter.
-func (s *Service) CurrentRevision() *ConfigRevision {
-	return s.current.Load()
+// CurrentRevision returns the newest revision of lbID this instance has in memory, or nil
+// before the first. Use LatestRevision where revisions published by other instances matter.
+func (s *Service) CurrentRevision(lbID string) *ConfigRevision {
+	if st := s.lookup(lbID); st != nil {
+		return st.current.Load()
+	}
+	return nil
 }
 
-// LatestRevision returns the newest published revision, including ones other controller
-// instances published. It asks the database at most once per revisionCheckInterval, or at once
-// when atLeast is newer than what this instance has (a pod is already running it). If the
-// database cannot be reached it keeps serving the revision in memory.
-func (s *Service) LatestRevision(ctx context.Context, atLeast int64) (*ConfigRevision, error) {
-	if rev, ok := s.cachedRevision(atLeast); ok {
+// NewestRevisionNumber returns the highest revision number this instance holds in memory
+// across all load balancers, or 0 before the first.
+func (s *Service) NewestRevisionNumber() int64 {
+	s.statesMu.Lock()
+	defer s.statesMu.Unlock()
+	var n int64
+	for _, st := range s.states {
+		if rev := st.current.Load(); rev != nil && rev.RevisionNumber > n {
+			n = rev.RevisionNumber
+		}
+	}
+	return n
+}
+
+// LatestRevision returns the newest published revision of lbID, including ones other
+// controller instances published. It asks the database at most once per revisionCheckInterval,
+// or at once when atLeast is newer than what this instance has (a pod is already running it).
+// If the database cannot be reached it keeps serving the revision in memory. It returns nil
+// when lbID has no published revision (or does not exist).
+func (s *Service) LatestRevision(ctx context.Context, lbID string, atLeast int64) (*ConfigRevision, error) {
+	st := s.lookup(lbID)
+	known := st != nil
+	if !known {
+		// Keep nothing in memory until the database confirms a revision exists, so requests
+		// for unknown load balancers cannot grow the map.
+		st = &lbState{}
+	}
+	if rev, ok := st.cachedRevision(atLeast); ok {
 		return rev, nil
 	}
-	s.refreshMu.Lock()
-	defer s.refreshMu.Unlock()
-	if rev, ok := s.cachedRevision(atLeast); ok {
+	st.refreshMu.Lock()
+	defer st.refreshMu.Unlock()
+	if rev, ok := st.cachedRevision(atLeast); ok {
 		return rev, nil // another request refreshed while this one waited
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, revisionCheckTimeout)
 	defer cancel()
 
-	cur := s.current.Load()
-	number, err := s.repo.LatestRevisionNumber(ctx)
+	cur := st.current.Load()
+	number, err := s.repo.LatestRevisionNumber(ctx, lbID)
 	if err == nil && number > 0 && (cur == nil || number > cur.RevisionNumber) {
 		var rev *ConfigRevision
-		if rev, err = s.repo.LatestRevision(ctx); err == nil {
-			s.storeIfNewer(rev)
+		if rev, err = s.repo.LatestRevision(ctx, lbID); err == nil {
+			if !known {
+				st = s.state(lbID)
+			}
+			st.storeIfNewer(rev)
 		}
 	}
-	s.checkedAt.Store(time.Now().UnixNano()) // also after a failure, so a database outage is not retried on every request
+	st.checkedAt.Store(time.Now().UnixNano()) // also after a failure, so a database outage is not retried on every request
 	if err != nil {
 		if cur == nil {
 			return nil, err
 		}
-		logrus.WithFields(logrus.Fields{"revision": cur.RevisionNumber}).WithError(err).Warn("Could not check for a newer config revision; serving the one in memory")
+		logrus.WithFields(logrus.Fields{"lb_id": lbID, "revision": cur.RevisionNumber}).WithError(err).Warn("Could not check for a newer config revision; serving the one in memory")
 	}
-	return s.current.Load(), nil
+	return st.current.Load(), nil
 }
 
 // cachedRevision returns the in-memory revision and whether it can be served without asking the database.
-func (s *Service) cachedRevision(atLeast int64) (*ConfigRevision, bool) {
-	cur := s.current.Load()
-	if time.Since(time.Unix(0, s.checkedAt.Load())) >= revisionCheckInterval {
+func (st *lbState) cachedRevision(atLeast int64) (*ConfigRevision, bool) {
+	cur := st.current.Load()
+	if time.Since(time.Unix(0, st.checkedAt.Load())) >= revisionCheckInterval {
 		return cur, false
 	}
 	return cur, atLeast == 0 || (cur != nil && cur.RevisionNumber >= atLeast)
 }
 
 // storeIfNewer makes rev the current revision unless this instance already has a newer one.
-func (s *Service) storeIfNewer(rev *ConfigRevision) {
+func (st *lbState) storeIfNewer(rev *ConfigRevision) {
 	for {
-		cur := s.current.Load()
+		cur := st.current.Load()
 		if cur != nil && cur.RevisionNumber >= rev.RevisionNumber {
 			return
 		}
-		if s.current.CompareAndSwap(cur, rev) {
+		if st.current.CompareAndSwap(cur, rev) {
 			return
 		}
 	}
 }
 
-// apply runs mutate, compiles the resulting state, validates it and saves it as a new
-// revision, all in one database transaction. Pods only ever see committed, valid revisions.
-// routeID names the route being written, for the duplicate-host check ("" for deletes).
-func (s *Service) apply(ctx context.Context, trigger, routeID string, mutate func(ctx context.Context) error) error {
+// apply runs mutate, compiles the load balancer's resulting state, validates it and saves it
+// as a new revision, all in one database transaction. Pods only ever see committed, valid
+// revisions. routeID names the route being written, for the duplicate-host check ("" for deletes).
+func (s *Service) apply(ctx context.Context, lbID, trigger, routeID string, mutate func(ctx context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
 	defer cancel()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	st := s.state(lbID)
+	st.mu.Lock()
+	defer st.mu.Unlock()
 
 	var published *ConfigRevision
 	err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
 		// Wait for changes on other instances first, so everything below sees their results.
-		if err := s.repo.LockChanges(txCtx); err != nil {
+		if err := s.repo.LockChanges(txCtx, lbID); err != nil {
 			return err
 		}
 		if err := mutate(txCtx); err != nil {
 			return err
 		}
 
-		routes, err := s.repo.ListActiveRoutes(txCtx)
+		routes, err := s.repo.ListActiveRoutes(txCtx, lbID)
 		if err != nil {
 			return err
 		}
 		if err := checkHostConflicts(routes, routeID); err != nil {
 			return err
 		}
-		published, err = s.publish(txCtx, trigger, routes)
+		published, err = s.publish(txCtx, lbID, trigger, routes)
 		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	s.storeIfNewer(published)
+	st.storeIfNewer(published)
 	return nil
 }
 
-// publish compiles routes into the next revision, validates it and saves it inside txCtx.
-func (s *Service) publish(txCtx context.Context, trigger string, routes []CaddyRoute) (*ConfigRevision, error) {
+// publish compiles routes into the next revision of lbID, validates it and saves it inside txCtx.
+func (s *Service) publish(txCtx context.Context, lbID, trigger string, routes []CaddyRoute) (*ConfigRevision, error) {
 	number, err := s.repo.NextRevisionNumber(txCtx)
 	if err != nil {
 		return nil, err
 	}
-	compiled, err := s.compiler.CompileJSON(routes, number)
+	compiled, err := s.compiler.CompileJSON(lbID, routes, number)
 	if err != nil {
 		return nil, fmt.Errorf("compilation failed: %w", err)
 	}
 	if err := s.validator.Validate(compiled); err != nil {
-		logrus.WithFields(logrus.Fields{"trigger": trigger}).WithError(err).Warn("Config failed validation, not publishing")
+		logrus.WithFields(logrus.Fields{"trigger": trigger, "lb_id": lbID}).WithError(err).Warn("Config failed validation, not publishing")
 		return nil, errConfigRejected(err)
 	}
 
 	rev := &ConfigRevision{
 		ID:             generateID("rev"),
+		LBID:           lbID,
 		RevisionNumber: number,
 		Trigger:        trigger,
 		CompiledJSON:   string(compiled),
@@ -381,10 +477,11 @@ func (s *Service) publish(txCtx context.Context, trigger string, routes []CaddyR
 }
 
 // buildRoute turns a request into a normalized, validated route. existing is nil on create.
-func buildRoute(id string, req CreateRouteRequest, existing *CaddyRoute) (*CaddyRoute, error) {
+func buildRoute(lbID, id string, req CreateRouteRequest, existing *CaddyRoute) (*CaddyRoute, error) {
 	now := time.Now().UTC()
 	route := &CaddyRoute{
 		ID:          id,
+		LBID:        lbID,
 		Name:        req.Name,
 		Domains:     req.Domains,
 		ListenPorts: req.ListenPorts,
