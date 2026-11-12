@@ -40,7 +40,11 @@ type Config struct {
 	ExternalNetworkID string // empty: the only external network
 	KeyName           string
 	PollInterval      time.Duration // how often to check a server's status (default 5s)
+	ClientIdleTTL     time.Duration // drop a project's cached client unused this long (default 1h)
 }
+
+// loginTimeout bounds one Keystone login. It runs on its own context, not the caller's.
+const loginTimeout = time.Minute
 
 // Provider creates load balancer VMs with gophercloud.
 type Provider struct {
@@ -51,25 +55,42 @@ type Provider struct {
 	flavor  map[string]string     // region name -> flavor ID
 	extNet  map[string]string     // region name -> external network ID
 	logins  singleflight.Group    // one Keystone login per key at a time
+
+	// newClients logs in for a project; tests replace it.
+	newClients func(ctx context.Context, projectID, region string) (*clientSet, error)
+	now        func() time.Time
 }
 
 var _ cloud.Provider = (*Provider)(nil)
 
 type clientSet struct {
-	compute *gophercloud.ServiceClient
-	network *gophercloud.ServiceClient
-	region  string
+	compute  *gophercloud.ServiceClient
+	network  *gophercloud.ServiceClient
+	region   string
+	lastUsed time.Time // guarded by Provider.mu
 }
 
 // New checks that clouds.yaml can be read. It does not authenticate yet.
 func New(cfg Config) (*Provider, error) {
-	if cfg.PollInterval <= 0 {
-		cfg.PollInterval = 5 * time.Second
-	}
 	if _, _, _, err := clouds.Parse(); err != nil {
 		return nil, fmt.Errorf("could not read clouds.yaml (set OS_CLOUD, and OS_CLIENT_CONFIG_FILE if it is not in ./ or ~/.config/openstack): %w", err)
 	}
-	return &Provider{cfg: cfg, clients: map[string]*clientSet{}, flavor: map[string]string{}, extNet: map[string]string{}}, nil
+	p := newProvider(cfg)
+	p.newClients = p.login
+	return p, nil
+}
+
+func newProvider(cfg Config) *Provider {
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 5 * time.Second
+	}
+	if cfg.ClientIdleTTL <= 0 {
+		cfg.ClientIdleTTL = time.Hour
+	}
+	return &Provider{
+		cfg: cfg, clients: map[string]*clientSet{}, flavor: map[string]string{}, extNet: map[string]string{},
+		now: time.Now,
+	}
 }
 
 func (p *Provider) Name() string          { return "openstack" }
@@ -102,11 +123,17 @@ func (p *Provider) clientsFor(ctx context.Context, projectID, regionID string) (
 		if c := p.cachedClients(key); c != nil {
 			return c, nil
 		}
-		c, err := p.login(ctx, projectID, region)
+		// Every caller waiting on this login shares its result, so it must not end when the
+		// first caller's request does (a closed browser tab would fail a worker's create).
+		loginCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), loginTimeout)
+		defer cancel()
+		c, err := p.newClients(loginCtx, projectID, region)
 		if err != nil {
 			return nil, err
 		}
 		p.mu.Lock()
+		c.lastUsed = p.now()
+		p.evictIdleLocked()
 		p.clients[key] = c
 		p.mu.Unlock()
 		return c, nil
@@ -117,10 +144,33 @@ func (p *Provider) clientsFor(ctx context.Context, projectID, regionID string) (
 	return v.(*clientSet), nil
 }
 
+// cachedClients returns the cached clients of key, or nil if there are none or they sat idle
+// longer than ClientIdleTTL (their project may be gone or access revoked; log in again).
 func (p *Provider) cachedClients(key string) *clientSet {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.clients[key]
+	c := p.clients[key]
+	if c == nil {
+		return nil
+	}
+	now := p.now()
+	if now.Sub(c.lastUsed) > p.cfg.ClientIdleTTL {
+		delete(p.clients, key)
+		return nil
+	}
+	c.lastUsed = now
+	return c
+}
+
+// evictIdleLocked drops every client idle longer than ClientIdleTTL, so the cache holds only
+// projects in use. Runs on each new login; p.mu must be held.
+func (p *Provider) evictIdleLocked() {
+	now := p.now()
+	for key, c := range p.clients {
+		if now.Sub(c.lastUsed) > p.cfg.ClientIdleTTL {
+			delete(p.clients, key)
+		}
+	}
 }
 
 // login authenticates to Keystone with a token scoped to projectID.

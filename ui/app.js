@@ -501,7 +501,12 @@ function renderLBCreate(seq) {
       </form>
     </div>`);
 
-  networkPicker.mount(document.getElementById('network-field'), q()); // ui/networks.js
+  // Keep Create disabled until the picker has loaded (or fallen back to a text field), so the
+  // form is never sent without a network_id field.
+  const submitBtn = document.querySelector('#lb-form button[type=submit]');
+  submitBtn.disabled = true;
+  networkPicker.mount(document.getElementById('network-field'), q()) // ui/networks.js
+    .finally(() => { submitBtn.disabled = false; });
 
   document.getElementById('lb-form').addEventListener('submit', async (e) => {
     e.preventDefault();

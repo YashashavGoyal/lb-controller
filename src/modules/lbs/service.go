@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -21,9 +19,6 @@ import (
 // ErrNotFound is returned for a load balancer that does not exist or belongs to another
 // project: both look the same, so IDs of other tenants cannot be probed.
 var ErrNotFound = apperror.NotFound("Load balancer not found")
-
-// CodeCloudError is the error code for a failed OpenStack call.
-const CodeCloudError = "CLOUD_ERROR"
 
 // ErrNameTaken is returned when the project already has a load balancer with that name in the region.
 var ErrNameTaken = apperror.Conflict("A load balancer with this name already exists in this project and region")
@@ -83,14 +78,14 @@ func (s *Service) Create(ctx context.Context, scope tenant.Scope, req CreateRequ
 	case networkID != "" && !tenant.ValidID(networkID):
 		return nil, apperror.Validation("invalid input data: network_id must be at most 64 letters, digits, '-' or '_'")
 	}
-	if err := s.checkRegion(scope); err != nil {
+	if err := cloud.AppError(s.provider.CheckRegion(scope.RegionID), ""); err != nil {
 		return nil, err
 	}
 	// The console only offers the project's networks, but the API is not the console: check
 	// that the network is the project's own or shared before saving anything.
 	if networkID != "" {
 		if err := s.provider.CheckNetwork(ctx, scope.ProjectID, scope.RegionID, networkID); err != nil {
-			return nil, cloudError(err, "Could not check the network with OpenStack")
+			return nil, cloud.AppError(err, "Could not check the network with OpenStack")
 		}
 	}
 
@@ -121,26 +116,6 @@ func (s *Service) Create(ctx context.Context, scope tenant.Scope, req CreateRequ
 	s.worker.Kick()
 	logrus.WithFields(logrus.Fields{"lb_id": lb.ID, "project_id": scope.ProjectID, "region_id": scope.RegionID}).Info("Created load balancer; provisioning its VM")
 	return lb, nil
-}
-
-// cloudError maps a provider error: a *cloud.UserError is the tenant's to fix (422), anything
-// else is OpenStack failing (502, with the cause kept for the logs only).
-func cloudError(err error, msg string) error {
-	var ue *cloud.UserError
-	if errors.As(err, &ue) {
-		return apperror.Validation("invalid input data: " + ue.Msg)
-	}
-	return &apperror.AppError{Status: http.StatusBadGateway, Message: msg, Code: CodeCloudError, Err: err}
-}
-
-func (s *Service) checkRegion(scope tenant.Scope) error {
-	if err := s.provider.CheckRegion(scope.RegionID); err != nil {
-		if errors.Is(err, cloud.ErrInvalidRegion) {
-			return apperror.Validation("invalid input data: region_id " + scope.RegionID + " is not served by this controller")
-		}
-		return err
-	}
-	return nil
 }
 
 // Get returns a load balancer of scope.

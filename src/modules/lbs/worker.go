@@ -265,6 +265,10 @@ func (w *Worker) create(ctx, parent context.Context, j *job) {
 			_ = j.finish(ctx, StatePendingCreate, StateError, "")
 			return // state is PENDING_DELETE: Finish only released the lease
 		}
+		if errors.Is(err, errLeaseLost) {
+			log.Warn("Lost the lease after the VM was up; the replica that holds it now finishes the create")
+			return
+		}
 		// The VM is fine; only recording it failed. Retry: the create resumes and finds it all made.
 		log.WithError(err).Error("Could not record the new load balancer VM; retrying")
 		j.release()
@@ -274,11 +278,17 @@ func (w *Worker) create(ctx, parent context.Context, j *job) {
 		_ = j.finish(ctx, StatePendingCreate, StateError, "")
 		return
 	}
+	// Another replica holds the lease now and is working on these same objects: stop without
+	// touching them. Cleaning up here would delete the VM it is building.
+	if errors.Is(err, errLeaseLost) {
+		log.Warn("Lost the lease while creating; the replica that holds it now continues")
+		return
+	}
 	if ctx.Err() != nil {
 		if parent.Err() != nil {
 			j.release() // shutting down: another run resumes the create
 		}
-		return
+		return // otherwise the lease was lost (keepLease cancelled ctx): same as above
 	}
 
 	// The create failed: remove what was made, keep the error for the tenant.

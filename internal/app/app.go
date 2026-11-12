@@ -106,8 +106,13 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 		PollInterval:  cfg.DataPlane.PollInterval,
 	})
 	if err != nil {
-		db.Close()
-		return nil, err
+		if provider.Name() == "openstack" {
+			db.Close()
+			return nil, err
+		}
+		// The fake cloud never boots a VM, so lb-node's rules on these values do not apply.
+		logrus.WithError(err).Warn("VM user data settings would be rejected by lb-node; fine for the fake cloud, fix before CLOUD_PROVIDER=openstack")
+		userData = nil
 	}
 	lbRepo := lbs.NewRepository(db)
 	worker := lbs.NewWorker(lbRepo, provider, routeSvc, lbs.WorkerConfig{UserData: userData})
