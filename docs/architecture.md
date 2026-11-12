@@ -50,6 +50,10 @@ One master key covers every tenant, so there is no token per tenant to store. Th
 | `lb-system` | Control plane only; users cannot see or edit it | Admin SSH, control plane access |
 | `lb-user-<lb_id>` | User can edit | 80/443 TCP and 443 UDP by default |
 
+*Now:* one group per LB, named `<lb_id>`, created in the user's project with 80/443 TCP and 443 UDP. `lb-system` comes with the agent (Phase 3).
+
+**Provisioning.** `POST /lbs` saves the LB as `PENDING_CREATE` and returns. A worker in each controller replica claims pending LBs with a lease (`FOR UPDATE SKIP LOCKED`), creates security group, port, server and floating IP in the user's project through gophercloud, and records each object as soon as it exists, so a crash resumes instead of leaking. Success is `ACTIVE`; a failure removes what was made and is `ERROR` with the reason. `DELETE` is `PENDING_DELETE` until the objects are gone, then the row is removed.
+
 ## 4. Failure handling
 
 | Failure | What happens | Downtime |

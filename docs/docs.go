@@ -123,7 +123,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Creates a load balancer in the project and region and publishes its first config\n(no routes: every host gets 404 until routes are added).",
+                "description": "Saves the load balancer as PENDING_CREATE, publishes its first config (no routes: every\nhost gets 404 until routes are added) and starts building its VM in the project. Poll\nGET /api/v1/lbs/{lb_id} until the state is ACTIVE (floating_ip set) or ERROR (error set).",
                 "consumes": [
                     "application/json"
                 ],
@@ -161,7 +161,7 @@ const docTemplate = `{
                 ],
                 "responses": {
                     "201": {
-                        "description": "Load balancer created",
+                        "description": "Load balancer saved; VM being created",
                         "schema": {
                             "allOf": [
                                 {
@@ -269,7 +269,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Deletes the load balancer with its routes, config revisions and pod status.",
+                "description": "Marks the load balancer PENDING_DELETE. Its VM, security group, port and floating IP are\ndeleted in the background, then the load balancer with its routes, revisions and pod status.",
                 "produces": [
                     "application/json"
                 ],
@@ -301,8 +301,8 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
-                    "200": {
-                        "description": "Load balancer deleted",
+                    "202": {
+                        "description": "Load balancer being deleted",
                         "schema": {
                             "$ref": "#/definitions/response.SuccessBody"
                         }
@@ -984,6 +984,65 @@ const docTemplate = `{
                 }
             }
         },
+        "/api/v1/networks": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "The project's own and shared networks with a subnet (never external ones or another\nproject's). The console offers these when creating a load balancer; POST /api/v1/lbs\nchecks the chosen network_id again, so this list is a convenience, not the guard.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "networks"
+                ],
+                "summary": "List networks a new load balancer can use",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/networks.ListResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Missing project_id or region_id",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "Region not served (VALIDATION_ERROR)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "502": {
+                        "description": "OpenStack call failed (CLOUD_ERROR)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
         "/healthz": {
             "get": {
                 "produces": [
@@ -1092,6 +1151,26 @@ const docTemplate = `{
         }
     },
     "definitions": {
+        "cloud.Network": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "shared": {
+                    "type": "boolean"
+                },
+                "subnets": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
         "dataplane.PodStatus": {
             "type": "object",
             "properties": {
@@ -1194,7 +1273,7 @@ const docTemplate = `{
                     "example": "customer-portal"
                 },
                 "network_id": {
-                    "description": "OpenStack network the load balancer reaches backends on. Optional until VMs are created.",
+                    "description": "OpenStack network the VM is attached to: the project's own or a shared one (see\nGET /api/v1/networks). Required with the openstack cloud provider.",
                     "type": "string",
                     "example": "6f1c0b0e-2b8a-4a51-9a52-1d2c3e4f5a6b"
                 }
@@ -1237,11 +1316,11 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "error": {
-                    "description": "why the last provisioning step failed",
+                    "description": "why the last create or delete step failed",
                     "type": "string"
                 },
                 "floating_ip": {
-                    "description": "public address, once a VM exists",
+                    "description": "public address, once the VM is up",
                     "type": "string"
                 },
                 "id": {
@@ -1253,7 +1332,11 @@ const docTemplate = `{
                     "example": "customer-portal"
                 },
                 "network_id": {
-                    "description": "user network the LB reaches backends on (used once VMs are created)",
+                    "description": "user network the VM gets its port on",
+                    "type": "string"
+                },
+                "private_ip": {
+                    "description": "VM address on NetworkID",
                     "type": "string"
                 },
                 "project_id": {
@@ -1264,14 +1347,51 @@ const docTemplate = `{
                     "type": "string",
                     "example": "1"
                 },
+                "server_id": {
+                    "description": "the VM, in the tenant's project",
+                    "type": "string"
+                },
                 "state": {
                     "type": "string",
                     "enum": [
-                        "ACTIVE"
+                        "PENDING_CREATE",
+                        "ACTIVE",
+                        "PENDING_DELETE",
+                        "ERROR"
                     ]
                 },
                 "updated_at": {
                     "type": "string"
+                }
+            }
+        },
+        "networks.ListMeta": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                }
+            }
+        },
+        "networks.ListResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/cloud.Network"
+                    }
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Networks fetched"
+                },
+                "meta": {
+                    "$ref": "#/definitions/networks.ListMeta"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
                 }
             }
         },

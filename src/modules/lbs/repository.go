@@ -4,18 +4,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/lb/control-plane/internal/cloud"
 	"github.com/lb/control-plane/internal/database"
 	"github.com/lb/control-plane/internal/tenant"
 )
 
-var _ Store = (*Repository)(nil)
+var (
+	_ Store    = (*Repository)(nil)
+	_ JobStore = (*Repository)(nil)
+)
 
-// Repository is the PostgreSQL implementation of Store. Every query is limited to one
-// project and region, so a load balancer of another project is never found.
+// Repository is the PostgreSQL implementation of Store and JobStore. Every Store query is
+// limited to one project and region, so a load balancer of another project is never found.
 type Repository struct {
 	db *database.DB
 }
@@ -25,13 +30,15 @@ func NewRepository(db *database.DB) *Repository {
 }
 
 const selectLB = `
-	SELECT id, project_id, region_id, name, state, network_id, floating_ip, error, created_at, updated_at
+	SELECT id, project_id, region_id, name, state, network_id, server_id, private_ip, floating_ip, error,
+	       security_group_id, port_id, floating_ip_id, created_at, updated_at
 	FROM lbs
 `
 
 func scanLB(row pgx.Row) (*LoadBalancer, error) {
 	var lb LoadBalancer
-	err := row.Scan(&lb.ID, &lb.ProjectID, &lb.RegionID, &lb.Name, &lb.State, &lb.NetworkID, &lb.FloatingIP, &lb.Error, &lb.CreatedAt, &lb.UpdatedAt)
+	err := row.Scan(&lb.ID, &lb.ProjectID, &lb.RegionID, &lb.Name, &lb.State, &lb.NetworkID, &lb.ServerID, &lb.PrivateIP,
+		&lb.FloatingIP, &lb.Error, &lb.SecurityGroupID, &lb.PortID, &lb.FloatingIPID, &lb.CreatedAt, &lb.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +91,7 @@ func (r *Repository) List(ctx context.Context, scope tenant.Scope) ([]LoadBalanc
 	return out, rows.Err()
 }
 
-// Delete removes load balancer id of scope. Its routes, revisions and pod status cascade.
+// Delete removes load balancer id of scope at once. Its routes, revisions and pod status cascade.
 func (r *Repository) Delete(ctx context.Context, scope tenant.Scope, id string) error {
 	tag, err := r.db.Conn(ctx).Exec(ctx, `DELETE FROM lbs WHERE project_id = $1 AND region_id = $2 AND id = $3`,
 		scope.ProjectID, scope.RegionID, id)
@@ -95,4 +102,109 @@ func (r *Repository) Delete(ctx context.Context, scope tenant.Scope, id string) 
 		return ErrNotFound
 	}
 	return nil
+}
+
+// MarkDeleting moves load balancer id of scope to PENDING_DELETE, whatever its state.
+func (r *Repository) MarkDeleting(ctx context.Context, scope tenant.Scope, id string) error {
+	tag, err := r.db.Conn(ctx).Exec(ctx, `
+		UPDATE lbs SET state = $4, error = '', updated_at = NOW()
+		WHERE project_id = $1 AND region_id = $2 AND id = $3
+	`, scope.ProjectID, scope.RegionID, id, StatePendingDelete)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- Worker jobs. These are not limited to one project: the worker serves every tenant. ---
+
+// Claim takes the oldest PENDING_CREATE or PENDING_DELETE load balancer that no live lease
+// holds, and leases it to owner for lease. It returns nil when there is no work.
+// SKIP LOCKED lets several replicas claim at once without waiting on each other.
+func (r *Repository) Claim(ctx context.Context, owner string, lease time.Duration) (*LoadBalancer, error) {
+	var lb *LoadBalancer
+	err := r.db.WithTx(ctx, func(ctx context.Context) error {
+		var err error
+		lb, err = scanLB(r.db.Conn(ctx).QueryRow(ctx, selectLB+`
+			WHERE state IN ($1, $2) AND (claimed_until IS NULL OR claimed_until < NOW())
+			ORDER BY updated_at, id
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		`, StatePendingCreate, StatePendingDelete))
+		if err != nil {
+			return err
+		}
+		_, err = r.db.Conn(ctx).Exec(ctx, `
+			UPDATE lbs SET claimed_by = $2, claimed_until = NOW() + make_interval(secs => $3) WHERE id = $1
+		`, lb.ID, owner, lease.Seconds())
+		return err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return lb, err
+}
+
+// errLeaseLost means another replica now holds the load balancer, or it is gone.
+var errLeaseLost = errors.New("lease on load balancer lost")
+
+func leaseKept(tag pgconn.CommandTag, err error) error {
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errLeaseLost
+	}
+	return nil
+}
+
+// Renew extends owner's lease on id.
+func (r *Repository) Renew(ctx context.Context, id, owner string, lease time.Duration) error {
+	return leaseKept(r.db.Conn(ctx).Exec(ctx, `
+		UPDATE lbs SET claimed_until = NOW() + make_interval(secs => $3) WHERE id = $1 AND claimed_by = $2
+	`, id, owner, lease.Seconds()))
+}
+
+// SaveResources stores the OpenStack objects of id and returns its current state, so a
+// create learns that a delete was asked for meanwhile.
+func (r *Repository) SaveResources(ctx context.Context, id, owner string, res cloud.Resources) (string, error) {
+	var state string
+	err := r.db.Conn(ctx).QueryRow(ctx, `
+		UPDATE lbs SET security_group_id = $3, port_id = $4, private_ip = $5, server_id = $6,
+		               floating_ip_id = $7, floating_ip = $8, updated_at = NOW()
+		WHERE id = $1 AND claimed_by = $2
+		RETURNING state
+	`, id, owner, res.SecurityGroupID, res.PortID, res.PrivateIP, res.ServerID, res.FloatingIPID, res.FloatingIP).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", errLeaseLost
+	}
+	return state, err
+}
+
+// Finish moves id from state from to state to with message msg (empty clears the error) and
+// releases the lease. If the state is no longer from (a delete came in), it only releases.
+func (r *Repository) Finish(ctx context.Context, id, owner, from, to, msg string) error {
+	return leaseKept(r.db.Conn(ctx).Exec(ctx, `
+		UPDATE lbs SET state = CASE WHEN state = $3 THEN $4 ELSE state END,
+		               error = CASE WHEN state = $3 THEN $5 ELSE error END,
+		               claimed_by = '', claimed_until = NULL, updated_at = NOW()
+		WHERE id = $1 AND claimed_by = $2
+	`, id, owner, from, to, msg))
+}
+
+// RetryLater keeps the lease for after (so no replica picks id up before then), records msg
+// and gives up ownership.
+func (r *Repository) RetryLater(ctx context.Context, id, owner, msg string, after time.Duration) error {
+	return leaseKept(r.db.Conn(ctx).Exec(ctx, `
+		UPDATE lbs SET error = $3, claimed_by = '', claimed_until = NOW() + make_interval(secs => $4)
+		WHERE id = $1 AND claimed_by = $2
+	`, id, owner, msg, after.Seconds()))
+}
+
+// Remove deletes the row of id once its VM is gone. Routes, revisions and pods cascade.
+func (r *Repository) Remove(ctx context.Context, id, owner string) error {
+	return leaseKept(r.db.Conn(ctx).Exec(ctx, `DELETE FROM lbs WHERE id = $1 AND claimed_by = $2`, id, owner))
 }

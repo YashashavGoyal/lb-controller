@@ -82,7 +82,7 @@ func TestDocumentationEndpoints(t *testing.T) {
 
 func TestDashboardServedFromEmbeddedFiles(t *testing.T) {
 	h := setupTestServer()
-	for _, path := range []string{"/", "/app.js", "/style.css", "/ui/index.html", "/ui"} {
+	for _, path := range []string{"/", "/app.js", "/networks.js", "/style.css", "/ui/index.html", "/ui"} {
 		rec := do(h, http.MethodGet, path, nil)
 		if rec.Code != http.StatusOK && rec.Code != http.StatusMovedPermanently {
 			t.Fatalf("expected %s to be served, got %d", path, rec.Code)

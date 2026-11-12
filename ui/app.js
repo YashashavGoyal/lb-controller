@@ -134,8 +134,42 @@ function targetsOf(routes) { return routes.flatMap(r => (r.pool?.targets || []).
 // ===== SMALL COMPONENTS =====
 function stateBadge(state) {
   const kind = { ACTIVE: 'good', ERROR: 'bad' }[state] || 'warn';
-  const label = { ACTIVE: 'Active', ERROR: 'Error' }[state] || (state || 'Unknown').toLowerCase().replace(/_/g, ' ');
-  return `<span class="badge ${kind}"><span class="status-dot ${kind}"></span>${esc(label)}</span>`;
+  const label = { ACTIVE: 'Active', ERROR: 'Failed', PENDING_CREATE: 'Creating', PENDING_DELETE: 'Deleting' }[state] || (state || 'Unknown').toLowerCase().replace(/_/g, ' ');
+  const dot = isPending(state) ? '<span class="spinner"></span>' : `<span class="status-dot ${kind}"></span>`;
+  return `<span class="badge ${kind}">${dot}${esc(label)}</span>`;
+}
+function isPending(state) { return state === 'PENDING_CREATE' || state === 'PENDING_DELETE'; }
+
+// While a load balancer is being created or deleted, re-render the page every few seconds.
+let refreshTimer = null;
+function refreshWhile(pending, seq) {
+  clearTimeout(refreshTimer);
+  if (!pending) return;
+  refreshTimer = setTimeout(() => { if (seq === renderSeq) rerender(); }, 4000);
+}
+
+// lbProgress shows how far the VM of a load balancer has got, or why it failed.
+function lbProgress(lb) {
+  if (lb.state === 'ERROR') {
+    const leftovers = Boolean(lb.server_id || lb.private_ip || lb.floating_ip);
+    return `<div class="notice bad"><strong>The load balancer could not be created.</strong> ${esc(lb.error || 'No reason was recorded.')}
+      <div class="notice-sub">${leftovers
+        ? 'Some of its resources may still exist in your project (VM, port or public IP). Delete this load balancer to remove them.'
+        : 'Nothing was left running in your project. Delete it and try again.'}</div></div>`;
+  }
+  if (lb.state === 'PENDING_DELETE') {
+    return `<div class="notice warn"><span class="spinner"></span> <strong>Deleting.</strong> Removing the VM, public IP, port and security group from your project.${lb.error ? `<div class="notice-sub">${esc(lb.error)}</div>` : ''}</div>`;
+  }
+  if (lb.state !== 'PENDING_CREATE') return '';
+  const steps = [
+    ['Network port', Boolean(lb.private_ip)],
+    ['VM created', Boolean(lb.server_id)],
+    ['VM running with a public IP', Boolean(lb.floating_ip)],
+  ];
+  const current = steps.findIndex(([, done]) => !done);
+  return `<div class="notice warn"><strong>Creating the VM in your project.</strong> This usually takes a minute or two; this page updates by itself.
+    <ol class="steps">${steps.map(([label, done], i) =>
+      `<li class="${done ? 'done' : i === current ? 'now' : ''}">${done ? '✓' : i === current ? '<span class="spinner"></span>' : '○'} ${label}</li>`).join('')}</ol></div>`;
 }
 function podBadge(state) {
   const kind = { current: 'good', updating: 'warn', stale: 'bad' }[state] || '';
@@ -254,20 +288,34 @@ const pages = [
   [/^#\/system$/, renderSystem],
 ];
 
+let currentPage = null;
 function route() {
   const hash = location.hash || '#/overview';
   const seq = ++renderSeq;
+  clearTimeout(refreshTimer);
   for (const [re, fn] of pages) {
     const m = hash.match(re);
     if (m) {
       document.getElementById('view').innerHTML = '<div class="skeleton">Loading…</div>';
-      Promise.resolve(fn(...m.slice(1).map(v => v && decodeURIComponent(v)), seq))
+      const args = m.slice(1).map(v => v && decodeURIComponent(v));
+      currentPage = { fn, args };
+      Promise.resolve(fn(...args, seq))
         .catch(e => renderInto(seq, errorView(e)));
       window.scrollTo(0, 0);
       return;
     }
   }
   location.replace('#/overview');
+}
+
+// rerender refreshes the current page in place: no loading skeleton, no scroll.
+function rerender() {
+  if (!currentPage) return;
+  const seq = ++renderSeq;
+  Promise.resolve(currentPage.fn(...currentPage.args, seq)).catch(e => {
+    if (e.status === 404 && location.hash.startsWith('#/lbs/')) { location.hash = '#/lbs'; return; } // deleted meanwhile
+    renderInto(seq, errorView(e));
+  });
 }
 
 // ===== PAGE: OVERVIEW =====
@@ -404,14 +452,16 @@ async function renderLBList(seq) {
   const rows = lbs.map((lb, i) => `
     <tr class="clickable" onclick="location.hash='#/lbs/${enc(lb.id)}'">
       <td><div class="cell-main">${esc(lb.name)}</div><div class="cell-sub">${esc(lb.id)}</div></td>
-      <td>${stateBadge(lb.state)}</td>
+      <td>${stateBadge(lb.state)}${lb.state === 'ERROR' && lb.error ? `<div class="cell-sub bad-text" title="${esc(lb.error)}">${esc(lb.error.length > 60 ? lb.error.slice(0, 60) + '…' : lb.error)}</div>` : ''}</td>
       <td class="num">${counts[i] ?? '—'}</td>
-      <td>${lb.floating_ip ? `<span class="mono">${esc(lb.floating_ip)}</span>` : '<span class="faint">Assigned when the VM is created</span>'}</td>
+      <td>${lb.floating_ip ? `<span class="mono">${esc(lb.floating_ip)}</span>` : `<span class="faint">${lb.state === 'PENDING_CREATE' ? 'Assigning…' : '—'}</span>`}</td>
+      <td>${lb.private_ip ? `<span class="mono">${esc(lb.private_ip)}</span>` : '<span class="faint">—</span>'}</td>
       <td class="faint">${dateTime(lb.created_at)}</td>
     </tr>`).join('');
   renderInto(seq, head + `<div class="card card-flush"><div class="table-wrap"><table class="table">
-    <thead><tr><th>Name</th><th>State</th><th class="num">Routes</th><th>Public IP</th><th>Created</th></tr></thead>
+    <thead><tr><th>Name</th><th>State</th><th class="num">Routes</th><th>Public IP</th><th>Private IP</th><th>Created</th></tr></thead>
     <tbody>${rows}</tbody></table></div></div>`);
+  refreshWhile(lbs.some(lb => isPending(lb.state)), seq);
 }
 
 // ===== PAGE: CREATE LOAD BALANCER =====
@@ -433,9 +483,9 @@ function renderLBCreate(seq) {
             <span class="field-hint">Unique in this project and region. Letters, digits, spaces, dots, dashes and underscores.</span>
           </label>
           <label class="field">
-            <span class="field-label">Network ID <span class="faint">(optional)</span></span>
-            <input class="input mono" name="network_id" maxlength="64" placeholder="OpenStack network your backends are on" autocomplete="off" />
-            <span class="field-hint">The load balancer reaches your backends over this network once VMs are created automatically.</span>
+            <span class="field-label">Network</span>
+            <span id="network-field"></span>
+            <span class="field-hint">The load balancer's VM gets an address on this network and reaches your backends over it. The network needs a router to the external network for the public IP.</span>
           </label>
         </div>
         <div class="form-section">
@@ -451,6 +501,8 @@ function renderLBCreate(seq) {
       </form>
     </div>`);
 
+  networkPicker.mount(document.getElementById('network-field'), q()); // ui/networks.js
+
   document.getElementById('lb-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const f = e.target;
@@ -458,11 +510,13 @@ function renderLBCreate(seq) {
     errEl.hidden = true;
     const name = f.name.value.trim();
     if (!name) { errEl.textContent = 'Give the load balancer a name.'; errEl.hidden = false; return; }
+    const networkId = (f.network_id?.value || '').trim();
+    if (f.network_id?.required && !networkId) { errEl.textContent = 'Choose the network for the load balancer.'; errEl.hidden = false; return; }
     const btn = f.querySelector('button[type=submit]');
     btn.disabled = true;
     try {
-      const lb = await data.createLB({ name, network_id: f.network_id.value.trim() });
-      toast('good', `Load balancer "${lb.name}" created`);
+      const lb = await data.createLB({ name, network_id: networkId });
+      toast('good', `Creating load balancer "${lb.name}"`);
       location.hash = `#/lbs/${enc(lb.id)}`;
     } catch (err) {
       errEl.textContent = err.message; errEl.hidden = false; btn.disabled = false;
@@ -490,8 +544,8 @@ async function renderLBDetail(id, tab, seq) {
 
   const head = pageHead(
     `<span class="title-row">${esc(lb.name)} ${stateBadge(lb.state)}</span>`,
-    `<span class="mono">${esc(lb.id)}</span> · region ${esc(lb.region_id)} · created ${ago(lb.created_at)}${lb.floating_ip ? ` · <span class="mono">${esc(lb.floating_ip)}</span>` : ''}`,
-    `<a class="btn btn-primary" href="#/lbs/${enc(id)}/routes/new">${icon.plus}Add route</a>
+    `<span class="mono">${esc(lb.id)}</span> · region ${esc(lb.region_id)} · created ${ago(lb.created_at)}${lb.floating_ip ? ` · public <span class="mono">${esc(lb.floating_ip)}</span>` : ''}${lb.private_ip ? ` · private <span class="mono">${esc(lb.private_ip)}</span>` : ''}`,
+    lb.state === 'PENDING_DELETE' ? '' : `${lb.state === 'ERROR' ? '' : `<a class="btn btn-primary" href="#/lbs/${enc(id)}/routes/new">${icon.plus}Add route</a>`}
      <button class="btn btn-danger" onclick="removeLB('${esc(lb.id)}', ${esc(JSON.stringify(lb.name))})">${icon.trash}Delete</button>`);
 
   const kpis = `<div class="grid grid-kpi">
@@ -513,7 +567,8 @@ async function renderLBDetail(id, tab, seq) {
   else if (tab === 'config') body = '<div class="card"><div class="card-head"><span class="card-title">Compiled Caddy config</span><button class="btn btn-sm" onclick="copyConfig()">' + icon.copy + 'Copy</button></div><pre class="code" id="config-json">Loading…</pre></div>';
   else body = routesTab(lb, b.routes);
 
-  if (!renderInto(seq, head + kpis + tabsHtml + body)) return;
+  if (!renderInto(seq, head + lbProgress(lb) + kpis + tabsHtml + body)) return;
+  refreshWhile(isPending(lb.state) && tab !== 'config', seq);
   if (tab === 'config') {
     data.preview(id)
       .then(cfg => { const el = document.getElementById('config-json'); if (el) el.textContent = JSON.stringify(cfg, null, 2); })
@@ -620,7 +675,7 @@ async function removeLB(id, name) {
   if (!confirm(`Delete load balancer "${name}" and all its routes? This cannot be undone.`)) return;
   try {
     await data.deleteLB(id);
-    toast('good', `Load balancer "${name}" deleted`);
+    toast('good', `Deleting load balancer "${name}"`);
     location.hash = '#/lbs';
   } catch (e) { toast('bad', 'Delete failed: ' + e.message); }
 }

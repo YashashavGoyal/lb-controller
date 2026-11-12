@@ -65,15 +65,16 @@ func (h *Handler) RequireLB(next http.Handler) http.Handler {
 // Create godoc
 //
 //	@Summary		Create a load balancer
-//	@Description	Creates a load balancer in the project and region and publishes its first config
-//	@Description	(no routes: every host gets 404 until routes are added).
+//	@Description	Saves the load balancer as PENDING_CREATE, publishes its first config (no routes: every
+//	@Description	host gets 404 until routes are added) and starts building its VM in the project. Poll
+//	@Description	GET /api/v1/lbs/{lb_id} until the state is ACTIVE (floating_ip set) or ERROR (error set).
 //	@Tags			loadbalancers
 //	@Accept			json
 //	@Produce		json
 //	@Param			project_id	query		string									true	"OpenStack project ID"
 //	@Param			region_id	query		string									true	"Region ID"
 //	@Param			body		body		CreateRequest							true	"Load balancer"
-//	@Success		201			{object}	response.SuccessBody{data=LoadBalancer}	"Load balancer created"
+//	@Success		201			{object}	response.SuccessBody{data=LoadBalancer}	"Load balancer saved; VM being created"
 //	@Failure		400			{object}	response.ErrorBody						"Missing project_id or region_id, or malformed JSON"
 //	@Failure		409			{object}	response.ErrorBody						"Name already used in this project and region (CONFLICT)"
 //	@Failure		422			{object}	response.ErrorBody						"Invalid input (VALIDATION_ERROR)"
@@ -149,13 +150,14 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 // Delete godoc
 //
 //	@Summary		Delete a load balancer
-//	@Description	Deletes the load balancer with its routes, config revisions and pod status.
+//	@Description	Marks the load balancer PENDING_DELETE. Its VM, security group, port and floating IP are
+//	@Description	deleted in the background, then the load balancer with its routes, revisions and pod status.
 //	@Tags			loadbalancers
 //	@Produce		json
 //	@Param			project_id	query		string					true	"OpenStack project ID"
 //	@Param			region_id	query		string					true	"Region ID"
 //	@Param			lb_id		path		string					true	"Load balancer ID"
-//	@Success		200			{object}	response.SuccessBody	"Load balancer deleted"
+//	@Success		202			{object}	response.SuccessBody	"Load balancer being deleted"
 //	@Failure		404			{object}	response.ErrorBody		"Not found in this project and region (NOT_FOUND)"
 //	@Security		BearerAuth
 //	@Router			/api/v1/lbs/{lb_id} [delete]
@@ -168,5 +170,5 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	response.WriteOK(w, "Load balancer deleted", nil, nil)
+	response.Write(w, http.StatusAccepted, "Load balancer is being deleted", nil, nil)
 }

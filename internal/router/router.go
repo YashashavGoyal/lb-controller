@@ -15,6 +15,7 @@ import (
 	"github.com/lb/control-plane/internal/middleware"
 	"github.com/lb/control-plane/src/modules/dataplane"
 	"github.com/lb/control-plane/src/modules/lbs"
+	"github.com/lb/control-plane/src/modules/networks"
 	"github.com/lb/control-plane/src/modules/routes"
 )
 
@@ -27,6 +28,7 @@ type Deps struct {
 	HealthHandler    *health.Handler
 	DocsHandler      *docs.Handler
 	LBsHandler       *lbs.Handler // nil also leaves the per-LB route and pod endpoints unregistered
+	NetworksHandler  *networks.Handler
 	RoutesHandler    *routes.Handler
 	DataPlaneHandler *dataplane.Handler
 
@@ -55,6 +57,8 @@ func New(d Deps) http.Handler {
 				func(r chi.Router) { dataplane.MountPerLB(r, dataPlane) },
 			},
 		})
+		// Networks a new load balancer can use: a lookup for the console, not part of the LB API.
+		networks.MountRoutes(r, d.NetworksHandler)
 		// Pods fetch their config here with the data-plane token.
 		dataplane.MountRoutes(r, dataPlane)
 	})
@@ -71,6 +75,7 @@ func mountUI(r chi.Router, ui fs.FS) {
 	fileServer := http.FileServerFS(ui)
 	r.Get("/", fileServer.ServeHTTP)
 	r.Get("/app.js", fileServer.ServeHTTP)
+	r.Get("/networks.js", fileServer.ServeHTTP)
 	r.Get("/style.css", fileServer.ServeHTTP)
 	r.Get("/ui", http.RedirectHandler("/ui/", http.StatusMovedPermanently).ServeHTTP)
 	r.Handle("/ui/*", http.StripPrefix("/ui", fileServer))

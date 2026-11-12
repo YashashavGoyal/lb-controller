@@ -401,6 +401,7 @@ data:
             "header": {
               "Authorization": ["Bearer {env.DATAPLANE_TOKEN}"],
               "X-Pod-Name": ["{env.POD_NAME}"],
+              "X-LB-ID": ["${LB_ID}"],
               "X-Config-Revision": ["0"]
             },
             "timeout": "${poll}"

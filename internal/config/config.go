@@ -15,6 +15,7 @@ type Config struct {
 	Server    ServerConfig
 	Storage   StorageConfig
 	DataPlane DataPlaneConfig
+	Cloud     CloudConfig
 }
 
 type ServerConfig struct {
@@ -38,6 +39,25 @@ type DataPlaneConfig struct {
 	PollInterval time.Duration // how often each pod asks for a new config
 }
 
+// CloudConfig selects where load balancer VMs are created.
+type CloudConfig struct {
+	// Provider is "fake" (in memory, the default) or "openstack" (gophercloud).
+	Provider      string
+	FakeBootDelay time.Duration
+	// NodeControllerURL is how a new VM reaches this controller: http(s)://host:port, no path.
+	// Default: DATAPLANE_CONFIG_URL without its path.
+	NodeControllerURL string
+
+	// OpenStack. Credentials come from clouds.yaml: OS_CLOUD names the entry, and
+	// OS_CLIENT_CONFIG_FILE may point at the file. OS_PASSWORD fills in a missing password.
+	Regions           map[string]string // platform region_id -> OpenStack region name; empty: every region_id uses clouds.yaml's region
+	ImageID           string            // the lb-node snapshot
+	Flavor            string            // flavor name or ID
+	AvailabilityZone  string            // optional
+	ExternalNetworkID string            // floating IP pool; empty: the only external network
+	KeyName           string            // optional SSH key pair for debugging the VMs
+}
+
 func Load() (*Config, error) {
 	_ = godotenv.Load()
 
@@ -59,6 +79,30 @@ func Load() (*Config, error) {
 			Token:        getEnv("DATAPLANE_TOKEN", ""),
 			PollInterval: getEnvAsDuration("DATAPLANE_POLL_INTERVAL", 5*time.Second),
 		},
+		Cloud: CloudConfig{
+			Provider:          getEnv("CLOUD_PROVIDER", "fake"),
+			FakeBootDelay:     getEnvAsDuration("FAKE_BOOT_DELAY", 5*time.Second),
+			NodeControllerURL: getEnv("LB_NODE_CONTROLLER_URL", ""),
+			Regions:           getEnvAsMap("REGIONS"),
+			ImageID:           getEnv("LB_IMAGE_ID", ""),
+			Flavor:            getEnv("LB_FLAVOR", ""),
+			AvailabilityZone:  getEnv("LB_AVAILABILITY_ZONE", ""),
+			ExternalNetworkID: getEnv("LB_EXTERNAL_NETWORK_ID", ""),
+			KeyName:           getEnv("LB_KEY_NAME", ""),
+		},
+	}
+
+	if cfg.Cloud.NodeControllerURL == "" {
+		cfg.Cloud.NodeControllerURL = strings.TrimSuffix(cfg.DataPlane.ConfigURL, "/api/v1/dataplane/config")
+	}
+	switch cfg.Cloud.Provider {
+	case "fake":
+	case "openstack":
+		if cfg.Cloud.ImageID == "" || cfg.Cloud.Flavor == "" {
+			return nil, fmt.Errorf("CLOUD_PROVIDER=openstack needs LB_IMAGE_ID and LB_FLAVOR")
+		}
+	default:
+		return nil, fmt.Errorf("CLOUD_PROVIDER must be fake or openstack (got %q)", cfg.Cloud.Provider)
 	}
 
 	if cfg.DataPlane.Token == "" {
@@ -87,6 +131,17 @@ func getEnvAsList(key string, defaultVal []string) []string {
 	for _, item := range strings.Split(val, ",") {
 		if item = strings.TrimSpace(item); item != "" {
 			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// getEnvAsMap reads "k1:v1,k2:v2".
+func getEnvAsMap(key string) map[string]string {
+	out := map[string]string{}
+	for _, item := range getEnvAsList(key, nil) {
+		if k, v, ok := strings.Cut(item, ":"); ok && strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
 	return out

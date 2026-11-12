@@ -42,7 +42,7 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
 | 16 | Golden VM image (Rocky 10, K3s, Caddy + Coraza, Vector) | ❌ | Replaces `setup.sh` |
-| 17 | Create and delete LBs from the console | ❌ | VM, floating IP, `lb-system` and `lb-user` security groups, cloud-init ticket |
+| 17 | Create and delete LBs from the console | 🟡 | VM from the lb-node snapshot, port, floating IP and security group in the user's project; background worker with leases. Still to do: `lb-system` group, cloud-init ticket (#11), a real-cloud test |
 | 18 | Automatic recovery: reboot, else replace the VM and move the floating IP | ❌ | Needs #15 |
 | 19 | Shared certificate storage in the database | ❌ | Both pods and replacement VMs use the same certificates |
 | 20 | Production database | ❌ | Neon is for testing only |

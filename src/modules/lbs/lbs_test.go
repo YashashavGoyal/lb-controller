@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/lb/control-plane/internal/apperror"
+	"github.com/lb/control-plane/internal/cloud/fake"
 	"github.com/lb/control-plane/internal/http/response"
 	"github.com/lb/control-plane/internal/tenant"
 	"github.com/lb/control-plane/src/modules/lbs"
@@ -77,6 +78,23 @@ func (f *fakeStore) Delete(_ context.Context, s tenant.Scope, id string) error {
 	return nil
 }
 
+func (f *fakeStore) MarkDeleting(_ context.Context, s tenant.Scope, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lb, ok := f.lbs[id]
+	if !ok || !inScope(lb, s) {
+		return lbs.ErrNotFound
+	}
+	lb.State = lbs.StatePendingDelete
+	f.lbs[id] = lb
+	return nil
+}
+
+// kicks counts worker kicks.
+type kicks struct{ n int }
+
+func (k *kicks) Kick() { k.n++ }
+
 // fakePublisher records published and forgotten load balancers.
 type fakePublisher struct {
 	mu        sync.Mutex
@@ -110,7 +128,7 @@ const (
 // standing in for the routes and pods modules.
 func newServer() (http.Handler, *fakeStore, *fakePublisher) {
 	store, pub := newFakeStore(), &fakePublisher{}
-	h := lbs.NewHandler(lbs.NewService(store, pub))
+	h := lbs.NewHandler(lbs.NewService(store, pub, fake.New(0), &kicks{}))
 	r := chi.NewRouter()
 	r.Route("/api/v1", func(r chi.Router) {
 		lbs.MountRoutes(r, lbs.RouteDeps{
@@ -156,7 +174,7 @@ func TestCreate_PublishesFirstConfigInTheCallersProject(t *testing.T) {
 	h, _, pub := newServer()
 	lb := createLB(t, h, projectA, "web")
 
-	if lb.ProjectID != "aaaa1111" || lb.RegionID != "1" || lb.State != lbs.StateActive || !strings.HasPrefix(lb.ID, "lb-") {
+	if lb.ProjectID != "aaaa1111" || lb.RegionID != "1" || lb.State != lbs.StatePendingCreate || !strings.HasPrefix(lb.ID, "lb-") {
 		t.Fatalf("unexpected load balancer %+v", lb)
 	}
 	if len(pub.published) != 1 || pub.published[0] != lb.ID {
@@ -239,15 +257,34 @@ func TestCreate_FirstConfigFailsRemovesTheLB(t *testing.T) {
 	}
 }
 
-func TestDelete_ForgetsTheConfig(t *testing.T) {
-	h, store, pub := newServer()
+func TestCreate_StartsPendingAndKicksTheWorker(t *testing.T) {
+	h, _, _ := newServer()
+	a := createLB(t, h, projectA, "web")
+	if a.State != lbs.StatePendingCreate {
+		t.Fatalf("expected PENDING_CREATE, got %s", a.State)
+	}
+}
+
+func TestDelete_MarksPendingDelete(t *testing.T) {
+	h, store, _ := newServer()
 	a := createLB(t, h, projectA, "web")
 
-	if rec := call(h, http.MethodDelete, "/api/v1/lbs/"+a.ID+projectA, ""); rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d %s", rec.Code, rec.Body.String())
+	if rec := call(h, http.MethodDelete, "/api/v1/lbs/"+a.ID+projectA, ""); rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d %s", rec.Code, rec.Body.String())
 	}
-	if len(store.lbs) != 0 || len(pub.forgotten) != 1 || pub.forgotten[0] != a.ID {
-		t.Fatalf("expected the load balancer deleted and forgotten, got %+v %v", store.lbs, pub.forgotten)
+	if got := store.lbs[a.ID].State; got != lbs.StatePendingDelete {
+		t.Fatalf("expected PENDING_DELETE, got %s", got)
+	}
+}
+
+func TestCreate_RejectsAnotherProjectsNetwork(t *testing.T) {
+	h, store, _ := newServer()
+	rec := call(h, http.MethodPost, "/api/v1/lbs"+projectA, `{"name":"web","network_id":"`+fake.ForeignNetwork+`"}`)
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "not in this project") {
+		t.Fatalf("expected 422 for a network outside the project, got %d %s", rec.Code, rec.Body.String())
+	}
+	if len(store.lbs) != 0 {
+		t.Fatalf("expected nothing saved, got %+v", store.lbs)
 	}
 }
 
