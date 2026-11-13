@@ -44,4 +44,4 @@ Priority: 🔴 Needed before launch · 🟡 Needed soon after · ⚪ Nice to hav
 | # | Improvement | Priority | Why |
 | --- | --- | --- | --- |
 | 16 | Run `shellcheck` and `bash -n` on the script in CI | 🟡 | Catch mistakes before they reach a golden image |
-| 17 | End-to-end test: build the snapshot, boot a VM from it with cloud-init, check both pods load a config | 🟡 | Proves the snapshot flow, not just a one-shot install |
+| 17 | End-to-end test: build the snapshot, boot a VM from it with cloud-init, check both pods load a config | 🟡 | Proves the snapshot flow, not just a one-shot install. Passed by hand on the real cloud (2026-11-13); still to automate |

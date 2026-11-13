@@ -194,4 +194,10 @@ A background worker in every replica does this. Replicas share the work through 
 
 The network must be the project's own or shared with it, have a subnet, not be external and, if it is the project's own, be connected by a router to the public network (the floating IP needs it; a shared network's router belongs to its owner and is not checked). The console only offers such networks (`GET /api/v1/networks`, `ui/networks.js`), and `POST /api/v1/lbs` and the worker check it again, because an admin account would otherwise be allowed to use any project's network.
 
+A delete that comes in while the VM boots stops the create at once (the worker checks on every status poll), then the delete removes what was made.
+
+The boot source is set by one of `LB_IMAGE_ID` (a Glance image, public or shared so every project can boot it) and `LB_VOLUME_SNAPSHOT_ID` (a Cinder volume snapshot, which only works in the project that owns it: use it for testing). `LB_VOLUME_SIZE` is optional; without it a snapshot keeps its own size and an image gets 20 GB.
+
+All controllers on one database must use the same `CLOUD_PROVIDER` and `CONTROLLER_URL`. Any of them may pick up any create or delete, so a `fake` controller next to an `openstack` one would "delete" real load balancers without touching OpenStack, and a different `CONTROLLER_URL` is written into every config it republishes.
+
 Credentials come from `clouds.yaml`: set `OS_CLOUD` to its entry and `OS_CLIENT_CONFIG_FILE` to its path (or put it in `./` or `~/.config/openstack/`). A password missing from the file is read from `secure.yaml` or `OS_PASSWORD`. The account needs the member role in every project it creates load balancers in; application credentials are tied to one project and so do not work here. `CONTROLLER_URL` (`http(s)://host:port`, no path) is how the VMs and their pods reach the controller; the pods poll it plus `/api/v1/dataplane/config`.
