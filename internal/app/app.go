@@ -63,6 +63,8 @@ func newProvider(cfg config.CloudConfig) (cloud.Provider, error) {
 		return openstack.New(openstack.Config{
 			Regions:           cfg.Regions,
 			ImageID:           cfg.ImageID,
+			VolumeSnapshotID:  cfg.VolumeSnapshotID,
+			VolumeSizeGB:      cfg.VolumeSizeGB,
 			Flavor:            cfg.Flavor,
 			AvailabilityZone:  cfg.AvailabilityZone,
 			ExternalNetworkID: cfg.ExternalNetworkID,

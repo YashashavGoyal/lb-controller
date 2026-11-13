@@ -28,8 +28,9 @@ type Store interface {
 	Create(ctx context.Context, lb *LoadBalancer) error
 	Get(ctx context.Context, scope tenant.Scope, id string) (*LoadBalancer, error)
 	List(ctx context.Context, scope tenant.Scope) ([]LoadBalancer, error)
-	Delete(ctx context.Context, scope tenant.Scope, id string) error
 	MarkDeleting(ctx context.Context, scope tenant.Scope, id string) error
+	// WithTx runs fn in one transaction; the Store calls fn makes with its ctx join it.
+	WithTx(ctx context.Context, fn func(ctx context.Context) error) error
 }
 
 // ConfigPublisher publishes and forgets load balancer configs. *routes.Service implements it.
@@ -100,15 +101,15 @@ func (s *Service) Create(ctx context.Context, scope tenant.Scope, req CreateRequ
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := s.repo.Create(ctx, lb); err != nil {
-		return nil, err
-	}
-
-	if err := s.config.PublishInitial(ctx, lb.ID); err != nil {
-		// Without a config the load balancer is unusable; remove it so the client can retry.
-		if delErr := s.repo.Delete(context.WithoutCancel(ctx), scope, lb.ID); delErr != nil {
-			logrus.WithFields(logrus.Fields{"lb_id": lb.ID}).WithError(delErr).Error("Could not remove load balancer after its first config failed")
+	// The row and its first config are saved together: until they commit, no worker can see the
+	// row and start a VM, and if the config fails nothing is left behind.
+	err := s.repo.WithTx(ctx, func(ctx context.Context) error {
+		if err := s.repo.Create(ctx, lb); err != nil {
+			return err
 		}
+		return s.config.PublishInitial(ctx, lb.ID)
+	})
+	if err != nil {
 		s.config.Forget(lb.ID)
 		return nil, err
 	}

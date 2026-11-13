@@ -32,6 +32,23 @@ func inScope(lb lbs.LoadBalancer, s tenant.Scope) bool {
 	return lb.ProjectID == s.ProjectID && lb.RegionID == s.RegionID
 }
 
+// WithTx rolls the store back if fn fails, like the database transaction.
+func (f *fakeStore) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	f.mu.Lock()
+	saved := make(map[string]lbs.LoadBalancer, len(f.lbs))
+	for k, v := range f.lbs {
+		saved[k] = v
+	}
+	f.mu.Unlock()
+	if err := fn(ctx); err != nil {
+		f.mu.Lock()
+		f.lbs = saved
+		f.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
 func (f *fakeStore) Create(_ context.Context, lb *lbs.LoadBalancer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -65,17 +82,6 @@ func (f *fakeStore) List(_ context.Context, s tenant.Scope) ([]lbs.LoadBalancer,
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
-}
-
-func (f *fakeStore) Delete(_ context.Context, s tenant.Scope, id string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	lb, ok := f.lbs[id]
-	if !ok || !inScope(lb, s) {
-		return lbs.ErrNotFound
-	}
-	delete(f.lbs, id)
-	return nil
 }
 
 func (f *fakeStore) MarkDeleting(_ context.Context, s tenant.Scope, id string) error {

@@ -37,8 +37,8 @@ const networkPicker = (() => {
       return;
     }
     if (!nets.length) {
-      el.innerHTML = `<select class="select" name="network_id" disabled><option value="">No networks in this project</option></select>
-        <span class="field-hint bad-text">Create a network with a subnet in this project first.</span>`;
+      el.innerHTML = `<select class="select" name="network_id" disabled><option value="">No usable networks in this project</option></select>
+        <span class="field-hint bad-text">A load balancer needs a network with a subnet and a router to the public network (for its public IP). Create one in this project first.</span>`;
       return;
     }
     el.innerHTML = `<select class="select" name="network_id" required>

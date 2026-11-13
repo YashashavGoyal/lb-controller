@@ -32,6 +32,8 @@ type fakeOpenStack struct {
 	fips      map[string]map[string]any
 	networks  map[string]map[string]any
 	subnets   map[string]map[string]any
+	routers   map[string]map[string]any
+	rtrPorts  []map[string]any // router interface ports, kept apart from the LB ports
 
 	getFailures int // servers/{id} answers 503 this many times first
 	requests    []string
@@ -47,12 +49,25 @@ func newFakeOpenStack(t *testing.T) *fakeOpenStack {
 			"net-other":    {"id": "net-other", "name": "tenant-b", "project_id": "p2", "shared": false, "router:external": false, "subnets": []string{"sub-other"}},
 			"net-ext":      {"id": "net-ext", "name": "public", "project_id": "admin", "shared": true, "router:external": true, "subnets": []string{"sub-ext"}},
 			"net-nosubnet": {"id": "net-nosubnet", "name": "empty", "project_id": "p1", "shared": false, "router:external": false, "subnets": []string{}},
+			"net-norouter": {"id": "net-norouter", "name": "isolated", "project_id": "p1", "shared": false, "router:external": false, "subnets": []string{"sub-norouter"}},
+			"net-nogw":     {"id": "net-nogw", "name": "internal", "project_id": "p1", "shared": false, "router:external": false, "subnets": []string{"sub-nogw"}},
+		},
+		// net-own reaches the public network through router-1; net-nogw has a router with no gateway.
+		routers: map[string]map[string]any{
+			"router-1": {"id": "router-1", "external_gateway_info": map[string]any{"network_id": "net-ext"}},
+			"router-2": {"id": "router-2", "external_gateway_info": nil},
+		},
+		rtrPorts: []map[string]any{
+			{"id": "rp-1", "network_id": "net-own", "device_owner": "network:router_interface", "device_id": "router-1"},
+			{"id": "rp-2", "network_id": "net-nogw", "device_owner": "network:router_interface", "device_id": "router-2"},
 		},
 		subnets: map[string]map[string]any{
-			"sub-own":    {"id": "sub-own", "network_id": "net-own", "project_id": "p1", "cidr": "10.0.0.0/24"},
-			"sub-shared": {"id": "sub-shared", "network_id": "net-shared", "project_id": "admin", "cidr": "10.10.0.0/16"},
-			"sub-other":  {"id": "sub-other", "network_id": "net-other", "project_id": "p2", "cidr": "10.20.0.0/24"},
-			"sub-ext":    {"id": "sub-ext", "network_id": "net-ext", "project_id": "admin", "cidr": "203.0.113.0/24"},
+			"sub-own":      {"id": "sub-own", "network_id": "net-own", "project_id": "p1", "cidr": "10.0.0.0/24"},
+			"sub-shared":   {"id": "sub-shared", "network_id": "net-shared", "project_id": "admin", "cidr": "10.10.0.0/16"},
+			"sub-other":    {"id": "sub-other", "network_id": "net-other", "project_id": "p2", "cidr": "10.20.0.0/24"},
+			"sub-ext":      {"id": "sub-ext", "network_id": "net-ext", "project_id": "admin", "cidr": "203.0.113.0/24"},
+			"sub-norouter": {"id": "sub-norouter", "network_id": "net-norouter", "project_id": "p1", "cidr": "10.30.0.0/24"},
+			"sub-nogw":     {"id": "sub-nogw", "network_id": "net-nogw", "project_id": "p1", "cidr": "10.40.0.0/24"},
 		},
 	}
 	return f
@@ -111,8 +126,12 @@ func (f *fakeOpenStack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case path == "/network/v2.0/ports" && r.Method == http.MethodGet:
 		out := []map[string]any{}
+		all := append([]map[string]any{}, f.rtrPorts...)
 		for _, p := range f.ports {
-			if q.Get("name") == "" || q.Get("name") == p["name"] {
+			all = append(all, p)
+		}
+		for _, p := range all {
+			if (q.Get("name") == "" || q.Get("name") == p["name"]) && (q.Get("network_id") == "" || q.Get("network_id") == p["network_id"]) {
 				out = append(out, p)
 			}
 		}
@@ -133,6 +152,13 @@ func (f *fakeOpenStack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		delete(f.ports, id)
 		w.WriteHeader(204)
 
+	case strings.HasPrefix(path, "/network/v2.0/routers/"):
+		rt, ok := f.routers[strings.TrimPrefix(path, "/network/v2.0/routers/")]
+		if !ok {
+			notFound()
+			return
+		}
+		writeJSON(w, 200, map[string]any{"router": rt})
 	case strings.HasPrefix(path, "/network/v2.0/networks/"):
 		n, ok := f.networks[strings.TrimPrefix(path, "/network/v2.0/networks/")]
 		if !ok {
@@ -195,7 +221,7 @@ func (f *fakeOpenStack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body := decode(r)["server"]
 		id := f.id("server")
 		f.servers[id] = map[string]any{"id": id, "name": body["name"], "status": "BUILD", "flavorRef": body["flavorRef"],
-			"imageRef": body["imageRef"], "user_data": body["user_data"], "networks": body["networks"], "availability_zone": body["availability_zone"]}
+			"block_device_mapping_v2": body["block_device_mapping_v2"], "user_data": body["user_data"], "networks": body["networks"], "availability_zone": body["availability_zone"]}
 		writeJSON(w, 202, map[string]any{"server": map[string]any{"id": id}})
 	case strings.HasPrefix(path, "/compute/servers/") && r.Method == http.MethodGet:
 		s, ok := f.servers[strings.TrimPrefix(path, "/compute/servers/")]
@@ -255,15 +281,37 @@ func TestProvider_CreateAndDelete(t *testing.T) {
 		res.PrivateIP != "10.0.0.5" || res.FloatingIP != "203.0.113.7" {
 		t.Fatalf("expected every object, got %+v", res)
 	}
-	if len(saved) != 4 {
-		t.Fatalf("expected progress saved after each of the 4 objects, got %d", len(saved))
+	// Saved after each object (and on each boot poll): every step shows up, in order.
+	steps := []func(cloud.Resources) bool{
+		func(r cloud.Resources) bool { return r.SecurityGroupID != "" && r.PortID == "" },
+		func(r cloud.Resources) bool { return r.PortID != "" && r.ServerID == "" },
+		func(r cloud.Resources) bool { return r.ServerID != "" && r.FloatingIPID == "" },
+		func(r cloud.Resources) bool { return r.FloatingIPID != "" },
+	}
+	i := 0
+	for _, r := range saved {
+		if i < len(steps) && steps[i](r) {
+			i++
+		}
+	}
+	if i != len(steps) {
+		t.Fatalf("expected progress saved after each of the 4 objects, got %+v", saved)
 	}
 	if f.rules != 6 {
 		t.Fatalf("expected 80/tcp, 443/tcp, 443/udp for IPv4 and IPv6 (6 rules), got %d", f.rules)
 	}
 	server := f.servers[res.ServerID]
-	if server["flavorRef"] != "flv-1" || server["imageRef"] != "img-1" || server["availability_zone"] != "nova" || server["user_data"] == "" {
+	if server["flavorRef"] != "flv-1" || server["availability_zone"] != "nova" || server["user_data"] == "" {
 		t.Fatalf("server created with wrong settings: %+v", server)
+	}
+	// Boots from a new volume made from the image, deleted with the VM (flavors may have disk=0).
+	bdm, _ := server["block_device_mapping_v2"].([]any)
+	if len(bdm) != 1 {
+		t.Fatalf("expected one boot volume, got %+v", server["block_device_mapping_v2"])
+	}
+	if d := bdm[0].(map[string]any); d["source_type"] != "image" || d["uuid"] != "img-1" || d["destination_type"] != "volume" ||
+		d["boot_index"] != float64(0) || d["volume_size"] != float64(20) || d["delete_on_termination"] != true {
+		t.Fatalf("boot volume has wrong settings: %+v", d)
 	}
 	if f.fips[res.FloatingIPID]["floating_network_id"] != "net-ext" {
 		t.Fatalf("expected the floating IP on the only external network, got %+v", f.fips[res.FloatingIPID])
@@ -278,6 +326,29 @@ func TestProvider_CreateAndDelete(t *testing.T) {
 	// Deleting again (objects already gone) is not an error.
 	if err := p.Delete(context.Background(), spec, res); err != nil {
 		t.Fatalf("second delete: %v", err)
+	}
+}
+
+// A delete that comes in while the VM boots stops the create before the floating IP.
+func TestProvider_DeleteWhileBootingStopsBeforeFloatingIP(t *testing.T) {
+	p, f := testProvider(t)
+	f.getFailures = 1000 // the VM never finishes booting on its own
+	stop := errors.New("load balancer is being deleted")
+	spec := cloud.LBSpec{LBID: "lb-del", ProjectID: "p1", RegionID: "1", NetworkID: "net-own"}
+	withServer := 0
+	res, err := p.Create(context.Background(), spec, cloud.Resources{}, func(_ context.Context, r cloud.Resources) error {
+		if r.ServerID != "" {
+			if withServer++; withServer > 3 {
+				return stop // the tenant deleted it while the VM was booting
+			}
+		}
+		return nil
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("expected the create to stop with the save error, got %v", err)
+	}
+	if res.ServerID == "" || len(f.fips) != 0 {
+		t.Fatalf("expected the server recorded and no floating IP, got %+v and %d floating IPs", res, len(f.fips))
 	}
 }
 
@@ -307,6 +378,8 @@ func TestProvider_RejectsNetworksOutsideTheProject(t *testing.T) {
 		"net-ext":      "external",
 		"net-nosubnet": "no subnet",
 		"net-missing":  "not found",
+		"net-norouter": "no router to the public network",
+		"net-nogw":     "no router to the public network",
 	} {
 		err := p.CheckNetwork(context.Background(), "p1", "1", net)
 		var ue *cloud.UserError

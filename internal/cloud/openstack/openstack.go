@@ -20,6 +20,7 @@ import (
 	"github.com/gophercloud/gophercloud/v2/openstack/config/clouds"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/external"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/layer3/floatingips"
+	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/layer3/routers"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/security/groups"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/security/rules"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/networks"
@@ -33,9 +34,14 @@ import (
 
 // Config is what the provider builds VMs from.
 type Config struct {
-	Regions           map[string]string // platform region_id -> OpenStack region name; empty: clouds.yaml's region
-	ImageID           string            // lb-node snapshot
-	Flavor            string            // name or ID
+	Regions map[string]string // platform region_id -> OpenStack region name; empty: clouds.yaml's region
+	// The lb-node boot disk. The VM always boots from a new volume, deleted with the VM, so
+	// flavors with no local disk (disk=0) work. Exactly one of ImageID and VolumeSnapshotID.
+	ImageID          string // Glance image; usable by every tenant if public or shared
+	VolumeSnapshotID string // Cinder volume snapshot; usable only in its own project
+	VolumeSizeGB     int    // boot volume size; 0: the snapshot's size, or defaultImageVolumeGB for an image
+
+	Flavor            string // name or ID
 	AvailabilityZone  string
 	ExternalNetworkID string // empty: the only external network
 	KeyName           string
@@ -244,7 +250,13 @@ func (p *Provider) Networks(ctx context.Context, projectID, regionID string) ([]
 			continue
 		}
 		seen[n.ID] = true
-		usable = append(usable, n)
+		routed, err := p.routedToPublic(ctx, c, projectID, n)
+		if err != nil {
+			return nil, err
+		}
+		if routed {
+			usable = append(usable, n)
+		}
 	}
 
 	cidrs, err := p.subnetCIDRs(ctx, c, projectID, usable)
@@ -330,7 +342,57 @@ func (p *Provider) checkNetwork(ctx context.Context, c *clientSet, projectID, ne
 	if why := usableNetwork(n, projectID); why != "" {
 		return &cloud.UserError{Msg: "network " + networkID + " " + why}
 	}
+	routed, err := p.routedToPublic(ctx, c, projectID, n)
+	if err != nil {
+		return err
+	}
+	if !routed {
+		return &cloud.UserError{Msg: "network " + networkID + " has no router to the public network, so the load balancer " +
+			"could not get a public IP: add a router with its gateway on the public network and an interface on this network"}
+	}
 	return nil
+}
+
+// Device owners of a router's port on a network (plain, DVR and HA routers).
+var routerInterfaceOwners = map[string]bool{
+	"network:router_interface":               true,
+	"network:router_interface_distributed":   true,
+	"network:ha_router_replicated_interface": true,
+}
+
+// routedToPublic reports whether a router connects network n to the public network, which a
+// floating IP needs. Only the project's own networks are checked: on a shared network the
+// router belongs to its owner and the tenant cannot see it, so it gets the benefit of the doubt,
+// as does a router the tenant cannot read.
+func (p *Provider) routedToPublic(ctx context.Context, c *clientSet, projectID string, n networkWithExt) (bool, error) {
+	if n.ProjectID != projectID {
+		return true, nil
+	}
+	page, err := ports.List(c.network, ports.ListOpts{NetworkID: n.ID}).AllPages(ctx)
+	if err != nil {
+		return false, err
+	}
+	list, err := ports.ExtractPorts(page)
+	if err != nil {
+		return false, err
+	}
+	for _, port := range list {
+		if !routerInterfaceOwners[port.DeviceOwner] {
+			continue
+		}
+		r, err := routers.Get(ctx, c.network, port.DeviceID).Extract()
+		if gophercloud.ResponseCodeIs(err, http.StatusNotFound) || gophercloud.ResponseCodeIs(err, http.StatusForbidden) {
+			return true, nil // not ours to see; assume it is set up
+		}
+		if err != nil {
+			return false, err
+		}
+		gw := r.GatewayInfo.NetworkID
+		if gw != "" && (p.cfg.ExternalNetworkID == "" || gw == p.cfg.ExternalNetworkID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // --- Create ---
@@ -380,7 +442,9 @@ func (p *Provider) Create(ctx context.Context, spec cloud.LBSpec, res cloud.Reso
 		}
 		log.WithField("server_id", res.ServerID).Info("Server created; waiting for ACTIVE")
 	}
-	if err := p.waitActive(ctx, c, res.ServerID); err != nil {
+	// Saving on every poll also asks whether the load balancer is still wanted: a delete that
+	// comes in while the VM boots stops the create here, before it takes a floating IP.
+	if err := p.waitActive(ctx, c, res.ServerID, func() error { return save(ctx, res) }); err != nil {
 		return res, err
 	}
 
@@ -492,7 +556,7 @@ func (p *Provider) ensureServer(ctx context.Context, c *clientSet, name, portID 
 	}
 	opts := servers.CreateOpts{
 		Name:             name,
-		ImageRef:         p.cfg.ImageID,
+		BlockDevice:      []servers.BlockDevice{p.bootVolume()},
 		FlavorRef:        flavorID,
 		Networks:         []servers.Network{{Port: portID}},
 		UserData:         userData,
@@ -508,6 +572,31 @@ func (p *Provider) ensureServer(ctx context.Context, c *clientSet, name, portID 
 		return "", userFacing(err)
 	}
 	return s.ID, nil
+}
+
+// defaultImageVolumeGB is the boot volume size for an image when LB_VOLUME_SIZE is not set:
+// Nova needs a size to make a volume from an image.
+const defaultImageVolumeGB = 20
+
+// bootVolume is the VM's root disk: a new volume made from the lb-node image or volume
+// snapshot, deleted with the VM. From a snapshot, no size means the snapshot's own size, so a
+// bigger snapshot never gets a volume too small for it.
+func (p *Provider) bootVolume() servers.BlockDevice {
+	bd := servers.BlockDevice{
+		SourceType:          servers.SourceSnapshot,
+		UUID:                p.cfg.VolumeSnapshotID,
+		DestinationType:     servers.DestinationVolume,
+		BootIndex:           0,
+		VolumeSize:          p.cfg.VolumeSizeGB, // 0 is left out of the request
+		DeleteOnTermination: true,
+	}
+	if p.cfg.VolumeSnapshotID == "" {
+		bd.SourceType, bd.UUID = servers.SourceImage, p.cfg.ImageID
+		if bd.VolumeSize == 0 {
+			bd.VolumeSize = defaultImageVolumeGB
+		}
+	}
+	return bd
 }
 
 // keyPairOpts adds key_name, which servers.CreateOpts leaves to the keypairs extension.
@@ -565,9 +654,13 @@ func (p *Provider) flavorID(ctx context.Context, c *clientSet) (string, error) {
 
 // waitActive polls the server until it is ACTIVE; ERROR fails with Nova's fault message.
 // Temporary errors (5xx, connection failures) are retried until ctx ends: one bad poll must
-// not destroy a VM that is booting fine.
-func (p *Provider) waitActive(ctx context.Context, c *clientSet, id string) error {
+// not destroy a VM that is booting fine. stillWanted runs before every poll; its error (the
+// load balancer is being deleted, or the lease is lost) stops the wait.
+func (p *Provider) waitActive(ctx context.Context, c *clientSet, id string, stillWanted func() error) error {
 	for {
+		if err := stillWanted(); err != nil {
+			return err
+		}
 		s, err := servers.Get(ctx, c.compute, id).Extract()
 		switch {
 		case err != nil && ctx.Err() == nil && transient(err):

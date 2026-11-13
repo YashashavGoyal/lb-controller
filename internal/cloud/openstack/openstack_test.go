@@ -52,3 +52,26 @@ func TestTransient(t *testing.T) {
 		}
 	}
 }
+
+// The VM always boots from a new volume deleted with it. From a volume snapshot the size is
+// left out (the snapshot's own) unless set; an image needs a size, 20 GB by default.
+func TestBootVolume(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cfg    Config
+		source string
+		uuid   string
+		sizeGB int
+	}{
+		{"snapshot, size unset", Config{VolumeSnapshotID: "snap-1"}, "snapshot", "snap-1", 0},
+		{"snapshot, size set", Config{VolumeSnapshotID: "snap-1", VolumeSizeGB: 40}, "snapshot", "snap-1", 40},
+		{"image, size unset", Config{ImageID: "img-1"}, "image", "img-1", 20},
+		{"image, size set", Config{ImageID: "img-1", VolumeSizeGB: 30}, "image", "img-1", 30},
+	} {
+		bd := newProvider(tc.cfg).bootVolume()
+		if string(bd.SourceType) != tc.source || bd.UUID != tc.uuid || bd.VolumeSize != tc.sizeGB ||
+			string(bd.DestinationType) != "volume" || bd.BootIndex != 0 || !bd.DeleteOnTermination {
+			t.Errorf("%s: got %+v", tc.name, bd)
+		}
+	}
+}

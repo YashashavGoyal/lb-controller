@@ -493,6 +493,36 @@ func TestMultiInstance_StartupPublishesOnce(t *testing.T) {
 	}
 }
 
+// A load balancer deleted through one instance stops being served by the others: they drop it
+// once the database shows no revision.
+func TestMultiInstance_DeletedLBIsForgottenEverywhere(t *testing.T) {
+	ctx := context.Background()
+	a, b, repo := newInstances(t)
+	if rev, err := b.LatestRevision(ctx, lbA, 0); err != nil || rev == nil {
+		t.Fatalf("expected instance b to serve %s first, got %v, %v", lbA, rev, err)
+	}
+
+	// Instance a deletes the load balancer: its revisions go with it (ON DELETE CASCADE).
+	repo.mu.Lock()
+	kept := repo.revisions[:0]
+	for _, r := range repo.revisions {
+		if r.LBID != lbA {
+			kept = append(kept, r)
+		}
+	}
+	repo.revisions = kept
+	repo.mu.Unlock()
+	a.Forget(lbA)
+
+	time.Sleep(1100 * time.Millisecond) // past revisionCheckInterval, so b asks the database
+	if rev, err := b.LatestRevision(ctx, lbA, 0); err != nil || rev != nil {
+		t.Fatalf("expected no config for the deleted load balancer, got %v, %v", rev, err)
+	}
+	if b.CurrentRevision(lbA) != nil {
+		t.Fatal("expected instance b to forget the deleted load balancer")
+	}
+}
+
 func TestMultiInstance_EveryChangeTakesTheSharedLock(t *testing.T) {
 	ctx := context.Background()
 	a, _, repo := newInstances(t)

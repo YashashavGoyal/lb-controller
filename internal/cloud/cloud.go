@@ -35,7 +35,8 @@ func (r Resources) Empty() bool {
 }
 
 // SaveFunc stores progress. Create calls it after each object it makes, so work resumed after a
-// crash reuses what exists. An error (for example, the load balancer is being deleted) stops Create.
+// crash reuses what exists, and while the VM boots, to learn early that it is no longer wanted.
+// An error (for example, the load balancer is being deleted) stops Create.
 type SaveFunc func(ctx context.Context, res Resources) error
 
 // Network is a network the load balancer's VM can be attached to.

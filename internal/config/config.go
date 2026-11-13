@@ -51,7 +51,9 @@ type CloudConfig struct {
 	// OpenStack. Credentials come from clouds.yaml: OS_CLOUD names the entry, and
 	// OS_CLIENT_CONFIG_FILE may point at the file. OS_PASSWORD fills in a missing password.
 	Regions           map[string]string // platform region_id -> OpenStack region name; empty: every region_id uses clouds.yaml's region
-	ImageID           string            // the lb-node snapshot
+	ImageID           string            // lb-node Glance image (or VolumeSnapshotID)
+	VolumeSnapshotID  string            // lb-node Cinder volume snapshot (or ImageID)
+	VolumeSizeGB      int               // boot volume size; 0: the snapshot's size (20 for an image)
 	Flavor            string            // flavor name or ID
 	AvailabilityZone  string            // optional
 	ExternalNetworkID string            // floating IP pool; empty: the only external network
@@ -84,6 +86,7 @@ func Load() (*Config, error) {
 			FakeBootDelay:     getEnvAsDuration("FAKE_BOOT_DELAY", 5*time.Second),
 			Regions:           getEnvAsMap("REGIONS"),
 			ImageID:           getEnv("LB_IMAGE_ID", ""),
+			VolumeSnapshotID:  getEnv("LB_VOLUME_SNAPSHOT_ID", ""),
 			Flavor:            getEnv("LB_FLAVOR", ""),
 			AvailabilityZone:  getEnv("LB_AVAILABILITY_ZONE", ""),
 			ExternalNetworkID: getEnv("LB_EXTERNAL_NETWORK_ID", ""),
@@ -101,11 +104,23 @@ func Load() (*Config, error) {
 	if err := checkControllerURL(cfg.DataPlane.ControllerURL); err != nil {
 		return nil, err
 	}
+	// Strict, unlike the other numbers: a typo here ("40GB") would otherwise become a default
+	// size and fail every create at Cinder, far from the cause.
+	if raw := getEnv("LB_VOLUME_SIZE", ""); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("LB_VOLUME_SIZE must be a whole number of GB greater than 0 (got %q)", raw)
+		}
+		cfg.Cloud.VolumeSizeGB = n
+	}
 	switch cfg.Cloud.Provider {
 	case "fake":
 	case "openstack":
-		if cfg.Cloud.ImageID == "" || cfg.Cloud.Flavor == "" {
-			return nil, fmt.Errorf("CLOUD_PROVIDER=openstack needs LB_IMAGE_ID and LB_FLAVOR")
+		if (cfg.Cloud.ImageID == "") == (cfg.Cloud.VolumeSnapshotID == "") {
+			return nil, fmt.Errorf("CLOUD_PROVIDER=openstack needs exactly one of LB_IMAGE_ID (Glance image) and LB_VOLUME_SNAPSHOT_ID (volume snapshot)")
+		}
+		if cfg.Cloud.Flavor == "" {
+			return nil, fmt.Errorf("CLOUD_PROVIDER=openstack needs LB_FLAVOR")
 		}
 	default:
 		return nil, fmt.Errorf("CLOUD_PROVIDER must be fake or openstack (got %q)", cfg.Cloud.Provider)

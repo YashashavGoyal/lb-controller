@@ -97,10 +97,21 @@ func (p *Provider) Create(ctx context.Context, spec cloud.LBSpec, res cloud.Reso
 	if err := step(&res.ServerID, "server"); err != nil {
 		return res, err
 	}
-	select {
-	case <-time.After(p.BootDelay):
-	case <-ctx.Done():
-		return res, ctx.Err()
+	// "Boot", asking like the real provider whether the load balancer is still wanted.
+	boot := time.After(p.BootDelay)
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for booted := false; !booted; {
+		select {
+		case <-boot:
+			booted = true
+		case <-tick.C:
+			if err := save(ctx, res); err != nil {
+				return res, err
+			}
+		case <-ctx.Done():
+			return res, ctx.Err()
+		}
 	}
 	if res.FloatingIPID == "" {
 		res.FloatingIP = "203.0.113." + fmt.Sprint(1+p.Objects()%250)

@@ -45,6 +45,12 @@ func scanLB(row pgx.Row) (*LoadBalancer, error) {
 	return &lb, nil
 }
 
+// WithTx runs fn in one transaction. Repository calls (here and in other modules on the same
+// database) made with fn's ctx join it.
+func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	return r.db.WithTx(ctx, fn)
+}
+
 // Create saves a new load balancer. A name already used in the same project and region is ErrNameTaken.
 func (r *Repository) Create(ctx context.Context, lb *LoadBalancer) error {
 	_, err := r.db.Conn(ctx).Exec(ctx, `
@@ -89,19 +95,6 @@ func (r *Repository) List(ctx context.Context, scope tenant.Scope) ([]LoadBalanc
 		out = append(out, *lb)
 	}
 	return out, rows.Err()
-}
-
-// Delete removes load balancer id of scope at once. Its routes, revisions and pod status cascade.
-func (r *Repository) Delete(ctx context.Context, scope tenant.Scope, id string) error {
-	tag, err := r.db.Conn(ctx).Exec(ctx, `DELETE FROM lbs WHERE project_id = $1 AND region_id = $2 AND id = $3`,
-		scope.ProjectID, scope.RegionID, id)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 // MarkDeleting moves load balancer id of scope to PENDING_DELETE, whatever its state.
