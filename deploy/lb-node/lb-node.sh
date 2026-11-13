@@ -16,9 +16,14 @@
 #                      configures itself.
 #   pod-routes         Keep traffic to pods and services on this VM (see below).
 #                      Runs on every boot through lb-pod-routes.service, before K3s.
+#                      Also repairs pods stuck polling another URL (see below).
+#   reset-config       Drop every pod's saved config and restart the pods one at a
+#                      time, so they fetch a fresh config from CONTROLLER_URL. For a
+#                      stuck or broken config. Refuses while the controller is down
+#                      (the saved config is what keeps serving); --force skips that.
 #   prepare-snapshot   Wipe this VM's K3s state, saved Caddy config, lb.env and
 #                      shell history so the snapshot boots as a fresh LB.
-#   status             Show pods, the config source and recent config-fetch logs.
+#   status             Show pods, the URL each one polls, and recent config fetches.
 #
 # One VM, quick start:
 #   sudo CONTROLLER_URL=http://10.0.0.5:8080 DATAPLANE_TOKEN=<token> ./lb-node.sh install
@@ -31,6 +36,12 @@
 # The controller must use the same token, and its CONTROLLER_URL must be this same
 #   ${CONTROLLER_URL} (it adds /api/v1/dataplane/config itself)
 # because every config it serves tells the pods where to fetch the next one.
+#
+# Stuck pods: each pod saves the last config it loaded and resumes from it after a
+# restart, so it keeps serving while the controller is down. If a controller ever
+# serves a config with a wrong URL, the pods keep polling that URL, even across
+# restarts. configure finds such pods (it asks Caddy which URL it polls) and resets
+# them; status shows them; reset-config resets every pod.
 #
 # Why pod-routes: some cloud images add "from <public-ip> lookup <table>" routing
 # rules whose table only has a default route to the internet gateway. Replies from
@@ -381,6 +392,7 @@ ensure_image_in_k3s() {
 # Prints the pod manifests. Every value has passed validate_settings.
 render_manifests() {
   local config_url="$1" poll="$2" lb_id="$3"
+  local token_sha; token_sha="$(printf '%s' "$DATAPLANE_TOKEN" | sha256sum | cut -c1-16)"
   cat <<YAML
 # Bootstrap config: used only on a pod's very first start. It tells Caddy where to
 # fetch its real config; every fetched config carries the same fetch settings.
@@ -430,6 +442,8 @@ spec:
       labels: { app: caddy-waf, lb-id: "${lb_id}" }
       annotations:
         lb.host360.ai/config-url: "${config_url}"
+        # A new token changes this, so the pods restart and read it (env is read at start).
+        lb.host360.ai/token-sha: "${token_sha}"
     spec:
       terminationGracePeriodSeconds: 30
       automountServiceAccountToken: false   # Caddy never talks to the K3s API
@@ -508,6 +522,71 @@ spec:
 YAML
 }
 
+# ── Saved config: find and reset pods polling the wrong URL ───────────────────
+pod_names() {
+  $KUBECTL get pods -l app=caddy-waf -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true
+}
+
+# The URL a running pod polls for its next config, read from Caddy itself; empty if
+# the pod cannot be asked (not running yet).
+pod_poll_url() {
+  $KUBECTL exec "$1" -c caddy -- wget -q -T 5 -O - http://127.0.0.1:2019/config/admin/config/load/url 2>/dev/null \
+    | tr -d '"[:space:]' || true
+}
+
+controller_up() {
+  [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${CONTROLLER_URL}/healthz" || true)" == "200" ]]
+}
+
+# Deletes pod $1's saved config and restarts it, then waits until it is Ready again
+# with a freshly fetched config. One pod at a time, so the other keeps serving.
+reset_pod() {
+  local pod="$1"
+  $KUBECTL exec "$pod" -c caddy -- rm -f /config/caddy/autosave.json > /dev/null 2>&1 \
+    || log_warn "${pod}: could not delete its saved config; restarting it anyway."
+  $KUBECTL delete pod "$pod" --wait=true > /dev/null
+  if $KUBECTL rollout status statefulset/caddy-waf --timeout=180s > /dev/null; then
+    log_success "${pod}: restarted from bootstrap and fetched its config."
+  else
+    log_warn "${pod}: not Ready after 180s. Check 'kubectl logs ${pod}' and the controller."
+  fi
+}
+
+# Resets every pod that polls another URL than config_url. Skipped while the controller
+# is down: the stuck pods still serve their last config, and a reset would stop that.
+repair_stale_pods() {
+  local config_url="$1" pod url stale=()
+  for pod in $(pod_names); do
+    url="$(pod_poll_url "$pod")"
+    if [[ -n "$url" && "$url" != "$config_url" ]]; then
+      log_warn "${pod} polls ${url}, not ${config_url}."
+      stale+=("$pod")
+    fi
+  done
+  [[ ${#stale[@]} -gt 0 ]] || return 0
+  if ! controller_up; then
+    log_warn "Controller is down: leaving ${stale[*]} on their saved config. Run 'lb-node reset-config' once it is up."
+    return 0
+  fi
+  for pod in "${stale[@]}"; do reset_pod "$pod"; done
+}
+
+cmd_reset_config() {
+  require_root reset-config
+  load_env
+  validate_settings
+  local force="${1:-}" pod
+  [[ -z "$force" || "$force" == "--force" ]] || log_error "Usage: lb-node reset-config [--force]"
+  if ! controller_up; then
+    [[ "$force" == "--force" ]] \
+      || log_error "Controller not reachable at ${CONTROLLER_URL}. The pods' saved config is what keeps them serving; reset once it is up (or use --force)."
+    log_warn "Controller not reachable: pods will not be Ready until it is."
+  fi
+  log_info "======= Resetting the saved config of every pod ======="
+  for pod in $(pod_names); do reset_pod "$pod"; done
+  cmd_status
+}
+
 cmd_configure() {
   require_root configure
   load_env
@@ -537,6 +616,7 @@ cmd_configure() {
   chmod 600 "${DEPLOY_DIR}/caddy.yaml"
   $KUBECTL apply -f "${DEPLOY_DIR}/caddy.yaml" > /dev/null
   log_success "Manifests applied."
+  repair_stale_pods "$config_url"
 
   log_info "Waiting for ${CADDY_REPLICAS} pods to fetch config and become Ready (up to 180s)..."
   if $KUBECTL rollout status statefulset/caddy-waf --timeout=180s > /dev/null; then
@@ -604,6 +684,20 @@ cmd_status() {
   echo -e "  ${BLUE}Pod routes  :${NC} $(ip rule show | grep -cE "to (${POD_CIDR}|${SERVICE_CIDR}) lookup main")/2 rules"
   echo -e "  ${BLUE}Pods        :${NC}"
   $KUBECTL get pods -l app=caddy-waf -o wide 2>/dev/null || echo "  (K3s not running)"
+  echo -e "  ${BLUE}Polling     :${NC}"
+  local pod polled
+  for pod in $(pod_names); do
+    polled="$(pod_poll_url "$pod")"
+    if [[ -z "$polled" ]]; then
+      echo "    ${pod}: (cannot ask Caddy)"
+    elif [[ ! -f "$LB_ENV" ]]; then
+      echo "    ${pod}: ${polled}"
+    elif [[ "$polled" == "$url" ]]; then
+      echo -e "    ${pod}: ${polled} ${GREEN}(ok)${NC}"
+    else
+      echo -e "    ${pod}: ${polled} ${RED}(stuck: not lb.env's URL; run 'lb-node reset-config')${NC}"
+    fi
+  done
   echo -e "  ${BLUE}Volumes     :${NC}"
   $KUBECTL get pvc 2>/dev/null || true
   echo -e "  ${BLUE}Last config fetches (caddy-waf-0):${NC}"
@@ -621,10 +715,11 @@ main() {
     install)          cmd_install ;;
     configure)        cmd_configure ;;
     pod-routes)       cmd_pod_routes ;;
+    reset-config)     cmd_reset_config "${2:-}" ;;
     prepare-snapshot) cmd_prepare_snapshot ;;
     status)           require_root status; cmd_status ;;
     *)
-      sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'
       exit 1 ;;
   esac
 }

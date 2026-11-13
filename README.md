@@ -176,6 +176,8 @@ Logs are JSON lines on stdout (logrus), e.g. `{"level":"warning","msg":"Config f
 ### 6. Data-Plane Token
 Caddy pods authenticate with `DATAPLANE_TOKEN` when fetching config. Set the same value in the controller and in the pods' Secret. The Caddy admin API (2019) only listens on localhost inside each pod, so it never needs a firewall opening.
 
+**Pods stuck on a wrong URL.** Each pod resumes from the last config it loaded, so it keeps serving while the controller is down. If a controller ever serves a config with a wrong `CONTROLLER_URL`, the pods keep polling that URL, even after restarts (`lookup lb-controller ... no such host` in their logs). `sudo lb-node status` shows the URL each pod polls; `sudo lb-node configure` resets the pods that poll the wrong one (only while the controller is reachable); `sudo lb-node reset-config` resets every pod, one at a time.
+
 Every poll says which load balancer the pod serves (`X-LB-ID`). `lb-node` sends it from `LB_ID` in `/etc/lb/lb.env`, which cloud-init writes on VMs the controller creates. A pod without the header gets the `default` load balancer (project `default`, region `default`), which holds the routes that existed before multi-tenancy. Signed per-VM tickets replace both the shared token and this header (roadmap #11).
 
 > The token is in each VM's user data, which the project owner can read from the metadata service. Until tickets (#11) land, use test projects only.
