@@ -56,14 +56,16 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC
 log_info()    { echo -e "${BLUE}[INFO]${NC}  $1"; }
 log_success() { echo -e "${GREEN}[OK]${NC}    $1"; }
 log_warn()    { echo -e "${YELLOW}[WARN]${NC}  $1"; }
-log_error()   { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }
+die()         { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }   # prints and stops the script
 
 # ── Settings ──────────────────────────────────────────────────────────────────
 # Must match the versions built into lb-controller (go.mod), so the controller's
 # validation accepts and rejects exactly what the pods do.
 CADDY_VERSION="v2.11.7"
 CORAZA_CADDY_VERSION="v2.6.2"
-CADDY_IMAGE="localhost/caddy-coraza:v2"
+# The tag carries both versions, so a version bump gives a new image that K3s imports
+# and the StatefulSet rolls out (a fixed tag would keep the old binary running).
+CADDY_IMAGE="localhost/caddy-coraza:${CADDY_VERSION#v}-coraza${CORAZA_CADDY_VERSION#v}"
 CADDY_REPLICAS=2
 # Pinned so every LB VM runs the same K3s. Override with K3S_VERSION=... if needed.
 K3S_VERSION="${K3S_VERSION:-v1.37.2+k3s1}"
@@ -72,7 +74,7 @@ POD_CIDR="10.42.0.0/16"       # K3s default cluster-cidr
 SERVICE_CIDR="10.43.0.0/16"   # K3s default service-cidr
 
 BUILD_DIR="/opt/caddy-build"
-IMAGE_TAR="${BUILD_DIR}/caddy-coraza-v2.tar"
+IMAGE_TAR="${BUILD_DIR}/caddy-coraza-${CADDY_VERSION#v}-coraza${CORAZA_CADDY_VERSION#v}.tar"
 DEPLOY_DIR="/opt/caddy-deploy"
 LB_DIR="/etc/lb"
 LB_ENV="${LB_DIR}/lb.env"
@@ -80,7 +82,9 @@ LB_ENV_EXAMPLE="${LB_DIR}/lb.env.example"
 K3S_CONFIG="/etc/rancher/k3s/k3s.yaml"
 K3S_SETTINGS="/etc/rancher/k3s/config.yaml"
 SELF_BIN="/usr/sbin/lb-node"   # in sudo's secure_path; root only (0750)
-KUBECTL="/usr/local/bin/k3s kubectl --kubeconfig=${K3S_CONFIG}"
+
+# kubectl against this VM's K3s. A function, not a string, so arguments pass through intact.
+kctl() { /usr/local/bin/k3s kubectl --kubeconfig="$K3S_CONFIG" "$@"; }
 
 # Values read from lb.env (or the environment on install).
 CONTROLLER_URL="${CONTROLLER_URL:-}"
@@ -88,20 +92,20 @@ DATAPLANE_TOKEN="${DATAPLANE_TOKEN:-}"
 LB_ID="${LB_ID:-}"
 DATAPLANE_POLL_INTERVAL="${DATAPLANE_POLL_INTERVAL:-5s}"
 
-require_root() { [[ "$EUID" -eq 0 ]] || log_error "Run as root: sudo $0 ${1:-}"; }
+require_root() { [[ "$EUID" -eq 0 ]] || die "Run as root: sudo $0 ${1:-}"; }
 
 # ── Settings: read and validate ───────────────────────────────────────────────
 # lb.env is parsed as plain KEY=VALUE lines, never sourced, so nothing in it runs as root.
 load_env() {
-  [[ -f "$LB_ENV" ]] || log_error "${LB_ENV} not found. Create it (see the cloud-init example in this script) or run install with CONTROLLER_URL and DATAPLANE_TOKEN."
-  [[ "$(stat -c '%u' "$LB_ENV")" == "0" ]] || log_error "${LB_ENV} must be owned by root."
+  [[ -f "$LB_ENV" ]] || die "${LB_ENV} not found. Create it (see the cloud-init example in this script) or run install with CONTROLLER_URL and DATAPLANE_TOKEN."
+  [[ "$(stat -c '%u' "$LB_ENV")" == "0" ]] || die "${LB_ENV} must be owned by root."
   chmod 600 "$LB_ENV"
   local line key val n=0
   while IFS= read -r line || [[ -n "$line" ]]; do
     n=$((n + 1))
     line="${line%$'\r'}"
     [[ -z "${line//[[:space:]]/}" || "$line" =~ ^[[:space:]]*# ]] && continue
-    [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || log_error "${LB_ENV} line ${n} is not KEY=VALUE."
+    [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || die "${LB_ENV} line ${n} is not KEY=VALUE."
     key="${BASH_REMATCH[1]}"
     val="${BASH_REMATCH[2]}"
     if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val="${BASH_REMATCH[1]}"; fi
@@ -122,13 +126,13 @@ validate_settings() {
   CONTROLLER_URL="${CONTROLLER_URL%/}"
   [[ -n "$LB_ID" ]] || LB_ID="$(default_lb_id)"
   [[ "$CONTROLLER_URL" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] \
-    || log_error "CONTROLLER_URL must look like http://<host>:<port> with no path (got '${CONTROLLER_URL}')."
+    || die "CONTROLLER_URL must look like http://<host>:<port> with no path (got '${CONTROLLER_URL}')."
   [[ "$DATAPLANE_TOKEN" =~ ^[A-Za-z0-9._~+/=-]{16,512}$ ]] \
-    || log_error "DATAPLANE_TOKEN must be 16-512 characters of A-Z a-z 0-9 . _ ~ + / = - (e.g. openssl rand -hex 32)."
+    || die "DATAPLANE_TOKEN must be 16-512 characters of A-Z a-z 0-9 . _ ~ + / = - (e.g. openssl rand -hex 32)."
   [[ "$LB_ID" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
-    || log_error "LB_ID must be lowercase letters, digits and dashes, at most 63 characters (got '${LB_ID}')."
+    || die "LB_ID must be lowercase letters, digits and dashes, at most 63 characters (got '${LB_ID}')."
   [[ "$DATAPLANE_POLL_INTERVAL" =~ ^[1-9][0-9]{0,3}(ms|s|m)$ ]] \
-    || log_error "DATAPLANE_POLL_INTERVAL must look like 5s, 500ms or 1m (got '${DATAPLANE_POLL_INTERVAL}')."
+    || die "DATAPLANE_POLL_INTERVAL must look like 5s, 500ms or 1m (got '${DATAPLANE_POLL_INTERVAL}')."
   if [[ "$CONTROLLER_URL" == http://* ]]; then
     log_warn "CONTROLLER_URL uses plain HTTP: the token and TLS keys in the config travel unencrypted. Use HTTPS in production."
   fi
@@ -188,7 +192,7 @@ CMD ["caddy", "run", "--resume", "--config", "/etc/caddy/bootstrap.json"]
 DOCKERFILE
   podman build -q -t "$CADDY_IMAGE" "$BUILD_DIR" > /dev/null
   podman run --rm "$CADDY_IMAGE" caddy list-modules | grep -q 'http.handlers.waf' \
-    || log_error "The Coraza WAF module is missing from the built Caddy binary."
+    || die "The Coraza WAF module is missing from the built Caddy binary."
   rm -f "$IMAGE_TAR"
   podman save -o "$IMAGE_TAR" "$CADDY_IMAGE"
   chmod 644 "$IMAGE_TAR"
@@ -373,9 +377,13 @@ cmd_pod_routes() {
 # configure
 # =============================================================================
 wait_for_k3s() {
-  log_info "Waiting for K3s to be Ready (up to 120s)..."
-  timeout 120 bash -c "until ${KUBECTL} get nodes 2>/dev/null | grep -q ' Ready'; do sleep 3; done" \
-    || log_error "K3s did not become Ready. Check: journalctl -u k3s"
+  local timeout=120 end
+  log_info "Waiting for K3s to be Ready (up to ${timeout}s)..."
+  end=$((SECONDS + timeout))
+  until kctl get nodes 2>/dev/null | grep -q ' Ready'; do
+    (( SECONDS < end )) || die "K3s did not become Ready. Check: journalctl -u k3s"
+    sleep 3
+  done
   log_success "K3s is Ready."
 }
 
@@ -383,7 +391,7 @@ ensure_image_in_k3s() {
   if /usr/local/bin/k3s ctr images list -q | grep -qx "$CADDY_IMAGE"; then
     return
   fi
-  [[ -f "$IMAGE_TAR" ]] || log_error "Caddy image not found in K3s and ${IMAGE_TAR} is missing. Run: ./lb-node.sh install"
+  [[ -f "$IMAGE_TAR" ]] || die "Caddy image not found in K3s and ${IMAGE_TAR} is missing. Run: ./lb-node.sh install"
   log_info "Importing the Caddy image into K3s..."
   /usr/local/bin/k3s ctr images import "$IMAGE_TAR" > /dev/null
   log_success "Caddy image imported."
@@ -524,31 +532,44 @@ YAML
 
 # ── Saved config: find and reset pods polling the wrong URL ───────────────────
 pod_names() {
-  $KUBECTL get pods -l app=caddy-waf -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true
+  kctl get pods -l app=caddy-waf -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true
 }
 
 # The URL a running pod polls for its next config, read from Caddy itself; empty if
 # the pod cannot be asked (not running yet).
 pod_poll_url() {
-  $KUBECTL exec "$1" -c caddy -- wget -q -T 5 -O - http://127.0.0.1:2019/config/admin/config/load/url 2>/dev/null \
+  kctl exec "$1" -c caddy -- wget -q -T 5 -O - http://127.0.0.1:2019/config/admin/config/load/url 2>/dev/null \
     | tr -d '"[:space:]' || true
 }
 
-controller_up() {
-  [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${CONTROLLER_URL}/healthz" || true)" == "200" ]]
+# HTTP status of the controller's /healthz, or 000 if it cannot be reached. Uses /healthz,
+# not the config endpoint: every config fetch is recorded as a pod in the controller.
+controller_http_code() {
+  curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${CONTROLLER_URL}/healthz" || true
 }
 
-# Deletes pod $1's saved config and restarts it, then waits until it is Ready again
-# with a freshly fetched config. One pod at a time, so the other keeps serving.
+controller_up() { [[ "$(controller_http_code)" == "200" ]]; }
+
+# Waits until pod $1 exists again and is Ready (it is Ready only once it has loaded a
+# config from the controller). Returns 1 after $2 seconds (default 180).
+wait_pod_ready() {
+  local pod="$1" timeout="${2:-180}"
+  kctl wait --for=create "pod/${pod}" --timeout="${timeout}s" > /dev/null 2>&1 || return 1
+  kctl wait --for=condition=Ready "pod/${pod}" --timeout="${timeout}s" > /dev/null 2>&1
+}
+
+# Deletes pod $1's saved config and restarts it, then waits until that pod is Ready again
+# with a freshly fetched config. Returns 1 if it is not Ready in time.
 reset_pod() {
   local pod="$1"
-  $KUBECTL exec "$pod" -c caddy -- rm -f /config/caddy/autosave.json > /dev/null 2>&1 \
+  kctl exec "$pod" -c caddy -- rm -f /config/caddy/autosave.json > /dev/null 2>&1 \
     || log_warn "${pod}: could not delete its saved config; restarting it anyway."
-  $KUBECTL delete pod "$pod" --wait=true > /dev/null
-  if $KUBECTL rollout status statefulset/caddy-waf --timeout=180s > /dev/null; then
+  kctl delete pod "$pod" --wait=true > /dev/null
+  if wait_pod_ready "$pod"; then
     log_success "${pod}: restarted from bootstrap and fetched its config."
   else
     log_warn "${pod}: not Ready after 180s. Check 'kubectl logs ${pod}' and the controller."
+    return 1
   fi
 }
 
@@ -568,7 +589,7 @@ repair_stale_pods() {
     log_warn "Controller is down: leaving ${stale[*]} on their saved config. Run 'lb-node reset-config' once it is up."
     return 0
   fi
-  for pod in "${stale[@]}"; do reset_pod "$pod"; done
+  for pod in "${stale[@]}"; do reset_pod "$pod" || true; done
 }
 
 cmd_reset_config() {
@@ -576,14 +597,14 @@ cmd_reset_config() {
   load_env
   validate_settings
   local force="${1:-}" pod
-  [[ -z "$force" || "$force" == "--force" ]] || log_error "Usage: lb-node reset-config [--force]"
+  [[ -z "$force" || "$force" == "--force" ]] || die "Usage: lb-node reset-config [--force]"
   if ! controller_up; then
     [[ "$force" == "--force" ]] \
-      || log_error "Controller not reachable at ${CONTROLLER_URL}. The pods' saved config is what keeps them serving; reset once it is up (or use --force)."
+      || die "Controller not reachable at ${CONTROLLER_URL}. The pods' saved config is what keeps them serving; reset once it is up (or use --force)."
     log_warn "Controller not reachable: pods will not be Ready until it is."
   fi
   log_info "======= Resetting the saved config of every pod ======="
-  for pod in $(pod_names); do reset_pod "$pod"; done
+  for pod in $(pod_names); do reset_pod "$pod" || true; done
   cmd_status
 }
 
@@ -598,10 +619,9 @@ cmd_configure() {
   wait_for_k3s
   ensure_image_in_k3s
 
-  # Check the controller before deploying, so a wrong URL shows up now. This uses /healthz,
-  # not the config endpoint: every config fetch is recorded as a pod in the controller.
+  # Check the controller before deploying, so a wrong URL shows up now.
   local code
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${CONTROLLER_URL}/healthz" || true)
+  code="$(controller_http_code)"
   case "$code" in
     200) log_success "Controller reachable at ${CONTROLLER_URL}." ;;
     000) log_warn "Controller not reachable at ${CONTROLLER_URL}. Pods will keep retrying; check the URL and firewall." ;;
@@ -609,17 +629,17 @@ cmd_configure() {
   esac
 
   # The token goes in through stdin, never on a command line (visible in ps).
-  printf '%s' "$DATAPLANE_TOKEN" | $KUBECTL create secret generic lb-dataplane \
-    --from-file=DATAPLANE_TOKEN=/dev/stdin --dry-run=client -o yaml | $KUBECTL apply -f - > /dev/null
+  printf '%s' "$DATAPLANE_TOKEN" | kctl create secret generic lb-dataplane \
+    --from-file=DATAPLANE_TOKEN=/dev/stdin --dry-run=client -o yaml | kctl apply -f - > /dev/null
   install -d -m 0700 -o root -g root "$DEPLOY_DIR"
   render_manifests "$config_url" "$DATAPLANE_POLL_INTERVAL" "$LB_ID" > "${DEPLOY_DIR}/caddy.yaml"
   chmod 600 "${DEPLOY_DIR}/caddy.yaml"
-  $KUBECTL apply -f "${DEPLOY_DIR}/caddy.yaml" > /dev/null
+  kctl apply -f "${DEPLOY_DIR}/caddy.yaml" > /dev/null
   log_success "Manifests applied."
   repair_stale_pods "$config_url"
 
   log_info "Waiting for ${CADDY_REPLICAS} pods to fetch config and become Ready (up to 180s)..."
-  if $KUBECTL rollout status statefulset/caddy-waf --timeout=180s > /dev/null; then
+  if kctl rollout status statefulset/caddy-waf --timeout=180s > /dev/null; then
     log_success "All Caddy pods are Ready."
   else
     log_warn "Pods are not Ready yet. They become Ready after fetching a config from the controller."
@@ -635,8 +655,8 @@ cmd_prepare_snapshot() {
   require_root prepare-snapshot
   log_info "======= Preparing this VM for a snapshot ======="
   log_warn "This deletes this VM's K3s cluster state, the pods' saved config, ${LB_ENV} and shell history."
-  [[ -f "$IMAGE_TAR" ]] || log_error "${IMAGE_TAR} missing. Run './lb-node.sh install' first."
-  [[ -x "$SELF_BIN" ]]  || log_error "${SELF_BIN} missing. Run './lb-node.sh install' first."
+  [[ -f "$IMAGE_TAR" ]] || die "${IMAGE_TAR} missing. Run './lb-node.sh install' first."
+  [[ -x "$SELF_BIN" ]]  || die "${SELF_BIN} missing. Run './lb-node.sh install' first."
 
   systemctl stop lb-node.service 2>/dev/null || true
   systemctl stop k3s 2>/dev/null || true
@@ -683,7 +703,7 @@ cmd_status() {
   echo -e "  ${BLUE}Config from :${NC} ${url}"
   echo -e "  ${BLUE}Pod routes  :${NC} $(ip rule show | grep -cE "to (${POD_CIDR}|${SERVICE_CIDR}) lookup main")/2 rules"
   echo -e "  ${BLUE}Pods        :${NC}"
-  $KUBECTL get pods -l app=caddy-waf -o wide 2>/dev/null || echo "  (K3s not running)"
+  kctl get pods -l app=caddy-waf -o wide 2>/dev/null || echo "  (K3s not running)"
   echo -e "  ${BLUE}Polling     :${NC}"
   local pod polled
   for pod in $(pod_names); do
@@ -699,9 +719,9 @@ cmd_status() {
     fi
   done
   echo -e "  ${BLUE}Volumes     :${NC}"
-  $KUBECTL get pvc 2>/dev/null || true
+  kctl get pvc 2>/dev/null || true
   echo -e "  ${BLUE}Last config fetches (caddy-waf-0):${NC}"
-  $KUBECTL logs caddy-waf-0 --tail=200 2>/dev/null | grep -iE 'config_loader|load|error' | tail -n 5 || true
+  kctl logs caddy-waf-0 --tail=200 2>/dev/null | grep -iE 'config_loader|load|error' | tail -n 5 || true
   echo ""
   echo "  Test:  curl -i http://<this-vm-ip>/"
   echo "  WAF:   curl -i 'http://<this-vm-ip>/?id=1%27%20OR%20%271%27=%271'   # 403 when the WAF is On"
