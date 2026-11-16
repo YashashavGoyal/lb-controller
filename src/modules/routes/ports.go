@@ -22,9 +22,9 @@ type Store interface {
 	ListActiveRoutes(ctx context.Context, lbID string) ([]CaddyRoute, error)
 	DeleteRoute(ctx context.Context, lbID, id string) error
 
-	// NextRevisionNumber reserves a number from one sequence shared by every load balancer,
-	// so numbers also only grow within each load balancer.
-	NextRevisionNumber(ctx context.Context) (int64, error)
+	// NextRevisionNumber reserves the next number of lbID's own counter (1, 2, ...).
+	// Called inside the publish transaction, after LockChanges.
+	NextRevisionNumber(ctx context.Context, lbID string) (int64, error)
 	// SaveRevision saves rev under rev.LBID.
 	SaveRevision(ctx context.Context, rev *ConfigRevision) error
 	LatestRevision(ctx context.Context, lbID string) (*ConfigRevision, error)

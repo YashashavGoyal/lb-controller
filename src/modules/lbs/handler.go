@@ -58,6 +58,12 @@ func (h *Handler) RequireLB(next http.Handler) http.Handler {
 			writeErr(w, r, err)
 			return
 		}
+		// A load balancer being deleted is read-only: its routes are about to cascade away and
+		// a new config would go to a VM that is being torn down.
+		if lb.State == StatePendingDelete && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeErr(w, r, apperror.Conflict("load balancer is being deleted"))
+			return
+		}
 		next.ServeHTTP(w, r.WithContext(tenant.WithLB(r.Context(), lb.ID)))
 	})
 }

@@ -24,7 +24,7 @@ type fakeRepo struct {
 	lbs       []string
 	routes    map[string]routes.CaddyRoute
 	revisions []routes.ConfigRevision
-	nextRev   int64
+	nextRev   map[string]int64 // per-LB counter, like lbs.revision_counter
 	dbDown    bool // revision checks fail, as if the database were unreachable
 
 	changeLock sync.Mutex // LockChanges, held until the transaction ends
@@ -55,7 +55,7 @@ const (
 )
 
 func newFakeRepo() *fakeRepo {
-	return &fakeRepo{lbs: []string{lbA}, routes: map[string]routes.CaddyRoute{}}
+	return &fakeRepo{lbs: []string{lbA}, routes: map[string]routes.CaddyRoute{}, nextRev: map[string]int64{}}
 }
 
 func (f *fakeRepo) ListLBIDs(context.Context) ([]string, error) {
@@ -195,11 +195,13 @@ func (f *fakeRepo) DeleteRoute(ctx context.Context, lbID, id string) error {
 	return nil
 }
 
-func (f *fakeRepo) NextRevisionNumber(context.Context) (int64, error) {
+func (f *fakeRepo) NextRevisionNumber(ctx context.Context, lbID string) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.nextRev++ // like a Postgres sequence: never reused, even after a rollback
-	return f.nextRev, nil
+	prev := f.nextRev[lbID]
+	onRollback(ctx, func() { f.nextRev[lbID] = prev }) // a row update: rolled back with the transaction
+	f.nextRev[lbID] = prev + 1
+	return prev + 1, nil
 }
 
 func (f *fakeRepo) SaveRevision(ctx context.Context, rev *routes.ConfigRevision) error {
@@ -725,8 +727,12 @@ func TestLoadBalancers_RoutesAndRevisionsAreSeparate(t *testing.T) {
 	}
 
 	revA, revB := svc.CurrentRevision(lbA), svc.CurrentRevision(lbB)
-	if revA == nil || revB == nil || revA.LBID != lbA || revB.LBID != lbB || revA.RevisionNumber == revB.RevisionNumber {
+	if revA == nil || revB == nil || revA.LBID != lbA || revB.LBID != lbB {
 		t.Fatalf("expected one current revision per load balancer, got %+v and %+v", revA, revB)
+	}
+	// Numbers count per load balancer: both are on their second config (startup + create).
+	if revA.RevisionNumber != 2 || revB.RevisionNumber != 2 {
+		t.Fatalf("expected each load balancer to number its own configs, got #%d and #%d", revA.RevisionNumber, revB.RevisionNumber)
 	}
 	if !strings.Contains(revB.CompiledJSON, `"X-LB-ID"`) {
 		t.Fatalf("expected the config to name its load balancer, got %s", revB.CompiledJSON)

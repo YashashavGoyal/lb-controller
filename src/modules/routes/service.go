@@ -457,7 +457,7 @@ func (s *Service) apply(ctx context.Context, lbID, trigger, routeID string, muta
 
 // publish compiles routes into the next revision of lbID, validates it and saves it inside txCtx.
 func (s *Service) publish(txCtx context.Context, lbID, trigger string, routes []CaddyRoute) (*ConfigRevision, error) {
-	number, err := s.repo.NextRevisionNumber(txCtx)
+	number, err := s.repo.NextRevisionNumber(txCtx, lbID)
 	if err != nil {
 		return nil, err
 	}

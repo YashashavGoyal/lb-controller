@@ -348,7 +348,7 @@ async function renderOverview(seq) {
   routes.forEach(r => { const a = r.pool?.selection_policy || 'round_robin'; algos[a] = (algos[a] || 0) + 1; });
 
   const changes = bundles.flatMap(b => b.revisions.map(r => ({ ...r, lb: b.lb })))
-    .sort((a, b) => b.revision_number - a.revision_number).slice(0, 8);
+    .sort((a, b) => new Date(b.applied_at) - new Date(a.applied_at)).slice(0, 8);
 
   const podFoot = !allPods.length ? 'No pods have checked in yet'
     : pc.stale ? `<span class="status-dot bad"></span>${plural(pc.stale, 'pod')} not reporting`
@@ -897,7 +897,6 @@ async function renderSystem(seq) {
         <dl class="dl">
           <dt>Memory in use</dt><dd>${mb} MB</dd>
           <dt>Goroutines</dt><dd>${m.lb_control_plane_goroutines ?? '—'}</dd>
-          <dt>Newest config</dt><dd>#${readyData.current_revision || '—'}</dd>
         </dl>
       </div>
     </div>

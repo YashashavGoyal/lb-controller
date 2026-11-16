@@ -143,6 +143,9 @@ func newServer() (http.Handler, *fakeStore, *fakePublisher) {
 				r.Get("/whoami", func(w http.ResponseWriter, req *http.Request) {
 					response.WriteOK(w, tenant.LBFrom(req.Context()), nil, nil)
 				})
+				r.Post("/whoami", func(w http.ResponseWriter, req *http.Request) {
+					response.WriteOK(w, tenant.LBFrom(req.Context()), nil, nil)
+				})
 			}},
 		})
 	})
@@ -216,6 +219,23 @@ func TestProjectsCannotSeeEachOther(t *testing.T) {
 	rec = call(h, http.MethodGet, "/api/v1/lbs/"+a.ID+"/whoami"+projectA, "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"message":"`+a.ID+`"`) {
 		t.Fatalf("expected the nested endpoint to get %s, got %d %s", a.ID, rec.Code, rec.Body.String())
+	}
+}
+
+func TestDeletingLBIsReadOnly(t *testing.T) {
+	h, store, _ := newServer()
+	a := createLB(t, h, projectA, "web")
+	store.mu.Lock()
+	lb := store.lbs[a.ID]
+	lb.State = lbs.StatePendingDelete
+	store.lbs[a.ID] = lb
+	store.mu.Unlock()
+
+	if rec := call(h, http.MethodGet, "/api/v1/lbs/"+a.ID+"/whoami"+projectA, ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected reads to keep working while deleting, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(h, http.MethodPost, "/api/v1/lbs/"+a.ID+"/whoami"+projectA, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("expected writes to be refused while deleting, got %d %s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -234,11 +234,16 @@ func (r *Repository) DeleteRoute(ctx context.Context, lbID, id string) error {
 	return nil
 }
 
-// NextRevisionNumber reserves the next revision number, so a config can carry its own
-// number before it is saved. Numbers from rolled-back transactions are skipped.
-func (r *Repository) NextRevisionNumber(ctx context.Context) (int64, error) {
+// NextRevisionNumber reserves the next revision number of lbID, so a config can carry its own
+// number before it is saved. Numbers count per load balancer. It must run in the publish
+// transaction after LockChanges: a rollback gives the number back, which is safe because no
+// pod ever saw an uncommitted revision.
+func (r *Repository) NextRevisionNumber(ctx context.Context, lbID string) (int64, error) {
 	var n int64
-	err := r.db.Conn(ctx).QueryRow(ctx, `SELECT nextval(pg_get_serial_sequence('config_revisions', 'revision_number'))`).Scan(&n)
+	err := r.db.Conn(ctx).QueryRow(ctx, `UPDATE lbs SET revision_counter = revision_counter + 1 WHERE id = $1 RETURNING revision_counter`, lbID).Scan(&n)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf("load balancer %q not found", lbID)
+	}
 	return n, err
 }
 
