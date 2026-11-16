@@ -2,13 +2,20 @@
 // and only requests for that project can see or change it.
 package lbs
 
-import "time"
+import (
+	"time"
 
-// Load balancer states.
+	"github.com/lb/control-plane/internal/cloud"
+)
+
+// Load balancer states. A new load balancer is PENDING_CREATE until its VM is up, then ACTIVE.
+// DELETE makes it PENDING_DELETE until the VM and the row are gone. A failed create is ERROR,
+// with the reason in Error; the tenant can only delete it.
 const (
-	// StateActive serves traffic. Until the OpenStack integration creates VMs, a new load
-	// balancer is active as soon as its first config is published.
-	StateActive = "ACTIVE"
+	StatePendingCreate = "PENDING_CREATE"
+	StateActive        = "ACTIVE"
+	StatePendingDelete = "PENDING_DELETE"
+	StateError         = "ERROR"
 )
 
 const maxNameLength = 128
@@ -19,19 +26,39 @@ type LoadBalancer struct {
 	ProjectID  string    `json:"project_id" example:"b64d5292e97c4ad8b59b11b5943e64c7"`
 	RegionID   string    `json:"region_id" example:"1"`
 	Name       string    `json:"name" example:"customer-portal"`
-	State      string    `json:"state" enums:"ACTIVE"`
-	NetworkID  string    `json:"network_id,omitempty"`  // user network the LB reaches backends on (used once VMs are created)
-	FloatingIP string    `json:"floating_ip,omitempty"` // public address, once a VM exists
-	Error      string    `json:"error,omitempty"`       // why the last provisioning step failed
+	State      string    `json:"state" enums:"PENDING_CREATE,ACTIVE,PENDING_DELETE,ERROR"`
+	NetworkID  string    `json:"network_id,omitempty"`  // user network the VM gets its port on
+	ServerID   string    `json:"server_id,omitempty"`   // the VM, in the tenant's project
+	PrivateIP  string    `json:"private_ip,omitempty"`  // VM address on NetworkID
+	FloatingIP string    `json:"floating_ip,omitempty"` // public address, once the VM is up
+	Error      string    `json:"error,omitempty"`       // why the last create or delete step failed
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
+
+	// Other OpenStack objects of the VM; internal.
+	SecurityGroupID string `json:"-"`
+	PortID          string `json:"-"`
+	FloatingIPID    string `json:"-"`
+}
+
+// resources returns the OpenStack objects of lb.
+func (lb *LoadBalancer) resources() cloud.Resources {
+	return cloud.Resources{
+		SecurityGroupID: lb.SecurityGroupID,
+		PortID:          lb.PortID,
+		PrivateIP:       lb.PrivateIP,
+		ServerID:        lb.ServerID,
+		FloatingIPID:    lb.FloatingIPID,
+		FloatingIP:      lb.FloatingIP,
+	}
 }
 
 // CreateRequest is the body of POST /lbs.
 type CreateRequest struct {
 	// Unique within the project and region.
 	Name string `json:"name" maxLength:"128" example:"customer-portal" validate:"required"`
-	// OpenStack network the load balancer reaches backends on. Optional until VMs are created.
+	// OpenStack network the VM is attached to: the project's own or a shared one (see
+	// GET /api/v1/networks). Required with the openstack cloud provider.
 	NetworkID string `json:"network_id,omitempty" example:"6f1c0b0e-2b8a-4a51-9a52-1d2c3e4f5a6b"`
 }
 

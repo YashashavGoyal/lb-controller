@@ -3,5 +3,5 @@ package ui
 
 import "embed"
 
-//go:embed index.html app.js style.css
+//go:embed index.html app.js networks.js style.css
 var FS embed.FS

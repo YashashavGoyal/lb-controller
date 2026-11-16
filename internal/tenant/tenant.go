@@ -31,6 +31,9 @@ type lbKey struct{}
 // validID accepts OpenStack project IDs (32 hex characters), numeric region IDs and similar.
 var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
+// ValidID reports whether s is a well-formed OpenStack ID: 1-64 letters, digits, '-' or '_'.
+func ValidID(s string) bool { return validID.MatchString(s) }
+
 // Middleware reads the project and region from the query string and rejects requests
 // without them. It is the only place that knows where they come from, so moving them to a
 // header or a token claim later only changes this function.

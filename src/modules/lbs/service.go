@@ -12,6 +12,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/lb/control-plane/internal/apperror"
+	"github.com/lb/control-plane/internal/cloud"
 	"github.com/lb/control-plane/internal/tenant"
 )
 
@@ -27,7 +28,9 @@ type Store interface {
 	Create(ctx context.Context, lb *LoadBalancer) error
 	Get(ctx context.Context, scope tenant.Scope, id string) (*LoadBalancer, error)
 	List(ctx context.Context, scope tenant.Scope) ([]LoadBalancer, error)
-	Delete(ctx context.Context, scope tenant.Scope, id string) error
+	MarkDeleting(ctx context.Context, scope tenant.Scope, id string) error
+	// WithTx runs fn in one transaction; the Store calls fn makes with its ctx join it.
+	WithTx(ctx context.Context, fn func(ctx context.Context) error) error
 }
 
 // ConfigPublisher publishes and forgets load balancer configs. *routes.Service implements it.
@@ -39,20 +42,26 @@ type ConfigPublisher interface {
 	Forget(lbID string)
 }
 
+// Kicker wakes the provisioning worker. *Worker implements it.
+type Kicker interface{ Kick() }
+
 // Service manages load balancers of one project at a time. Errors it returns for the client
-// are *apperror.AppError.
+// are *apperror.AppError. Creating and deleting the VM happens later, in the Worker.
 type Service struct {
-	repo   Store
-	config ConfigPublisher
+	repo     Store
+	config   ConfigPublisher
+	provider cloud.Provider
+	worker   Kicker
 }
 
-func NewService(repo Store, config ConfigPublisher) *Service {
-	return &Service{repo: repo, config: config}
+func NewService(repo Store, config ConfigPublisher, provider cloud.Provider, worker Kicker) *Service {
+	return &Service{repo: repo, config: config, provider: provider, worker: worker}
 }
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]*$`)
 
-// Create saves a load balancer in scope and publishes its first (empty) config.
+// Create saves a load balancer in scope as PENDING_CREATE and publishes its first (empty)
+// config, so the VM finds it on its first poll. The worker then builds the VM.
 func (s *Service) Create(ctx context.Context, scope tenant.Scope, req CreateRequest) (*LoadBalancer, error) {
 	name := strings.TrimSpace(req.Name)
 	switch {
@@ -64,8 +73,21 @@ func (s *Service) Create(ctx context.Context, scope tenant.Scope, req CreateRequ
 		return nil, apperror.Validation("invalid input data: load balancer name may only contain letters, digits, spaces, '.', '_' and '-'")
 	}
 	networkID := strings.TrimSpace(req.NetworkID)
-	if len(networkID) > 64 {
-		return nil, apperror.Validation("invalid input data: network_id must be at most 64 characters")
+	switch {
+	case networkID == "" && s.provider.RequiresNetwork():
+		return nil, apperror.Validation("invalid input data: network_id is required (see GET /api/v1/networks)")
+	case networkID != "" && !tenant.ValidID(networkID):
+		return nil, apperror.Validation("invalid input data: network_id must be at most 64 letters, digits, '-' or '_'")
+	}
+	if err := cloud.AppError(s.provider.CheckRegion(scope.RegionID), ""); err != nil {
+		return nil, err
+	}
+	// The console only offers the project's networks, but the API is not the console: check
+	// that the network is the project's own or shared before saving anything.
+	if networkID != "" {
+		if err := s.provider.CheckNetwork(ctx, scope.ProjectID, scope.RegionID, networkID); err != nil {
+			return nil, cloud.AppError(err, "Could not check the network with OpenStack")
+		}
 	}
 
 	now := time.Now().UTC()
@@ -74,25 +96,26 @@ func (s *Service) Create(ctx context.Context, scope tenant.Scope, req CreateRequ
 		ProjectID: scope.ProjectID,
 		RegionID:  scope.RegionID,
 		Name:      name,
-		State:     StateActive,
+		State:     StatePendingCreate,
 		NetworkID: networkID,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	if err := s.repo.Create(ctx, lb); err != nil {
-		return nil, err
-	}
-
-	if err := s.config.PublishInitial(ctx, lb.ID); err != nil {
-		// Without a config the load balancer is unusable; remove it so the client can retry.
-		if delErr := s.repo.Delete(context.WithoutCancel(ctx), scope, lb.ID); delErr != nil {
-			logrus.WithFields(logrus.Fields{"lb_id": lb.ID}).WithError(delErr).Error("Could not remove load balancer after its first config failed")
+	// The row and its first config are saved together: until they commit, no worker can see the
+	// row and start a VM, and if the config fails nothing is left behind.
+	err := s.repo.WithTx(ctx, func(ctx context.Context) error {
+		if err := s.repo.Create(ctx, lb); err != nil {
+			return err
 		}
+		return s.config.PublishInitial(ctx, lb.ID)
+	})
+	if err != nil {
 		s.config.Forget(lb.ID)
 		return nil, err
 	}
 
-	logrus.WithFields(logrus.Fields{"lb_id": lb.ID, "project_id": scope.ProjectID, "region_id": scope.RegionID}).Info("Created load balancer")
+	s.worker.Kick()
+	logrus.WithFields(logrus.Fields{"lb_id": lb.ID, "project_id": scope.ProjectID, "region_id": scope.RegionID}).Info("Created load balancer; provisioning its VM")
 	return lb, nil
 }
 
@@ -106,13 +129,14 @@ func (s *Service) List(ctx context.Context, scope tenant.Scope) ([]LoadBalancer,
 	return s.repo.List(ctx, scope)
 }
 
-// Delete removes a load balancer of scope with its routes, revisions and pod status.
+// Delete marks a load balancer of scope PENDING_DELETE. The worker deletes its VM, then the
+// load balancer with its routes, revisions and pod status.
 func (s *Service) Delete(ctx context.Context, scope tenant.Scope, id string) error {
-	if err := s.repo.Delete(ctx, scope, id); err != nil {
+	if err := s.repo.MarkDeleting(ctx, scope, id); err != nil {
 		return err
 	}
-	s.config.Forget(id)
-	logrus.WithFields(logrus.Fields{"lb_id": id, "project_id": scope.ProjectID, "region_id": scope.RegionID}).Info("Deleted load balancer")
+	s.worker.Kick()
+	logrus.WithFields(logrus.Fields{"lb_id": id, "project_id": scope.ProjectID, "region_id": scope.RegionID}).Info("Deleting load balancer")
 	return nil
 }
 

@@ -50,6 +50,12 @@ One master key covers every tenant, so there is no token per tenant to store. Th
 | `lb-system` | Control plane only; users cannot see or edit it | Admin SSH, control plane access |
 | `lb-user-<lb_id>` | User can edit | 80/443 TCP and 443 UDP by default |
 
+*Now:* one group per LB, named `<lb_id>`, created in the user's project with 80/443 TCP and 443 UDP. `lb-system` comes with the agent (Phase 3).
+
+**Provisioning.** `POST /lbs` saves the LB as `PENDING_CREATE` together with its first config (one transaction, so no worker sees an LB without a config) and returns. A worker in each controller replica claims pending LBs with a lease (`FOR UPDATE SKIP LOCKED`), creates security group, port, server and floating IP in the user's project through gophercloud, and records each object as soon as it exists, so a crash resumes instead of leaking. The server boots from a new volume made from the lb-node image or volume snapshot and deleted with it, because the cloud's flavors have no local disk. Success is `ACTIVE`; a failure removes what was made and is `ERROR` with the reason. `DELETE` is `PENDING_DELETE` until the objects are gone, then the row is removed; a delete that comes in while the VM boots stops the create at once.
+
+All controllers sharing a database must use the same `CLOUD_PROVIDER` and `CONTROLLER_URL`: any of them may run any job, and every revision carries the poll URL.
+
 ## 4. Failure handling
 
 | Failure | What happens | Downtime |
@@ -81,6 +87,6 @@ Upgrades go out in waves: one canary LB, then 10%, then every LB, stopping autom
 
 - How the watchdog avoids double actions when several replicas run (one-replica Deployment, a database claim, or leader election).
 - Live log streaming design.
-- OpenStack integration: create and delete VMs, reboot, replace, floating IP, security groups.
+- Recovery through OpenStack: reboot and replace a VM (create, delete, floating IP and security groups are built).
 - Production database.
 - Rolling out upgrades across all LB VMs.

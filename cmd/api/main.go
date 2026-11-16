@@ -60,6 +60,7 @@ func run() error {
 		return err
 	}
 	defer a.Close()
+	a.Start(ctx) // provisioning worker; stops with ctx, Close waits for it
 
 	srv := &http.Server{
 		Addr:         cfg.Server.Address(),

@@ -366,7 +366,16 @@ func (s *Service) LatestRevision(ctx context.Context, lbID string, atLeast int64
 
 	cur := st.current.Load()
 	number, err := s.repo.LatestRevisionNumber(ctx, lbID)
-	if err == nil && number > 0 && (cur == nil || number > cur.RevisionNumber) {
+	if err == nil && number == 0 {
+		// The load balancer has no revision in the database: it was deleted (maybe by another
+		// instance) or never existed. Drop what this instance holds, so its old config is not
+		// served and the map does not keep it.
+		if known {
+			s.Forget(lbID)
+		}
+		return nil, nil
+	}
+	if err == nil && (cur == nil || number > cur.RevisionNumber) {
 		var rev *ConfigRevision
 		if rev, err = s.repo.LatestRevision(ctx, lbID); err == nil {
 			if !known {
@@ -448,7 +457,7 @@ func (s *Service) apply(ctx context.Context, lbID, trigger, routeID string, muta
 
 // publish compiles routes into the next revision of lbID, validates it and saves it inside txCtx.
 func (s *Service) publish(txCtx context.Context, lbID, trigger string, routes []CaddyRoute) (*ConfigRevision, error) {
-	number, err := s.repo.NextRevisionNumber(txCtx)
+	number, err := s.repo.NextRevisionNumber(txCtx, lbID)
 	if err != nil {
 		return nil, err
 	}

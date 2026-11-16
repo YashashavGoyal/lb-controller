@@ -38,10 +38,12 @@ Priority: 🔴 Needed before launch · 🟡 Needed soon after · ⚪ Nice to hav
 | 13 | Confirm the watchdog's `http://<floating-ip>/healthz` check is served by every compiled config | 🔴 | The watchdog relies on it (roadmap #15) |
 | 14 | `status --json` for machine-readable output | ⚪ | Easier debugging from the control plane |
 | 15 | `uninstall` command | ⚪ | Clean test VMs without recreating them |
+| 18 | ✅ Find and reset pods stuck polling a wrong URL: `configure` repairs them, `status` shows the URL each pod polls, `reset-config` resets every pod | Done (Nov 14) | A controller started with the wrong URL left pods polling `lb-controller:8080`, and restarts resumed the saved config |
+| 19 | ✅ A new `DATAPLANE_TOKEN` restarts the pods (token hash on the pod template) | Done (Nov 14) | Pods read the token only at start, so a rotated token was never used |
 
 ## Testing
 
 | # | Improvement | Priority | Why |
 | --- | --- | --- | --- |
 | 16 | Run `shellcheck` and `bash -n` on the script in CI | 🟡 | Catch mistakes before they reach a golden image |
-| 17 | End-to-end test: build the snapshot, boot a VM from it with cloud-init, check both pods load a config | 🟡 | Proves the snapshot flow, not just a one-shot install |
+| 17 | End-to-end test: build the snapshot, boot a VM from it with cloud-init, check both pods load a config | 🟡 | Proves the snapshot flow, not just a one-shot install. Passed by hand on the real cloud (2026-11-13); still to automate |

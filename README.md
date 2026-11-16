@@ -30,10 +30,10 @@ Every `/api/v1/lbs` endpoint needs `?project_id=<OpenStack project ID>&region_id
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/v1/lbs` | Create a load balancer in the project and publish its first (empty) config |
+| `POST` | `/api/v1/lbs` | Create a load balancer (`PENDING_CREATE`), publish its first (empty) config and build its VM in the project |
 | `GET` | `/api/v1/lbs` | List the project's load balancers in the region |
 | `GET` | `/api/v1/lbs/{lb_id}` | Get a load balancer |
-| `DELETE`| `/api/v1/lbs/{lb_id}` | Delete a load balancer with its routes, revisions and pod status |
+| `DELETE`| `/api/v1/lbs/{lb_id}` | 202: delete the VM, floating IP, port and security group, then the load balancer with its routes, revisions and pod status |
 | `POST` | `/api/v1/lbs/{lb_id}/routes` | Create a route + upstream pool + Coraza WAF policy |
 | `GET` | `/api/v1/lbs/{lb_id}/routes` | List the load balancer's active routes |
 | `GET` | `/api/v1/lbs/{lb_id}/routes/{id}` | Get a route |
@@ -43,6 +43,7 @@ Every `/api/v1/lbs` endpoint needs `?project_id=<OpenStack project ID>&region_id
 | `GET` | `/api/v1/lbs/{lb_id}/preview` | The config the load balancer's pods should be running (newest revision) |
 | `GET` | `/api/v1/lbs/{lb_id}/revisions` | Recent published config revisions of the load balancer |
 | `GET` | `/api/v1/lbs/{lb_id}/pods` | Which revision each pod of the load balancer runs, and stale pods |
+| `GET` | `/api/v1/networks` | Networks a new load balancer can use: the project's own and shared ones (a lookup for the console; `POST /lbs` checks the network again) |
 | `GET` | `/api/v1/dataplane/config` | Caddy pods fetch their load balancer's config here (data-plane token, `X-LB-ID` header) |
 | `GET` | `/healthz` | Kubernetes Liveness Probe |
 | `GET` | `/readyz` | Kubernetes Readiness Probe (503 unless the DB is reachable) |
@@ -175,4 +176,30 @@ Logs are JSON lines on stdout (logrus), e.g. `{"level":"warning","msg":"Config f
 ### 6. Data-Plane Token
 Caddy pods authenticate with `DATAPLANE_TOKEN` when fetching config. Set the same value in the controller and in the pods' Secret. The Caddy admin API (2019) only listens on localhost inside each pod, so it never needs a firewall opening.
 
-Every published config tells its pods which load balancer they serve (`X-LB-ID` on each poll). The VM's bootstrap config does not send it yet, so a freshly set-up VM gets the `default` load balancer (project `default`, region `default`), which holds the routes that existed before multi-tenancy. Signed per-VM tickets replace both the shared token and this header (roadmap #11).
+**Pods stuck on a wrong URL.** Each pod resumes from the last config it loaded, so it keeps serving while the controller is down. If a controller ever serves a config with a wrong `CONTROLLER_URL`, the pods keep polling that URL, even after restarts (`lookup lb-controller ... no such host` in their logs). `sudo lb-node status` shows the URL each pod polls; `sudo lb-node configure` resets the pods that poll the wrong one (only while the controller is reachable); `sudo lb-node reset-config` resets every pod, one at a time.
+
+Every poll says which load balancer the pod serves (`X-LB-ID`). `lb-node` sends it from `LB_ID` in `/etc/lb/lb.env`, which cloud-init writes on VMs the controller creates. A pod without the header gets the `default` load balancer (project `default`, region `default`), which holds the routes that existed before multi-tenancy. Signed per-VM tickets replace both the shared token and this header (roadmap #11).
+
+> The token is in each VM's user data, which the project owner can read from the metadata service. Until tickets (#11) land, use test projects only.
+
+### 7. Cloud provider (load balancer VMs)
+`CLOUD_PROVIDER=fake` (default) builds nothing: VMs "boot" after `FAKE_BOOT_DELAY` and get a 203.0.113.x address. A network ID of `fail` makes a create fail, to try out the error path.
+
+`CLOUD_PROVIDER=openstack` creates each load balancer in the tenant's own project, with a Keystone token scoped to that project:
+
+1. Security group `<lb_id>`: 80/tcp, 443/tcp, 443/udp (and 22/tcp if `LB_KEY_NAME` is set).
+2. Port on the chosen network, with that group.
+3. Server booted from a new volume (deleted with it) made from the lb-node image `LB_IMAGE_ID` or volume snapshot `LB_VOLUME_SNAPSHOT_ID`, with `LB_FLAVOR` and `LB_AVAILABILITY_ZONE`; flavors with no local disk work. Its user data writes `/etc/lb/lb.env` (`CONTROLLER_URL`, `DATAPLANE_TOKEN`, `LB_ID`) and restarts `lb-node`, which deploys the Caddy pods. The snapshot must have the current `deploy/lb-node/lb-node.sh` (it sends `X-LB-ID`); on an older one the user data stops with an error in `/var/log/lb-node-userdata.log` instead of starting pods on the wrong config.
+4. Floating IP on the port, once the server is `ACTIVE`.
+
+A background worker in every replica does this. Replicas share the work through a lease on each row (`claimed_by`, `claimed_until`, `FOR UPDATE SKIP LOCKED`), so a load balancer is worked on by one replica at a time and work a crashed replica left is resumed. Each object is recorded as soon as it exists; a failed create removes what it made and marks the load balancer `ERROR`.
+
+The network must be the project's own or shared with it, have a subnet, not be external and, if it is the project's own, be connected by a router to the public network (the floating IP needs it; a shared network's router belongs to its owner and is not checked). The console only offers such networks (`GET /api/v1/networks`, `ui/networks.js`), and `POST /api/v1/lbs` and the worker check it again, because an admin account would otherwise be allowed to use any project's network.
+
+A delete that comes in while the VM boots stops the create at once (the worker checks on every status poll), then the delete removes what was made.
+
+The boot source is set by one of `LB_IMAGE_ID` (a Glance image, public or shared so every project can boot it) and `LB_VOLUME_SNAPSHOT_ID` (a Cinder volume snapshot, which only works in the project that owns it: use it for testing). `LB_VOLUME_SIZE` is optional; without it a snapshot keeps its own size and an image gets 20 GB.
+
+All controllers on one database must use the same `CLOUD_PROVIDER` and `CONTROLLER_URL`. Any of them may pick up any create or delete, so a `fake` controller next to an `openstack` one would "delete" real load balancers without touching OpenStack, and a different `CONTROLLER_URL` is written into every config it republishes.
+
+Credentials come from `clouds.yaml`: set `OS_CLOUD` to its entry and `OS_CLIENT_CONFIG_FILE` to its path (or put it in `./` or `~/.config/openstack/`). A password missing from the file is read from `secure.yaml` or `OS_PASSWORD`. The account needs the member role in every project it creates load balancers in; application credentials are tied to one project and so do not work here. `CONTROLLER_URL` (`http(s)://host:port`, no path) is how the VMs and their pods reach the controller; the pods poll it plus `/api/v1/dataplane/config`.

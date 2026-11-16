@@ -10,6 +10,9 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/lb/control-plane/internal/caddy"
+	"github.com/lb/control-plane/internal/cloud"
+	"github.com/lb/control-plane/internal/cloud/fake"
+	"github.com/lb/control-plane/internal/cloud/openstack"
 	"github.com/lb/control-plane/internal/config"
 	"github.com/lb/control-plane/internal/database"
 	"github.com/lb/control-plane/internal/handlers/docs"
@@ -18,6 +21,7 @@ import (
 	"github.com/lb/control-plane/internal/router"
 	"github.com/lb/control-plane/src/modules/dataplane"
 	"github.com/lb/control-plane/src/modules/lbs"
+	"github.com/lb/control-plane/src/modules/networks"
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/ui"
 )
@@ -26,13 +30,48 @@ import (
 type App struct {
 	Handler http.Handler
 	db      *database.DB
+	worker  *lbs.Worker
+	stop    context.CancelFunc
+	done    chan struct{}
 }
 
-// Close releases the database pool.
+// Start runs the background provisioning worker until ctx is cancelled or Close is called.
+func (a *App) Start(ctx context.Context) {
+	ctx, a.stop = context.WithCancel(ctx)
+	a.done = make(chan struct{})
+	go func() {
+		defer close(a.done)
+		a.worker.Run(ctx)
+	}()
+}
+
+// Close stops the worker, waits for its jobs to release their leases, and releases the
+// database pool.
 func (a *App) Close() {
+	if a.done != nil {
+		a.stop()
+		<-a.done
+	}
 	if a.db != nil {
 		a.db.Close()
 	}
+}
+
+// newProvider builds the cloud provider CLOUD_PROVIDER names.
+func newProvider(cfg config.CloudConfig) (cloud.Provider, error) {
+	if cfg.Provider == "openstack" {
+		return openstack.New(openstack.Config{
+			Regions:           cfg.Regions,
+			ImageID:           cfg.ImageID,
+			VolumeSnapshotID:  cfg.VolumeSnapshotID,
+			VolumeSizeGB:      cfg.VolumeSizeGB,
+			Flavor:            cfg.Flavor,
+			AvailabilityZone:  cfg.AvailabilityZone,
+			ExternalNetworkID: cfg.ExternalNetworkID,
+			KeyName:           cfg.KeyName,
+		})
+	}
+	return fake.New(cfg.FakeBootDelay), nil
 }
 
 // Build connects to the database, wires every module and loads the newest published
@@ -51,14 +90,36 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 
 	// Gateways to the data plane.
 	compiler := caddy.NewCompiler(caddy.DataPlaneSettings{
-		ConfigURL:    cfg.DataPlane.ConfigURL,
+		ConfigURL:    cfg.DataPlane.ControllerURL + caddy.ConfigPath,
 		PollInterval: cfg.DataPlane.PollInterval,
 	})
 	validator := caddy.NewValidator()
 
 	// Modules: repository -> service -> handler.
 	routeSvc := routes.NewService(routes.NewRepository(db), compiler, validator)
-	lbSvc := lbs.NewService(lbs.NewRepository(db), routeSvc)
+	provider, err := newProvider(cfg.Cloud)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	userData, err := lbs.UserDataFunc(lbs.NodeParams{
+		ControllerURL: cfg.DataPlane.ControllerURL,
+		Token:         cfg.DataPlane.Token,
+		PollInterval:  cfg.DataPlane.PollInterval,
+	})
+	if err != nil {
+		if provider.Name() == "openstack" {
+			db.Close()
+			return nil, err
+		}
+		// The fake cloud never boots a VM, so lb-node's rules on these values do not apply.
+		logrus.WithError(err).Warn("VM user data settings would be rejected by lb-node; fine for the fake cloud, fix before CLOUD_PROVIDER=openstack")
+		userData = nil
+	}
+	lbRepo := lbs.NewRepository(db)
+	worker := lbs.NewWorker(lbRepo, provider, routeSvc, lbs.WorkerConfig{UserData: userData})
+	lbSvc := lbs.NewService(lbRepo, routeSvc, provider, worker)
+	logrus.WithFields(logrus.Fields{"provider": provider.Name(), "controller_url": cfg.DataPlane.ControllerURL}).Info("Load balancer VMs are created by the cloud provider")
 	dataPlaneSvc := dataplane.NewService(routeSvc, dataplane.NewRepository(db), cfg.DataPlane.PollInterval)
 
 	// Serve each load balancer's newest published revision; publish a fresh one where the routes
@@ -79,10 +140,11 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 		}),
 		DocsHandler:      docs.NewHandler(),
 		LBsHandler:       lbs.NewHandler(lbSvc),
+		NetworksHandler:  networks.NewHandler(networks.NewService(provider)),
 		RoutesHandler:    routes.NewHandler(routeSvc),
 		DataPlaneHandler: dataplane.NewHandler(dataPlaneSvc),
 		UI:               ui.FS,
 	})
 
-	return &App{Handler: handler, db: db}, nil
+	return &App{Handler: handler, db: db, worker: worker}, nil
 }
