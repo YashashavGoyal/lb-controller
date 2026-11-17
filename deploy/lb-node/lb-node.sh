@@ -78,6 +78,10 @@ CADDY_IMAGE="localhost/caddy-coraza:${IMAGE_VERSION}"
 CADDY_REPLICAS=2
 POD_READY_TIMEOUT=180   # seconds a restarted pod gets to fetch its config and become Ready
 K3S_READY_TIMEOUT=300   # seconds to wait for K3s; a first boot from a snapshot can be slow
+PRESTOP_DRAIN_SECONDS=5 # a stopping pod keeps serving this long, until traffic stops reaching it
+# Bounds one config fetch. Fixed, not the poll interval: with DATAPLANE_POLL_INTERVAL=500ms
+# a slightly slow fetch would always time out. Same as lb-controller's ConfigFetchTimeout.
+CONFIG_FETCH_TIMEOUT="10s"
 # Pinned so every LB VM runs the same K3s. Override with K3S_VERSION=... if needed.
 K3S_VERSION="${K3S_VERSION:-v1.37.2+k3s1}"
 
@@ -203,7 +207,10 @@ EXPOSE 80 443 9180
 CMD ["caddy", "run", "--resume", "--config", "/etc/caddy/bootstrap.json"]
 DOCKERFILE
   podman build -q -t "$CADDY_IMAGE" "$BUILD_DIR" > /dev/null
-  podman run --rm "$CADDY_IMAGE" caddy list-modules | grep -q 'http.handlers.waf' \
+  # Output is read whole before it is searched: 'cmd | grep -q' can fail under pipefail when
+  # grep stops reading early (SIGPIPE), which would read as "not found".
+  local modules; modules="$(podman run --rm "$CADDY_IMAGE" caddy list-modules)"
+  [[ "$modules" == *"http.handlers.waf"* ]] \
     || die "The Coraza WAF module is missing from the built Caddy binary."
   rm -f "$IMAGE_TAR"
   podman save -o "$IMAGE_TAR" "$CADDY_IMAGE"
@@ -382,9 +389,10 @@ cmd_install() {
 # =============================================================================
 cmd_pod_routes() {
   require_root pod-routes
-  local cidr prio=900
+  local cidr prio=900 rules
+  rules="$(ip rule show)"   # read whole, then search (see build_caddy_image)
   for cidr in "$POD_CIDR" "$SERVICE_CIDR"; do
-    if ip rule show | grep -q "to ${cidr} lookup main"; then
+    if [[ "$rules" == *"to ${cidr} lookup main"* ]]; then
       :
     else
       ip rule add to "$cidr" lookup main priority "$prio"
@@ -401,7 +409,7 @@ wait_for_k3s() {
   local timeout="$K3S_READY_TIMEOUT" end
   log_info "Waiting for K3s to be Ready (up to ${timeout}s)..."
   end=$((SECONDS + timeout))
-  until kctl get nodes 2>/dev/null | grep -q ' Ready'; do
+  until [[ "$(kctl get nodes 2>/dev/null || true)" == *" Ready"* ]]; do
     (( SECONDS < end )) || die "K3s did not become Ready. Check: journalctl -u k3s"
     sleep 3
   done
@@ -409,7 +417,8 @@ wait_for_k3s() {
 }
 
 ensure_image_in_k3s() {
-  if /usr/local/bin/k3s ctr images list -q | grep -qx "$CADDY_IMAGE"; then
+  local images; images="$(/usr/local/bin/k3s ctr images list -q 2>/dev/null || true)"
+  if grep -qxF "$CADDY_IMAGE" <<< "$images"; then   # exact line, read whole first
     return
   fi
   [[ -f "$IMAGE_TAR" ]] || die "Caddy image not found in K3s and ${IMAGE_TAR} is missing. Run: ./lb-node.sh install"
@@ -445,7 +454,7 @@ data:
               "X-LB-ID": ["${LB_ID}"],
               "X-Config-Revision": ["0"]
             },
-            "timeout": "${poll}"
+            "timeout": "${CONFIG_FETCH_TIMEOUT}"
           },
           "load_delay": "${poll}"
         }
@@ -480,6 +489,11 @@ spec:
         - name: caddy
           image: ${CADDY_IMAGE}
           imagePullPolicy: Never
+          # On stop, keep serving ${PRESTOP_DRAIN_SECONDS}s before Caddy shuts down: the load balancer takes a
+          # moment to stop sending this pod traffic, and requests in that window would fail.
+          lifecycle:
+            preStop:
+              exec: { command: ["sleep", "${PRESTOP_DRAIN_SECONDS}"] }
           ports:
             - { containerPort: 80, name: http }
             - { containerPort: 443, name: https }
