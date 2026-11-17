@@ -52,7 +52,8 @@
 # traffic to the pod and service networks on this VM.
 # =============================================================================
 
-set -euo pipefail
+# -E: the ERR trap in main also fires inside functions, so a crash reports its line.
+set -Eeuo pipefail
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 log_info()    { echo -e "${BLUE}[INFO]${NC}  $1"; }
@@ -65,11 +66,18 @@ die()         { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }   # prints and st
 # validation accepts and rejects exactly what the pods do.
 CADDY_VERSION="v2.11.7"
 CORAZA_CADDY_VERSION="v2.6.2"
-# The tag carries both versions, so a version bump gives a new image that K3s imports
-# and the StatefulSet rolls out (a fixed tag would keep the old binary running).
-CADDY_IMAGE="localhost/caddy-coraza:${CADDY_VERSION#v}-coraza${CORAZA_CADDY_VERSION#v}"
+# Base images pinned by digest, so every LB VM builds from the same Go toolchain and
+# Alpine packages. To update: docker buildx imagetools inspect caddy:<version>-builder
+CADDY_BUILDER_IMAGE="docker.io/library/caddy:2.11.7-builder@sha256:c4cd20eaa0b69112fd5d4f721ffc9671687e1d5d0b155c8620cf7546dbef94c0"
+CADDY_BASE_IMAGE="docker.io/library/caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5"
+# The tag changes whenever a build input changes (both versions + a hash of the base
+# images), so K3s imports the new image and the StatefulSet rolls it out. A fixed tag
+# would keep the old binary running.
+IMAGE_VERSION="${CADDY_VERSION#v}-coraza${CORAZA_CADDY_VERSION#v}-$(printf '%s\n%s' "$CADDY_BUILDER_IMAGE" "$CADDY_BASE_IMAGE" | sha256sum | cut -c1-8)"
+CADDY_IMAGE="localhost/caddy-coraza:${IMAGE_VERSION}"
 CADDY_REPLICAS=2
 POD_READY_TIMEOUT=180   # seconds a restarted pod gets to fetch its config and become Ready
+K3S_READY_TIMEOUT=300   # seconds to wait for K3s; a first boot from a snapshot can be slow
 # Pinned so every LB VM runs the same K3s. Override with K3S_VERSION=... if needed.
 K3S_VERSION="${K3S_VERSION:-v1.37.2+k3s1}"
 
@@ -77,14 +85,15 @@ POD_CIDR="10.42.0.0/16"       # K3s default cluster-cidr
 SERVICE_CIDR="10.43.0.0/16"   # K3s default service-cidr
 
 BUILD_DIR="/opt/caddy-build"
-IMAGE_TAR="${BUILD_DIR}/caddy-coraza-${CADDY_VERSION#v}-coraza${CORAZA_CADDY_VERSION#v}.tar"
+IMAGE_TAR="${BUILD_DIR}/caddy-coraza-${IMAGE_VERSION}.tar"
 DEPLOY_DIR="/opt/caddy-deploy"
 LB_DIR="/etc/lb"
 LB_ENV="${LB_DIR}/lb.env"
 LB_ENV_EXAMPLE="${LB_DIR}/lb.env.example"
 K3S_CONFIG="/etc/rancher/k3s/k3s.yaml"
 K3S_SETTINGS="/etc/rancher/k3s/config.yaml"
-SELF_BIN="/usr/sbin/lb-node"   # in sudo's secure_path; root only (0750)
+SELF_BIN="/usr/sbin/lb-node"   # in sudo's secure_path; root only (0750). Runs at boot.
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"   # this script, wherever it was run from
 
 # kubectl against this VM's K3s. A function, not a string, so arguments pass through intact.
 kctl() { /usr/local/bin/k3s kubectl --kubeconfig="$K3S_CONFIG" "$@"; }
@@ -183,10 +192,10 @@ build_caddy_image() {
   mkdir -p "$BUILD_DIR"
   chmod 755 "$BUILD_DIR"
   cat > "${BUILD_DIR}/Dockerfile" <<DOCKERFILE
-FROM docker.io/library/caddy:2-builder AS builder
+FROM ${CADDY_BUILDER_IMAGE} AS builder
 RUN xcaddy build ${CADDY_VERSION} --with github.com/corazawaf/coraza-caddy/v2@${CORAZA_CADDY_VERSION}
 
-FROM docker.io/library/caddy:2-alpine
+FROM ${CADDY_BASE_IMAGE}
 COPY --from=builder /usr/bin/caddy /usr/bin/caddy
 EXPOSE 80 443 9180
 # --resume starts from the last config this pod loaded, so it serves traffic even
@@ -241,7 +250,10 @@ install_k3s() {
 }
 
 install_boot_services() {
-  install -m 0750 -o root -g root "$(readlink -f "$0")" "$SELF_BIN"
+  # Run as 'lb-node install', this script already is SELF_BIN: copying it onto itself fails.
+  if [[ "$SELF_PATH" != "$(readlink -f "$SELF_BIN")" ]]; then
+    install -m 0750 -o root -g root "$SELF_PATH" "$SELF_BIN"
+  fi
   install -d -m 0755 -o root -g root "$LB_DIR"   # lb.env inside stays 0600
   write_env_example
 
@@ -267,11 +279,17 @@ Description=Configure Host360 LB pods from ${LB_ENV}
 After=k3s.service cloud-init.service network-online.target lb-pod-routes.service
 Wants=k3s.service network-online.target
 ConditionPathExists=${LB_ENV}
+# Retry a failed configure (slow K3s on first boot, controller briefly down), at most
+# 10 times an hour, so a VM never stays idle after boot because of one bad moment.
+StartLimitIntervalSec=1h
+StartLimitBurst=10
 
 [Service]
 Type=oneshot
 ExecStart=${SELF_BIN} configure
 RemainAfterExit=yes
+Restart=on-failure
+RestartSec=30
 
 [Install]
 WantedBy=multi-user.target
@@ -380,7 +398,7 @@ cmd_pod_routes() {
 # configure
 # =============================================================================
 wait_for_k3s() {
-  local timeout=120 end
+  local timeout="$K3S_READY_TIMEOUT" end
   log_info "Waiting for K3s to be Ready (up to ${timeout}s)..."
   end=$((SECONDS + timeout))
   until kctl get nodes 2>/dev/null | grep -q ' Ready'; do
@@ -666,21 +684,49 @@ cmd_configure() {
   chmod 600 "${DEPLOY_DIR}/caddy.yaml"
   kctl apply -f "${DEPLOY_DIR}/caddy.yaml" > /dev/null
   log_success "Manifests applied."
-  if ! repair_stale_pods "$config_url"; then
-    # A reset pod did not come back: don't wait for a rollout that cannot finish.
-    # Exit non-zero so lb-node.service shows as failed.
-    cmd_status
-    die "Configure did not finish: a pod reset to ${config_url} did not become Ready (see above)."
-  fi
 
-  log_info "Waiting for ${CADDY_REPLICAS} pods to fetch config and become Ready (up to 180s)..."
-  if kctl rollout status statefulset/caddy-waf --timeout=180s > /dev/null; then
+  # Let Kubernetes finish the restarts the new manifests started (a new URL, token or
+  # image restarts the pods) before looking for stuck pods, so the repair below never
+  # resets a pod that Kubernetes is restarting at the same moment.
+  log_info "Waiting for ${CADDY_REPLICAS} pods to fetch config and become Ready (up to ${POD_READY_TIMEOUT}s)..."
+  if kctl rollout status statefulset/caddy-waf --timeout="${POD_READY_TIMEOUT}s" > /dev/null; then
     log_success "All Caddy pods are Ready."
   else
     log_warn "Pods are not Ready yet. They become Ready after fetching a config from the controller."
     log_warn "Check that the controller has CONTROLLER_URL=${CONTROLLER_URL%/}"
   fi
+
+  if ! repair_stale_pods "$config_url"; then
+    # A reset pod did not come back. Exit non-zero so lb-node.service shows as failed.
+    cmd_status
+    die "Configure did not finish: a pod reset to ${config_url} did not become Ready (see above)."
+  fi
   cmd_status
+  warn_if_boot_copy_differs
+}
+
+# Where the boot copy (SELF_BIN, run by lb-node.service) stands against this script:
+# same, differs or missing.
+boot_copy_state() {
+  [[ -f "$SELF_BIN" ]] || { echo missing; return 0; }
+  # sha256sum, not cmp: cmp is in diffutils, which minimal Rocky images may not have.
+  if [[ "$SELF_PATH" == "$(readlink -f "$SELF_BIN")" ]] \
+     || [[ "$(sha256sum < "$SELF_PATH")" == "$(sha256sum < "$SELF_BIN")" ]]; then
+    echo same
+  else
+    echo differs
+  fi
+}
+
+# Running a newer script without 'install' leaves the old copy in place, and the next
+# boot would silently switch the LB back to it. Warn only: install stays the one step
+# that changes what runs at boot.
+warn_if_boot_copy_differs() {
+  case "$(boot_copy_state)" in
+    differs) log_warn "This script differs from ${SELF_BIN}, which runs at boot."
+             log_warn "Run '${SELF_PATH} install' to update it, or the next reboot uses the old one." ;;
+    missing) log_warn "${SELF_BIN} is missing, so nothing configures this LB at boot. Run '${SELF_PATH} install'." ;;
+  esac
 }
 
 # =============================================================================
@@ -736,7 +782,12 @@ cmd_status() {
   echo -e "  ${BLUE}Caddy + WAF :${NC} ${CADDY_VERSION} + coraza-caddy ${CORAZA_CADDY_VERSION}, ${CADDY_REPLICAS} pods"
   echo -e "  ${BLUE}LB ID       :${NC} ${LB_ID:-(not configured)}"
   echo -e "  ${BLUE}Config from :${NC} ${url}"
-  echo -e "  ${BLUE}Pod routes  :${NC} $(ip rule show | grep -cE "to (${POD_CIDR}|${SERVICE_CIDR}) lookup main")/2 rules"
+  echo -e "  ${BLUE}Pod routes  :${NC} $(ip rule show | grep -cE "to (${POD_CIDR}|${SERVICE_CIDR}) lookup main" || true)/2 rules"
+  case "$(boot_copy_state)" in
+    same)    echo -e "  ${BLUE}Boot script :${NC} ${SELF_BIN} ${GREEN}(same as this script)${NC}" ;;
+    differs) echo -e "  ${BLUE}Boot script :${NC} ${SELF_BIN} ${RED}(differs from this script: run install)${NC}" ;;
+    missing) echo -e "  ${BLUE}Boot script :${NC} ${RED}${SELF_BIN} missing: run install${NC}" ;;
+  esac
   echo -e "  ${BLUE}Pods        :${NC}"
   kctl get pods -l app=caddy-waf -o wide 2>/dev/null || echo "  (K3s not running)"
   echo -e "  ${BLUE}Polling     :${NC}"
