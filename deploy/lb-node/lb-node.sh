@@ -20,7 +20,9 @@
 #   reset-config       Drop every pod's saved config and restart the pods one at a
 #                      time, so they fetch a fresh config from CONTROLLER_URL. For a
 #                      stuck or broken config. Refuses while the controller is down
-#                      (the saved config is what keeps serving); --force skips that.
+#                      (the saved config is what keeps serving). Stops at the first pod
+#                      that does not come back Ready, so the others keep serving.
+#                      --force skips both checks and resets every pod.
 #   prepare-snapshot   Wipe this VM's K3s state, saved Caddy config, lb.env and
 #                      shell history so the snapshot boots as a fresh LB.
 #   status             Show pods, the URL each one polls, and recent config fetches.
@@ -67,6 +69,7 @@ CORAZA_CADDY_VERSION="v2.6.2"
 # and the StatefulSet rolls out (a fixed tag would keep the old binary running).
 CADDY_IMAGE="localhost/caddy-coraza:${CADDY_VERSION#v}-coraza${CORAZA_CADDY_VERSION#v}"
 CADDY_REPLICAS=2
+POD_READY_TIMEOUT=180   # seconds a restarted pod gets to fetch its config and become Ready
 # Pinned so every LB VM runs the same K3s. Override with K3S_VERSION=... if needed.
 K3S_VERSION="${K3S_VERSION:-v1.37.2+k3s1}"
 
@@ -551,9 +554,9 @@ controller_http_code() {
 controller_up() { [[ "$(controller_http_code)" == "200" ]]; }
 
 # Waits until pod $1 exists again and is Ready (it is Ready only once it has loaded a
-# config from the controller). Returns 1 after $2 seconds (default 180).
+# config from the controller). Returns 1 after $2 seconds (default POD_READY_TIMEOUT).
 wait_pod_ready() {
-  local pod="$1" timeout="${2:-180}"
+  local pod="$1" timeout="${2:-$POD_READY_TIMEOUT}"
   kctl wait --for=create "pod/${pod}" --timeout="${timeout}s" > /dev/null 2>&1 || return 1
   kctl wait --for=condition=Ready "pod/${pod}" --timeout="${timeout}s" > /dev/null 2>&1
 }
@@ -568,13 +571,37 @@ reset_pod() {
   if wait_pod_ready "$pod"; then
     log_success "${pod}: restarted from bootstrap and fetched its config."
   else
-    log_warn "${pod}: not Ready after 180s. Check 'kubectl logs ${pod}' and the controller."
+    log_warn "${pod}: not Ready after ${POD_READY_TIMEOUT}s. Check 'kubectl logs ${pod}' and the controller."
     return 1
   fi
 }
 
+# Resets pods one at a time and stops at the first one that does not come back Ready:
+# that usually means the controller serves a bad config, and resetting the next pod
+# would take down the last one still serving. Returns 1 if a pod failed.
+# With --force as $1, resets every pod and only reports the failures at the end.
+reset_pods() {
+  local force=""
+  [[ "${1:-}" == "--force" ]] && { force=1; shift; }
+  local pods=("$@") failed=() i
+  for ((i = 0; i < ${#pods[@]}; i++)); do
+    reset_pod "${pods[i]}" && continue
+    failed+=("${pods[i]}")
+    if [[ -z "$force" ]]; then
+      local rest=("${pods[@]:i+1}")
+      if [[ ${#rest[@]} -gt 0 ]]; then
+        log_warn "Stopped resetting: ${rest[*]} left untouched on their saved config, so they keep serving."
+      fi
+      log_warn "Fix the controller (logs, token, config), then run 'lb-node reset-config'."
+      return 1
+    fi
+  done
+  [[ ${#failed[@]} -eq 0 ]] || { log_warn "Not Ready after reset: ${failed[*]}."; return 1; }
+}
+
 # Resets every pod that polls another URL than config_url. Skipped while the controller
 # is down: the stuck pods still serve their last config, and a reset would stop that.
+# Returns 1 if a reset pod did not come back Ready (see reset_pods).
 repair_stale_pods() {
   local config_url="$1" pod url stale=()
   for pod in $(pod_names); do
@@ -589,14 +616,14 @@ repair_stale_pods() {
     log_warn "Controller is down: leaving ${stale[*]} on their saved config. Run 'lb-node reset-config' once it is up."
     return 0
   fi
-  for pod in "${stale[@]}"; do reset_pod "$pod" || true; done
+  reset_pods "${stale[@]}"
 }
 
 cmd_reset_config() {
   require_root reset-config
   load_env
   validate_settings
-  local force="${1:-}" pod
+  local force="${1:-}" pods ok=1
   [[ -z "$force" || "$force" == "--force" ]] || die "Usage: lb-node reset-config [--force]"
   if ! controller_up; then
     [[ "$force" == "--force" ]] \
@@ -604,8 +631,11 @@ cmd_reset_config() {
     log_warn "Controller not reachable: pods will not be Ready until it is."
   fi
   log_info "======= Resetting the saved config of every pod ======="
-  for pod in $(pod_names); do reset_pod "$pod" || true; done
+  read -r -a pods <<< "$(pod_names)"
+  [[ ${#pods[@]} -gt 0 ]] || die "No caddy-waf pods found. Run: lb-node configure"
+  reset_pods ${force:+--force} "${pods[@]}" || ok=""
   cmd_status
+  [[ -n "$ok" ]] || die "Reset did not finish: some pods are not Ready (see above)."
 }
 
 cmd_configure() {
@@ -636,7 +666,12 @@ cmd_configure() {
   chmod 600 "${DEPLOY_DIR}/caddy.yaml"
   kctl apply -f "${DEPLOY_DIR}/caddy.yaml" > /dev/null
   log_success "Manifests applied."
-  repair_stale_pods "$config_url"
+  if ! repair_stale_pods "$config_url"; then
+    # A reset pod did not come back: don't wait for a rollout that cannot finish.
+    # Exit non-zero so lb-node.service shows as failed.
+    cmd_status
+    die "Configure did not finish: a pod reset to ${config_url} did not become Ready (see above)."
+  fi
 
   log_info "Waiting for ${CADDY_REPLICAS} pods to fetch config and become Ready (up to 180s)..."
   if kctl rollout status statefulset/caddy-waf --timeout=180s > /dev/null; then
@@ -739,7 +774,7 @@ main() {
     prepare-snapshot) cmd_prepare_snapshot ;;
     status)           require_root status; cmd_status ;;
     *)
-      sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,/^# =====/p' "$0" | sed 's/^# \{0,1\}//'   # the header comment, whatever its length
       exit 1 ;;
   esac
 }
