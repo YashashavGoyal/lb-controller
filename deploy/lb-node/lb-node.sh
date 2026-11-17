@@ -83,7 +83,11 @@ PRESTOP_DRAIN_SECONDS=5 # a stopping pod keeps serving this long, until traffic 
 # a slightly slow fetch would always time out. Same as lb-controller's ConfigFetchTimeout.
 CONFIG_FETCH_TIMEOUT="10s"
 # Pinned so every LB VM runs the same K3s. Override with K3S_VERSION=... if needed.
-K3S_VERSION="${K3S_VERSION:-v1.37.2+k3s1}"
+K3S_DEFAULT_VERSION="v1.37.2+k3s1"
+K3S_VERSION="${K3S_VERSION:-$K3S_DEFAULT_VERSION}"
+# sha256 of that version's install.sh. On a version bump, update both:
+#   curl -sfL https://raw.githubusercontent.com/k3s-io/k3s/<version>/install.sh | sha256sum
+K3S_INSTALLER_SHA256="ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b"
 
 POD_CIDR="10.42.0.0/16"       # K3s default cluster-cidr
 SERVICE_CIDR="10.43.0.0/16"   # K3s default service-cidr
@@ -238,9 +242,19 @@ install_k3s() {
     systemctl restart k3s
   else
     log_info "Installing K3s ${K3S_VERSION}..."
-    curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh
-    INSTALL_K3S_VERSION="$K3S_VERSION" sh /tmp/k3s-install.sh
-    rm -f /tmp/k3s-install.sh
+    # The installer from the K3s release tag, not get.k3s.io: that one is always the latest
+    # installer, so two VMs installed weeks apart would run different install scripts.
+    local installer; installer="$(mktemp)"
+    curl -sfL "https://raw.githubusercontent.com/k3s-io/k3s/${K3S_VERSION/+/%2B}/install.sh" -o "$installer" \
+      || die "Could not download the K3s ${K3S_VERSION} installer from GitHub."
+    if [[ "$K3S_VERSION" == "$K3S_DEFAULT_VERSION" ]]; then
+      [[ "$(sha256sum < "$installer" | cut -d' ' -f1)" == "$K3S_INSTALLER_SHA256" ]] \
+        || die "The K3s ${K3S_VERSION} installer does not match its pinned checksum."
+    else
+      log_warn "K3S_VERSION=${K3S_VERSION} is not the pinned version: its installer is not checksum-verified."
+    fi
+    INSTALL_K3S_VERSION="$K3S_VERSION" sh "$installer"
+    rm -f "$installer"
   fi
   ln -sf /usr/local/bin/k3s /usr/bin/k3s
   ln -sf /usr/local/bin/kubectl /usr/bin/kubectl
@@ -367,6 +381,13 @@ EOF
 
 cmd_install() {
   require_root install
+  # Check the settings before the long build, not after it. Only one of the two set is
+  # a typo, not "no controller yet": stop instead of silently starting no pods.
+  if [[ -n "$CONTROLLER_URL" && -n "$DATAPLANE_TOKEN" ]]; then
+    validate_settings
+  elif [[ -n "$CONTROLLER_URL" || -n "$DATAPLANE_TOKEN" ]]; then
+    die "Set both CONTROLLER_URL and DATAPLANE_TOKEN to configure during install, or neither to only install."
+  fi
   log_info "======= Installing LB node ======="
   prepare_system
   build_caddy_image
