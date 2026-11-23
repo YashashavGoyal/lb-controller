@@ -23,6 +23,7 @@ import (
 	"github.com/lb/control-plane/src/modules/lbs"
 	"github.com/lb/control-plane/src/modules/networks"
 	"github.com/lb/control-plane/src/modules/routes"
+	"github.com/lb/control-plane/src/modules/securitygroups"
 	"github.com/lb/control-plane/ui"
 )
 
@@ -118,7 +119,8 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 	}
 	lbRepo := lbs.NewRepository(db)
 	worker := lbs.NewWorker(lbRepo, provider, routeSvc, lbs.WorkerConfig{UserData: userData})
-	lbSvc := lbs.NewService(lbRepo, routeSvc, provider, worker)
+	sgSvc := securitygroups.NewService(provider)
+	lbSvc := lbs.NewService(lbRepo, routeSvc, provider, sgSvc, worker)
 	logrus.WithFields(logrus.Fields{"provider": provider.Name(), "controller_url": cfg.DataPlane.ControllerURL}).Info("Load balancer VMs are created by the cloud provider")
 	dataPlaneSvc := dataplane.NewService(routeSvc, dataplane.NewRepository(db), cfg.DataPlane.PollInterval)
 
@@ -138,12 +140,13 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 			Pods:            dataPlaneSvc,
 			Requests:        requests,
 		}),
-		DocsHandler:      docs.NewHandler(),
-		LBsHandler:       lbs.NewHandler(lbSvc),
-		NetworksHandler:  networks.NewHandler(networks.NewService(provider)),
-		RoutesHandler:    routes.NewHandler(routeSvc),
-		DataPlaneHandler: dataplane.NewHandler(dataPlaneSvc),
-		UI:               ui.FS,
+		DocsHandler:           docs.NewHandler(),
+		LBsHandler:            lbs.NewHandler(lbSvc),
+		NetworksHandler:       networks.NewHandler(networks.NewService(provider)),
+		SecurityGroupsHandler: securitygroups.NewHandler(sgSvc),
+		RoutesHandler:         routes.NewHandler(routeSvc),
+		DataPlaneHandler:      dataplane.NewHandler(dataPlaneSvc),
+		UI:                    ui.FS,
 	})
 
 	return &App{Handler: handler, db: db, worker: worker}, nil

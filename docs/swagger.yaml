@@ -13,6 +13,62 @@ definitions:
           type: string
         type: array
     type: object
+  cloud.PortRef:
+    properties:
+      device_id:
+        description: the server, router, ... the port belongs to
+        type: string
+      device_owner:
+        description: e.g. compute:nova
+        type: string
+      id:
+        type: string
+      name:
+        type: string
+    type: object
+  cloud.SecurityGroup:
+    properties:
+      description:
+        type: string
+      id:
+        type: string
+      name:
+        type: string
+      rules:
+        items:
+          $ref: '#/definitions/cloud.SecurityGroupRule'
+        type: array
+    type: object
+  cloud.SecurityGroupRule:
+    properties:
+      direction:
+        enum:
+        - ingress
+        - egress
+        type: string
+      ethertype:
+        enum:
+        - IPv4
+        - IPv6
+        type: string
+      id:
+        type: string
+      port_max:
+        type: integer
+      port_min:
+        description: PortMin and PortMax bound the TCP/UDP port range; both 0 means
+          every port.
+        type: integer
+      protocol:
+        description: Protocol is tcp, udp, icmp, another protocol name or number,
+          or "" for any.
+        type: string
+      remote_group_id:
+        type: string
+      remote_ip_prefix:
+        description: '"" with no RemoteGroupID: anywhere'
+        type: string
+    type: object
   dataplane.PodStatus:
     properties:
       last_seen:
@@ -86,6 +142,14 @@ definitions:
           GET /api/v1/networks). Required with the openstack cloud provider.
         example: 6f1c0b0e-2b8a-4a51-9a52-1d2c3e4f5a6b
         type: string
+      security_group_ids:
+        description: |-
+          Security groups of the project for the VM (see GET /api/v1/security-groups; create one
+          there first if needed). Leave out to get a new group for this load balancer,
+          lb-<name>, which allows HTTP, HTTPS and HTTP/3 in from anywhere and everything out.
+        items:
+          type: string
+        type: array
     required:
     - name
     type: object
@@ -128,6 +192,11 @@ definitions:
       network_id:
         description: user network the VM gets its port on
         type: string
+      own_security_group_id:
+        description: |-
+          The group made for this load balancer because none was chosen at create. Deleting the
+          load balancer deletes it too, unless the tenant asks to keep it.
+        type: string
       private_ip:
         description: VM address on NetworkID
         type: string
@@ -137,6 +206,12 @@ definitions:
       region_id:
         example: "1"
         type: string
+      security_group_ids:
+        description: 'Security groups on the VM''s port: the ones chosen or attached,
+          and the own one.'
+        items:
+          type: string
+        type: array
       server_id:
         description: the VM, in the tenant's project
         type: string
@@ -149,6 +224,52 @@ definitions:
         type: string
       updated_at:
         type: string
+      warnings:
+        description: |-
+          Warnings about the create request (e.g. no security group opens HTTPS). Only in the
+          create response; not stored.
+        items:
+          type: string
+        type: array
+    type: object
+  lbs.SecurityGroupsRequest:
+    properties:
+      security_group_ids:
+        description: Every group the VM's port should have, 1 to 10. Groups left out
+          are taken off (not deleted).
+        items:
+          type: string
+        type: array
+    required:
+    - security_group_ids
+    type: object
+  lbs.SecurityGroupsView:
+    properties:
+      changed:
+        description: Whether this call changed the port. False when it already had
+          the asked-for groups.
+        type: boolean
+      own_security_group_id:
+        description: The group made for this load balancer; deleted with it unless
+          kept.
+        type: string
+      security_group_ids:
+        items:
+          type: string
+        type: array
+      source:
+        description: |-
+          "port": read from the VM's port in OpenStack. "record": the saved copy, because the
+          load balancer has no port yet (being created) or it could not be read.
+        enum:
+        - port
+        - record
+        type: string
+      warnings:
+        description: Set when the groups leave inbound TCP 80 or 443 closed.
+        items:
+          type: string
+        type: array
     type: object
   networks.ListMeta:
     properties:
@@ -478,6 +599,106 @@ definitions:
       updated_at:
         type: string
     type: object
+  securitygroups.AddRulesResult:
+    properties:
+      added:
+        items:
+          $ref: '#/definitions/cloud.SecurityGroupRule'
+        type: array
+      existing:
+        items:
+          $ref: '#/definitions/cloud.SecurityGroupRule'
+        type: array
+    type: object
+  securitygroups.CreateRequest:
+    properties:
+      description:
+        example: HTTPS from the office only
+        maxLength: 255
+        type: string
+      name:
+        example: web-from-office
+        maxLength: 255
+        type: string
+      rules:
+        description: 'Rules to add. Outbound traffic is always allowed too: Neutron
+          adds that to every new group.'
+        items:
+          $ref: '#/definitions/securitygroups.RuleRequest'
+        type: array
+    required:
+    - name
+    type: object
+  securitygroups.GroupDetail:
+    properties:
+      description:
+        type: string
+      id:
+        type: string
+      name:
+        type: string
+      ports:
+        items:
+          $ref: '#/definitions/cloud.PortRef'
+        type: array
+      rules:
+        items:
+          $ref: '#/definitions/cloud.SecurityGroupRule'
+        type: array
+    type: object
+  securitygroups.ListMeta:
+    properties:
+      count:
+        type: integer
+    type: object
+  securitygroups.ListResponse:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/cloud.SecurityGroup'
+        type: array
+      message:
+        example: Security groups fetched
+        type: string
+      meta:
+        $ref: '#/definitions/securitygroups.ListMeta'
+      success:
+        example: true
+        type: boolean
+    type: object
+  securitygroups.RuleRequest:
+    properties:
+      direction:
+        description: ingress (traffic in, the default) or egress (traffic out).
+        enum:
+        - ingress
+        - egress
+        example: ingress
+        type: string
+      port_max:
+        description: Last port of the range; leave out for just port_min.
+        example: 443
+        type: integer
+      port_min:
+        description: TCP/UDP port, or the first of a range. Leave port_min and port_max
+          out for every port.
+        example: 443
+        type: integer
+      protocol:
+        enum:
+        - tcp
+        - udp
+        - icmp
+        - any
+        example: tcp
+        type: string
+      remote_ip_prefix:
+        description: |-
+          The other side, as a CIDR: where traffic comes from (ingress) or goes to (egress).
+          Leave out for anywhere (IPv4 and IPv6).
+        example: 203.0.113.0/24
+        type: string
+    type: object
 info:
   contact: {}
   description: |-
@@ -570,6 +791,9 @@ paths:
         Saves the load balancer as PENDING_CREATE, publishes its first config (no routes: every
         host gets 404 until routes are added) and starts building its VM in the project. Poll
         GET /api/v1/lbs/{lb_id} until the state is ACTIVE (floating_ip set) or ERROR (error set).
+        The VM gets the security_group_ids given or, with none, a new group of its own, lb-<name>
+        (HTTP, HTTPS and HTTP/3 in from anywhere; own_security_group_id once made). warnings in
+        the response say if the chosen groups leave TCP 80 or 443 closed.
       parameters:
       - description: OpenStack project ID
         in: query
@@ -619,8 +843,9 @@ paths:
   /api/v1/lbs/{lb_id}:
     delete:
       description: |-
-        Marks the load balancer PENDING_DELETE. Its VM, security group, port and floating IP are
-        deleted in the background, then the load balancer with its routes, revisions and pod status.
+        Marks the load balancer PENDING_DELETE. Its VM, port, floating IP and own security group
+        (unless delete_security_group=false) are deleted in the background, then the load
+        balancer with its routes, revisions and pod status. Other groups on it are never deleted.
       parameters:
       - description: OpenStack project ID
         in: query
@@ -637,6 +862,10 @@ paths:
         name: lb_id
         required: true
         type: string
+      - description: Also delete the load balancer's own security group (default true)
+        in: query
+        name: delete_security_group
+        type: boolean
       produces:
       - application/json
       responses:
@@ -1131,6 +1360,225 @@ paths:
       summary: Replace a route and publish a new config revision
       tags:
       - routes
+  /api/v1/lbs/{lb_id}/security-groups:
+    get:
+      description: |-
+        The groups on the load balancer's VM port, read from OpenStack (source "port"); the
+        saved copy is refreshed from it. Before the VM exists, the saved copy (source "record").
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Security groups fetched
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/lbs.SecurityGroupsView'
+              type: object
+        "404":
+          description: Not found in this project and region (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: A load balancer's security groups
+      tags:
+      - loadbalancers
+    put:
+      consumes:
+      - application/json
+      description: |-
+        Puts exactly these groups (1 to 10 of the project's) on the load balancer's VM port. Applies
+        at once; the VM keeps running and keeps its IP. Groups taken off are not deleted.
+        Idempotent: the list the port already has changes nothing (changed=false). All or nothing:
+        every group is checked first. Only while ACTIVE.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
+      - description: Groups
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/lbs.SecurityGroupsRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Security groups changed (or already so)
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/lbs.SecurityGroupsView'
+              type: object
+        "404":
+          description: Not found in this project and region (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "409":
+          description: Not ACTIVE, or no group left (CONFLICT)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "422":
+          description: Too many, or not in the project (VALIDATION_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "502":
+          description: OpenStack call failed (CLOUD_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Replace a load balancer's security groups
+      tags:
+      - loadbalancers
+  /api/v1/lbs/{lb_id}/security-groups/{sg_id}:
+    delete:
+      description: |-
+        Takes a group off the load balancer's VM port; the group itself is not deleted. Applies
+        at once. Idempotent: not attached changes nothing (changed=false). The last group cannot
+        be removed (OpenStack would block all traffic). Only while ACTIVE.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
+      - description: Security group ID
+        in: path
+        name: sg_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Removed (or was not attached)
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/lbs.SecurityGroupsView'
+              type: object
+        "404":
+          description: Not found in this project and region (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "409":
+          description: Not ACTIVE, or the last group (CONFLICT)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "502":
+          description: OpenStack call failed (CLOUD_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Remove a security group from a load balancer
+      tags:
+      - loadbalancers
+    post:
+      description: |-
+        Adds one of the project's groups to the load balancer's VM port. Applies at once.
+        Idempotent: already attached changes nothing (changed=false). Only while ACTIVE.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Load balancer ID
+        in: path
+        name: lb_id
+        required: true
+        type: string
+      - description: Security group ID
+        in: path
+        name: sg_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Attached (or already attached)
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/lbs.SecurityGroupsView'
+              type: object
+        "404":
+          description: Not found in this project and region (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "409":
+          description: Not ACTIVE (CONFLICT)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "422":
+          description: Group not in the project, or 10 already (VALIDATION_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "502":
+          description: OpenStack call failed (CLOUD_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Attach a security group to a load balancer
+      tags:
+      - loadbalancers
   /api/v1/networks:
     get:
       description: |-
@@ -1172,6 +1620,254 @@ paths:
       summary: List networks a new load balancer can use
       tags:
       - networks
+  /api/v1/security-groups:
+    get:
+      description: The project's own security groups with all their rules, in and
+        out.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/securitygroups.ListResponse'
+        "400":
+          description: Missing project_id or region_id
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "422":
+          description: Region not served (VALIDATION_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "502":
+          description: OpenStack call failed (CLOUD_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: List the project's security groups
+      tags:
+      - security-groups
+    post:
+      consumes:
+      - application/json
+      description: |-
+        Creates a security group with the given rules in the project, to pass in
+        security_group_ids of POST /api/v1/lbs or PUT /api/v1/lbs/{lb_id}/security-groups.
+        Outbound traffic is allowed too (Neutron adds that to every new group). A rule
+        without remote_ip_prefix applies to anywhere (IPv4 and IPv6).
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Security group
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/securitygroups.CreateRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Security group created
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/cloud.SecurityGroup'
+              type: object
+        "400":
+          description: Missing project_id or region_id, or malformed JSON
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "422":
+          description: Invalid input, or refused by OpenStack (VALIDATION_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "502":
+          description: OpenStack call failed (CLOUD_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Create a security group
+      tags:
+      - security-groups
+  /api/v1/security-groups/{sg_id}:
+    get:
+      description: One of the project's security groups with its rules and the ports
+        (servers) that use it.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Security group ID
+        in: path
+        name: sg_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Security group fetched
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/securitygroups.GroupDetail'
+              type: object
+        "404":
+          description: Not one of the project's groups (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "502":
+          description: OpenStack call failed (CLOUD_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Get a security group
+      tags:
+      - security-groups
+  /api/v1/security-groups/{sg_id}/rules:
+    post:
+      consumes:
+      - application/json
+      description: |-
+        Makes sure the rule is in one of the project's security groups; it applies at once to
+        every load balancer (and other VM) using the group. A rule without remote_ip_prefix is
+        two, for IPv4 and IPv6 anywhere. Idempotent and all or nothing: rules the group already
+        has are listed in existing (not an error); if one rule fails, none is added.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Security group ID
+        in: path
+        name: sg_id
+        required: true
+        type: string
+      - description: Rule
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/securitygroups.RuleRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Rule added, or already there
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/securitygroups.AddRulesResult'
+              type: object
+        "404":
+          description: Group not in the project (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "422":
+          description: Invalid rule, or refused by OpenStack (VALIDATION_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "502":
+          description: OpenStack call failed (CLOUD_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Add a rule to a security group
+      tags:
+      - security-groups
+  /api/v1/security-groups/{sg_id}/rules/{rule_id}:
+    delete:
+      description: |-
+        Removes a rule from one of the project's security groups; it applies at once.
+        Idempotent: a rule that is already gone is a success.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: Security group ID
+        in: path
+        name: sg_id
+        required: true
+        type: string
+      - description: Rule ID
+        in: path
+        name: rule_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Rule deleted
+          schema:
+            $ref: '#/definitions/response.SuccessBody'
+        "404":
+          description: Group not in the project (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "422":
+          description: The rule belongs to another group (VALIDATION_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "502":
+          description: OpenStack call failed (CLOUD_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Delete a rule of a security group
+      tags:
+      - security-groups
   /healthz:
     get:
       produces:

@@ -28,7 +28,17 @@ type Store interface {
 	Create(ctx context.Context, lb *LoadBalancer) error
 	Get(ctx context.Context, scope tenant.Scope, id string) (*LoadBalancer, error)
 	List(ctx context.Context, scope tenant.Scope) ([]LoadBalancer, error)
-	MarkDeleting(ctx context.Context, scope tenant.Scope, id string) error
+	// MarkDeleting moves the load balancer to PENDING_DELETE; with keepGroup its own security
+	// group is forgotten, so the delete leaves it in the project.
+	MarkDeleting(ctx context.Context, scope tenant.Scope, id string, keepGroup bool) error
+	// SetSecurityGroups records the groups on the port of an ACTIVE load balancer; another
+	// state is a conflict.
+	SetSecurityGroups(ctx context.Context, scope tenant.Scope, id string, ids []string) error
+	// RefreshSecurityGroups replaces the saved copy of the port's groups with what the port has.
+	RefreshSecurityGroups(ctx context.Context, scope tenant.Scope, id string, ids []string) error
+	// LockChanges holds key until the transaction ends, across every controller replica. It
+	// must be called inside WithTx.
+	LockChanges(ctx context.Context, key string) error
 	// WithTx runs fn in one transaction; the Store calls fn makes with its ctx join it.
 	WithTx(ctx context.Context, fn func(ctx context.Context) error) error
 }
@@ -42,6 +52,14 @@ type ConfigPublisher interface {
 	Forget(lbID string)
 }
 
+// SecurityGroups picks the security groups of a new load balancer. *securitygroups.Service
+// implements it.
+type SecurityGroups interface {
+	// Resolve checks ids are the project's groups (none is fine: the load balancer gets its
+	// own). warnings are for the tenant (e.g. the groups leave HTTPS closed).
+	Resolve(ctx context.Context, scope tenant.Scope, ids []string) (resolved, warnings []string, err error)
+}
+
 // Kicker wakes the provisioning worker. *Worker implements it.
 type Kicker interface{ Kick() }
 
@@ -51,11 +69,12 @@ type Service struct {
 	repo     Store
 	config   ConfigPublisher
 	provider cloud.Provider
+	groups   SecurityGroups
 	worker   Kicker
 }
 
-func NewService(repo Store, config ConfigPublisher, provider cloud.Provider, worker Kicker) *Service {
-	return &Service{repo: repo, config: config, provider: provider, worker: worker}
+func NewService(repo Store, config ConfigPublisher, provider cloud.Provider, groups SecurityGroups, worker Kicker) *Service {
+	return &Service{repo: repo, config: config, provider: provider, groups: groups, worker: worker}
 }
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]*$`)
@@ -90,6 +109,11 @@ func (s *Service) Create(ctx context.Context, scope tenant.Scope, req CreateRequ
 		}
 	}
 
+	groupIDs, warnings, err := s.groups.Resolve(ctx, scope, req.SecurityGroupIDs)
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	lb := &LoadBalancer{
 		ID:        generateID(),
@@ -100,10 +124,12 @@ func (s *Service) Create(ctx context.Context, scope tenant.Scope, req CreateRequ
 		NetworkID: networkID,
 		CreatedAt: now,
 		UpdatedAt: now,
+
+		SecurityGroupIDs: groupIDs,
 	}
 	// The row and its first config are saved together: until they commit, no worker can see the
 	// row and start a VM, and if the config fails nothing is left behind.
-	err := s.repo.WithTx(ctx, func(ctx context.Context) error {
+	err = s.repo.WithTx(ctx, func(ctx context.Context) error {
 		if err := s.repo.Create(ctx, lb); err != nil {
 			return err
 		}
@@ -115,7 +141,9 @@ func (s *Service) Create(ctx context.Context, scope tenant.Scope, req CreateRequ
 	}
 
 	s.worker.Kick()
-	logrus.WithFields(logrus.Fields{"lb_id": lb.ID, "project_id": scope.ProjectID, "region_id": scope.RegionID}).Info("Created load balancer; provisioning its VM")
+	logrus.WithFields(logrus.Fields{"lb_id": lb.ID, "project_id": scope.ProjectID, "region_id": scope.RegionID,
+		"security_group_ids": groupIDs}).Info("Created load balancer; provisioning its VM")
+	lb.Warnings = warnings
 	return lb, nil
 }
 
@@ -129,14 +157,29 @@ func (s *Service) List(ctx context.Context, scope tenant.Scope) ([]LoadBalancer,
 	return s.repo.List(ctx, scope)
 }
 
-// Delete marks a load balancer of scope PENDING_DELETE. The worker deletes its VM, then the
-// load balancer with its routes, revisions and pod status.
-func (s *Service) Delete(ctx context.Context, scope tenant.Scope, id string) error {
-	if err := s.repo.MarkDeleting(ctx, scope, id); err != nil {
+// Delete marks a load balancer of scope PENDING_DELETE. The worker deletes its VM and its own
+// security group, then the load balancer with its routes, revisions and pod status. Other
+// groups on it are never deleted.
+//
+// With keepGroup, the own group is released first, in this request: its description stops
+// naming the load balancer, so the delete can no longer find it. If that fails, nothing
+// changes and the request fails. If the group does not exist yet (the load balancer is still
+// being created), there is nothing to keep: a group made after this is removed with the rest.
+func (s *Service) Delete(ctx context.Context, scope tenant.Scope, id string, keepGroup bool) error {
+	if keepGroup {
+		lb, err := s.repo.Get(ctx, scope, id)
+		if err != nil {
+			return err
+		}
+		if _, err := s.provider.ReleaseOwnGroup(ctx, lbSpec(lb), lb.SecurityGroupID); err != nil {
+			return cloud.AppError(err, "Could not keep the load balancer's security group in OpenStack")
+		}
+	}
+	if err := s.repo.MarkDeleting(ctx, scope, id, keepGroup); err != nil {
 		return err
 	}
 	s.worker.Kick()
-	logrus.WithFields(logrus.Fields{"lb_id": id, "project_id": scope.ProjectID, "region_id": scope.RegionID}).Info("Deleting load balancer")
+	logrus.WithFields(logrus.Fields{"lb_id": id, "project_id": scope.ProjectID, "region_id": scope.RegionID, "keep_security_group": keepGroup}).Info("Deleting load balancer")
 	return nil
 }
 

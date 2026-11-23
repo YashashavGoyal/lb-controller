@@ -43,16 +43,14 @@ Every user or organization gets its own VM for its L7 load balancer.
 
 One master key covers every tenant, so there is no token per tenant to store. The prototype tickets have no expiry. *Later:* a 30-day expiry, renewed automatically in the poll response.
 
-**Security groups.** Each LB VM port gets two groups. OpenStack applies both.
+**Security groups.** The user chooses the groups of each LB VM port from their project's own groups (`security_group_ids` on `POST /lbs`), creating one first if needed (`POST /security-groups`). With none chosen, the LB gets a new group of its own, `lb-<name>`: 80/443 TCP and 443 UDP in from anywhere, everything out, made in the user's project with the VM. The controller records its ID on the LB and sets its rules only then; afterwards the user edits any group's rules and attaches or detaches groups at any time (a port update, no VM rebuild). Deleting an LB deletes its own group unless the user keeps it; other groups are never deleted. Every security group change is all or nothing and idempotent, with the port in OpenStack as the source of truth: see [security-groups.md](security-groups.md).
 
 | Group | Owner | Rules |
 | --- | --- | --- |
-| `lb-system` | Control plane only; users cannot see or edit it | Admin SSH, control plane access |
-| `lb-user-<lb_id>` | User can edit | 80/443 TCP and 443 UDP by default |
+| User's groups, or the LB's own `lb-<name>` | User, in their project | Own group starts with 80/443 TCP and 443 UDP in, everything out |
+| `lb-system` (later) | Control plane only; users cannot see or edit it | Admin SSH, control plane access. Comes with the agent (Phase 3) |
 
-*Now:* one group per LB, named `<lb_id>`, created in the user's project with 80/443 TCP and 443 UDP. `lb-system` comes with the agent (Phase 3).
-
-**Provisioning.** `POST /lbs` saves the LB as `PENDING_CREATE` together with its first config (one transaction, so no worker sees an LB without a config) and returns. A worker in each controller replica claims pending LBs with a lease (`FOR UPDATE SKIP LOCKED`), creates security group, port, server and floating IP in the user's project through gophercloud, and records each object as soon as it exists, so a crash resumes instead of leaking. The server boots from a new volume made from the lb-node image or volume snapshot and deleted with it, because the cloud's flavors have no local disk. Success is `ACTIVE`; a failure removes what was made and is `ERROR` with the reason. `DELETE` is `PENDING_DELETE` until the objects are gone, then the row is removed; a delete that comes in while the VM boots stops the create at once.
+**Provisioning.** `POST /lbs` saves the LB as `PENDING_CREATE` together with its first config (one transaction, so no worker sees an LB without a config) and returns. A worker in each controller replica claims pending LBs with a lease (`FOR UPDATE SKIP LOCKED`), creates port (with the LB's security groups), server and floating IP in the user's project through gophercloud, and records each object as soon as it exists, so a crash resumes instead of leaking. The server boots from a new volume made from the lb-node image or volume snapshot and deleted with it, because the cloud's flavors have no local disk. Success is `ACTIVE`; a failure removes what was made and is `ERROR` with the reason. `DELETE` is `PENDING_DELETE` until the objects are gone, then the row is removed; a delete that comes in while the VM boots stops the create at once.
 
 All controllers sharing a database must use the same `CLOUD_PROVIDER` and `CONTROLLER_URL`: any of them may run any job, and every revision carries the poll URL.
 

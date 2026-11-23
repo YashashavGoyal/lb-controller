@@ -218,8 +218,21 @@ func (j *job) keepLease(ctx context.Context, cancel context.CancelFunc) {
 	}
 }
 
-func (w *Worker) spec(lb *LoadBalancer) cloud.LBSpec {
-	return cloud.LBSpec{LBID: lb.ID, ProjectID: lb.ProjectID, RegionID: lb.RegionID, NetworkID: lb.NetworkID}
+func (w *Worker) spec(lb *LoadBalancer) cloud.LBSpec { return lbSpec(lb) }
+
+// lbSpec is what the cloud provider needs to know about lb.
+func lbSpec(lb *LoadBalancer) cloud.LBSpec {
+	// The chosen groups only: the own group comes back from the provider in Resources.
+	var chosen []string
+	for _, id := range lb.SecurityGroupIDs {
+		if id != lb.SecurityGroupID {
+			chosen = append(chosen, id)
+		}
+	}
+	return cloud.LBSpec{LBID: lb.ID, Name: lb.Name, ProjectID: lb.ProjectID, RegionID: lb.RegionID, NetworkID: lb.NetworkID,
+		SecurityGroupIDs: chosen,
+		// No group chosen: the load balancer has its own (made by Create if missing).
+		OwnGroup: len(chosen) == 0}
 }
 
 // errDeleteRequested stops a create when the tenant deleted the load balancer meanwhile.

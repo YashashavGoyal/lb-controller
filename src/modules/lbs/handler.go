@@ -18,7 +18,11 @@ type LBService interface {
 	Create(ctx context.Context, scope tenant.Scope, req CreateRequest) (*LoadBalancer, error)
 	Get(ctx context.Context, scope tenant.Scope, id string) (*LoadBalancer, error)
 	List(ctx context.Context, scope tenant.Scope) ([]LoadBalancer, error)
-	Delete(ctx context.Context, scope tenant.Scope, id string) error
+	Delete(ctx context.Context, scope tenant.Scope, id string, keepGroup bool) error
+	SecurityGroups(ctx context.Context, scope tenant.Scope, id string) (*SecurityGroupsView, error)
+	SetSecurityGroups(ctx context.Context, scope tenant.Scope, id string, req SecurityGroupsRequest) (*SecurityGroupsView, error)
+	AttachSecurityGroup(ctx context.Context, scope tenant.Scope, id, sgID string) (*SecurityGroupsView, error)
+	DetachSecurityGroup(ctx context.Context, scope tenant.Scope, id, sgID string) (*SecurityGroupsView, error)
 }
 
 // Handler serves the load balancer API. It runs behind tenant.Middleware, which supplies the
@@ -74,6 +78,9 @@ func (h *Handler) RequireLB(next http.Handler) http.Handler {
 //	@Description	Saves the load balancer as PENDING_CREATE, publishes its first config (no routes: every
 //	@Description	host gets 404 until routes are added) and starts building its VM in the project. Poll
 //	@Description	GET /api/v1/lbs/{lb_id} until the state is ACTIVE (floating_ip set) or ERROR (error set).
+//	@Description	The VM gets the security_group_ids given or, with none, a new group of its own, lb-<name>
+//	@Description	(HTTP, HTTPS and HTTP/3 in from anywhere; own_security_group_id once made). warnings in
+//	@Description	the response say if the chosen groups leave TCP 80 or 443 closed.
 //	@Tags			loadbalancers
 //	@Accept			json
 //	@Produce		json
@@ -156,13 +163,15 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 // Delete godoc
 //
 //	@Summary		Delete a load balancer
-//	@Description	Marks the load balancer PENDING_DELETE. Its VM, security group, port and floating IP are
-//	@Description	deleted in the background, then the load balancer with its routes, revisions and pod status.
+//	@Description	Marks the load balancer PENDING_DELETE. Its VM, port, floating IP and own security group
+//	@Description	(unless delete_security_group=false) are deleted in the background, then the load
+//	@Description	balancer with its routes, revisions and pod status. Other groups on it are never deleted.
 //	@Tags			loadbalancers
 //	@Produce		json
-//	@Param			project_id	query		string					true	"OpenStack project ID"
-//	@Param			region_id	query		string					true	"Region ID"
-//	@Param			lb_id		path		string					true	"Load balancer ID"
+//	@Param			project_id				query		string					true	"OpenStack project ID"
+//	@Param			region_id				query		string					true	"Region ID"
+//	@Param			lb_id					path		string					true	"Load balancer ID"
+//	@Param			delete_security_group	query		bool					false	"Also delete the load balancer's own security group (default true)"
 //	@Success		202			{object}	response.SuccessBody	"Load balancer being deleted"
 //	@Failure		404			{object}	response.ErrorBody		"Not found in this project and region (NOT_FOUND)"
 //	@Security		BearerAuth
@@ -172,7 +181,16 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.svc.Delete(r.Context(), scope, chi.URLParam(r, "lb_id")); err != nil {
+	keepGroup := false
+	switch r.URL.Query().Get("delete_security_group") {
+	case "", "true":
+	case "false":
+		keepGroup = true
+	default:
+		writeErr(w, r, apperror.Validation("invalid input data: delete_security_group must be true or false"))
+		return
+	}
+	if err := h.svc.Delete(r.Context(), scope, chi.URLParam(r, "lb_id"), keepGroup); err != nil {
 		writeErr(w, r, err)
 		return
 	}

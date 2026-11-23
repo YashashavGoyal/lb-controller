@@ -10,6 +10,7 @@
    #/lbs/{id}/routes/new              add a route
    #/lbs/{id}/routes/{rid}            route details
    #/lbs/{id}/routes/{rid}/edit       edit a route
+   #/security-groups[/new|/{id}]      security groups (ui/securitygroups.js)
    #/system                           control plane health
 
    API: /api/v1/lbs?project_id=..&region_id=.. and /api/v1/lbs/{id}/routes|revisions|pods|preview.
@@ -94,7 +95,7 @@ const data = {
   listLBs: () => api('/api/v1/lbs' + q()).then(b => b.data || []),
   getLB: id => api(lbAPI(id)).then(b => b.data),
   createLB: body => api('/api/v1/lbs' + q(), { method: 'POST', body: JSON.stringify(body) }).then(b => b.data),
-  deleteLB: id => api(lbAPI(id), { method: 'DELETE' }),
+  deleteLB: (id, deleteGroup = true) => api(lbAPI(id) + (deleteGroup ? '' : '&delete_security_group=false'), { method: 'DELETE' }),
   routes: id => api(lbAPI(id, '/routes')).then(b => b.data || []),
   route: (id, rid) => api(lbAPI(id, '/routes/' + enc(rid))).then(b => b.data),
   saveRoute: (id, rid, body) => api(lbAPI(id, rid ? '/routes/' + enc(rid) : '/routes'), { method: rid ? 'PUT' : 'POST', body: JSON.stringify(body) }).then(b => b.data),
@@ -158,7 +159,7 @@ function lbProgress(lb) {
         : 'Nothing was left running in your project. Delete it and try again.'}</div></div>`;
   }
   if (lb.state === 'PENDING_DELETE') {
-    return `<div class="notice warn"><span class="spinner"></span> <strong>Deleting.</strong> Removing the VM, public IP, port and security group from your project.${lb.error ? `<div class="notice-sub">${esc(lb.error)}</div>` : ''}</div>`;
+    return `<div class="notice warn"><span class="spinner"></span> <strong>Deleting.</strong> Removing the VM, public IP and port from your project.${lb.error ? `<div class="notice-sub">${esc(lb.error)}</div>` : ''}</div>`;
   }
   if (lb.state !== 'PENDING_CREATE') return '';
   const steps = [
@@ -265,7 +266,7 @@ function saveScope(e) {
   storageSet('lb.regionId', scope.regionId);
   renderScopeChip();
   closeScopeDialog();
-  if (location.hash.startsWith('#/lbs/')) location.hash = '#/overview';
+  if (location.hash.startsWith('#/lbs/') || location.hash.startsWith('#/security-groups/')) location.hash = '#/overview';
   else route();
 }
 function hasScope() { return Boolean(scope.projectId && scope.regionId); }
@@ -285,6 +286,9 @@ const pages = [
   [/^#\/lbs\/([^/]+)\/routes\/([^/]+)\/edit$/, (id, rid) => renderRouteForm(id, rid)],
   [/^#\/lbs\/([^/]+)\/routes\/([^/]+)$/, renderRouteDetail],
   [/^#\/lbs\/([^/]+)(?:\/([a-z]+))?$/, renderLBDetail],
+  [/^#\/security-groups$/, (seq) => securityGroupPicker.renderList(seq)],
+  [/^#\/security-groups\/new(?:\?(.*))?$/, (qs, seq) => securityGroupPicker.renderCreate(qs, seq)],
+  [/^#\/security-groups\/([^/?]+)$/, (id, seq) => securityGroupPicker.renderDetail(id, seq)],
   [/^#\/system$/, renderSystem],
 ];
 
@@ -489,6 +493,11 @@ function renderLBCreate(seq) {
           </label>
         </div>
         <div class="form-section">
+          <div class="form-section-title">Security groups</div>
+          <p class="form-section-sub">The firewall in front of the load balancer's VM. Choose groups of your project, create one, or leave it empty to get a new group just for this load balancer.</p>
+          <div id="sg-field" class="sg-field"></div>
+        </div>
+        <div class="form-section">
           <dl class="dl">
             <dt>Project</dt><dd class="mono">${esc(scope.projectId)}</dd>
             <dt>Region</dt><dd class="mono">${esc(scope.regionId)}</dd>
@@ -505,8 +514,12 @@ function renderLBCreate(seq) {
   // form is never sent without a network_id field.
   const submitBtn = document.querySelector('#lb-form button[type=submit]');
   submitBtn.disabled = true;
-  networkPicker.mount(document.getElementById('network-field'), q()) // ui/networks.js
-    .finally(() => { submitBtn.disabled = false; });
+  let sgPicker = null;
+  Promise.allSettled([
+    networkPicker.mount(document.getElementById('network-field'), q()), // ui/networks.js
+    // "+ New security group" in it opens a pop-up; the new group is created, then selected.
+    securityGroupPicker.mount(document.getElementById('sg-field'), q()).then(p => { sgPicker = p; }), // ui/securitygroups.js
+  ]).finally(() => { submitBtn.disabled = false; });
 
   document.getElementById('lb-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -517,16 +530,31 @@ function renderLBCreate(seq) {
     if (!name) { errEl.textContent = 'Give the load balancer a name.'; errEl.hidden = false; return; }
     const networkId = (f.network_id?.value || '').trim();
     if (f.network_id?.required && !networkId) { errEl.textContent = 'Choose the network for the load balancer.'; errEl.hidden = false; return; }
+    const groupIds = sgPicker ? sgPicker.selected() : [];
     const btn = f.querySelector('button[type=submit]');
     btn.disabled = true;
     try {
-      const lb = await data.createLB({ name, network_id: networkId });
+      const body = { name, network_id: networkId };
+      if (groupIds.length) body.security_group_ids = groupIds;
+      const lb = await data.createLB(body);
       toast('good', `Creating load balancer "${lb.name}"`);
+      if (lb.warnings && lb.warnings.length) createWarnings[lb.id] = lb.warnings;
       location.hash = `#/lbs/${enc(lb.id)}`;
     } catch (err) {
       errEl.textContent = err.message; errEl.hidden = false; btn.disabled = false;
     }
   });
+}
+
+// Warnings from POST /lbs (e.g. no security group opens HTTPS), shown on the new load
+// balancer's page for the rest of the session. The server does not store them.
+const createWarnings = {};
+
+function createWarningsNotice(lb) {
+  const w = createWarnings[lb.id];
+  if (!w || !w.length) return '';
+  return `<div class="notice warn"><strong>Check the security groups.</strong>${w.map(m => `<div class="notice-sub">${esc(m)}</div>`).join('')}
+    <div class="notice-sub"><a href="#/lbs/${enc(lb.id)}/security">See this load balancer's security groups</a></div></div>`;
 }
 
 // ===== PAGE: ONE LOAD BALANCER =====
@@ -551,7 +579,7 @@ async function renderLBDetail(id, tab, seq) {
     `<span class="title-row">${esc(lb.name)} ${stateBadge(lb.state)}</span>`,
     `<span class="mono">${esc(lb.id)}</span> · region ${esc(lb.region_id)} · created ${ago(lb.created_at)}${lb.floating_ip ? ` · public <span class="mono">${esc(lb.floating_ip)}</span>` : ''}${lb.private_ip ? ` · private <span class="mono">${esc(lb.private_ip)}</span>` : ''}`,
     lb.state === 'PENDING_DELETE' ? '' : `${lb.state === 'ERROR' ? '' : `<a class="btn btn-primary" href="#/lbs/${enc(id)}/routes/new">${icon.plus}Add route</a>`}
-     <button class="btn btn-danger" onclick="removeLB('${esc(lb.id)}', ${esc(JSON.stringify(lb.name))})">${icon.trash}Delete</button>`);
+     <button class="btn btn-danger" onclick="removeLB('${esc(lb.id)}', ${esc(JSON.stringify(lb.name))}, '${esc(lb.own_security_group_id || '')}')">${icon.trash}Delete</button>`);
 
   const kpis = `<div class="grid grid-kpi">
     ${kpi('Routes', `${b.routes.length}`, `${plural(new Set(b.routes.flatMap(r => r.domains || [])).size, 'domain')}`)}
@@ -572,8 +600,12 @@ async function renderLBDetail(id, tab, seq) {
   else if (tab === 'config') body = '<div class="card"><div class="card-head"><span class="card-title">Compiled Caddy config</span><button class="btn btn-sm" onclick="copyConfig()">' + icon.copy + 'Copy</button></div><pre class="code" id="config-json">Loading…</pre></div>';
   else body = routesTab(lb, b.routes);
 
-  if (!renderInto(seq, head + lbProgress(lb) + kpis + tabsHtml + body)) return;
-  refreshWhile(isPending(lb.state) && tab !== 'config', seq);
+  if (!renderInto(seq, head + lbProgress(lb) + createWarningsNotice(lb) + kpis + tabsHtml + body)) return;
+  refreshWhile(isPending(lb.state) && tab !== 'config' && tab !== 'security', seq);
+  if (tab === 'security') {
+    const el = document.getElementById('lb-sg');
+    if (el) securityGroupPicker.mountLBGroups(el, q(), lb); // ui/securitygroups.js
+  }
   if (tab === 'config') {
     data.preview(id)
       .then(cfg => { const el = document.getElementById('config-json'); if (el) el.textContent = JSON.stringify(cfg, null, 2); })
@@ -617,7 +649,15 @@ function backendsTab(lb, routes) {
 }
 
 function securityTab(lb, routes) {
-  if (!routes.length) return `<div class="card">${empty(icon.shield, 'Nothing to protect yet', 'Each route has its own WAF settings. Add a route first.')}</div>`;
+  const groups = `<div class="card" style="margin-bottom:16px">
+      <div class="card-head"><span class="card-title">Security groups</span></div>
+      <div id="lb-sg"><div class="faint">Loading security groups…</div></div>
+    </div>`;
+  return groups + wafSection(lb, routes);
+}
+
+function wafSection(lb, routes) {
+  if (!routes.length) return `<div class="card">${empty(icon.shield, 'No WAF settings yet', 'Each route has its own WAF settings. Add a route first.')}</div>`;
   const wc = wafCounts(routes);
   const rows = routes.map(r => {
     const rules = (r.waf?.custom_directives || '').split('\n').filter(l => l.trim()).length;
@@ -676,13 +716,47 @@ async function setWafMode(lbId, rid, mode) {
   }
 }
 
-async function removeLB(id, name) {
-  if (!confirm(`Delete load balancer "${name}" and all its routes? This cannot be undone.`)) return;
-  try {
-    await data.deleteLB(id);
-    toast('good', `Deleting load balancer "${name}"`);
-    location.hash = '#/lbs';
-  } catch (e) { toast('bad', 'Delete failed: ' + e.message); }
+// removeLB asks before deleting a load balancer. If it has its own security group (made because
+// none was chosen), a ticked-by-default box deletes that group too; other groups always stay.
+async function removeLB(id, name, ownGroupId) {
+  // Says up front if the own group stays because another server uses it (rule 9: no silent outcomes).
+  const own = ownGroupId ? await securityGroupPicker.ownGroupForDelete(q(), id, ownGroupId) : null;
+  if (own && own.others.length) {
+    // A load balancer's port is named after its ID: show its name instead.
+    const names = new Map((await data.listLBs().catch(() => [])).map(lb => [lb.id, `load balancer ${lb.name}`]));
+    own.others = own.others.map(p => ({ ...p, name: names.get(p.name) || p.name }));
+  }
+  const groupName = own ? own.name : ownGroupId;
+  const inUse = own && own.others.length > 0;
+  const dlg = document.createElement('dialog');
+  dlg.className = 'dialog';
+  dlg.innerHTML = `<form method="dialog" class="dialog-body">
+      <h2 class="dialog-title">Delete load balancer</h2>
+      <p>Delete <strong>${esc(name)}</strong> and all its routes? Its VM and public IP are removed. This cannot be undone.</p>
+      ${ownGroupId ? `<label class="checkbox" style="align-items:flex-start"><input type="checkbox" name="delete_group" ${inUse ? 'disabled' : 'checked'} />
+          <span>Also delete security group <strong>${esc(groupName)}</strong>, made for this load balancer</span></label>
+        <p class="field-hint ${inUse ? 'warn-text' : ''}" style="margin-top:-8px">${inUse
+          ? `It is kept: ${own.others.length === 1 ? 'something else uses' : `${own.others.length} other servers use`} it (${own.others.map(p => esc(p.name || p.id)).join(', ')}).`
+          : 'Other security groups on it are kept.'}</p>` : ''}
+      <div class="dialog-actions">
+        <button class="btn" value="cancel">Cancel</button>
+        <button class="btn btn-danger" value="delete">${icon.trash}Delete</button>
+      </div>
+    </form>`;
+  document.body.appendChild(dlg);
+  dlg.addEventListener('close', async () => {
+    const confirmed = dlg.returnValue === 'delete';
+    const deleteGroup = !ownGroupId || (!inUse && dlg.querySelector('[name=delete_group]').checked);
+    dlg.remove();
+    if (!confirmed) return;
+    try {
+      await data.deleteLB(id, deleteGroup);
+      toast('good', `Deleting load balancer "${name}"`);
+      location.hash = '#/lbs';
+    } catch (e) { toast('bad', 'Delete failed: ' + e.message); }
+  });
+  dlg.showModal();
+  dlg.querySelector('button[value=cancel]').focus();
 }
 
 function copyConfig() {
