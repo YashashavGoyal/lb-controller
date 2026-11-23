@@ -29,6 +29,11 @@ const (
 	// ConfigPath is where pods fetch their config, under CONTROLLER_URL. The dataplane module
 	// serves it; its tests request this constant, so the two cannot drift apart.
 	ConfigPath = "/api/v1/dataplane/config"
+
+	// ConfigFetchTimeout bounds one config fetch by a pod. It is fixed, not the poll interval:
+	// with a short interval (500ms) a fetch that took a little longer would always time out,
+	// and the pods would never load a new config. lb-node's bootstrap config uses the same value.
+	ConfigFetchTimeout = 10 * time.Second
 )
 
 // DataPlaneSettings tells pods where and how often to fetch their config.
@@ -138,7 +143,7 @@ func (c *Compiler) loadConfig(lbID string, revision int64) *AdminLoadConfig {
 				LBIDHeader:      {lbID},
 				RevisionHeader:  {strconv.FormatInt(revision, 10)},
 			},
-			Timeout: c.dataPlane.PollInterval.String(),
+			Timeout: ConfigFetchTimeout.String(),
 		},
 		LoadDelay: c.dataPlane.PollInterval.String(),
 	}

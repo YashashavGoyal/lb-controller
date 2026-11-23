@@ -15,6 +15,26 @@ var testSettings = caddy.DataPlaneSettings{
 	PollInterval: 5 * time.Second,
 }
 
+// A short poll interval must not shorten the fetch timeout: a fetch slower than the
+// interval would always time out and the pods would never load a new config.
+func TestCompiler_FetchTimeoutIndependentOfPollInterval(t *testing.T) {
+	for _, poll := range []time.Duration{500 * time.Millisecond, 5 * time.Second, time.Minute} {
+		compiler := caddy.NewCompiler(caddy.DataPlaneSettings{ConfigURL: testSettings.ConfigURL, PollInterval: poll})
+		jsonData, err := compiler.CompileJSON("lb-test", nil, 1)
+		if err != nil {
+			t.Fatalf("poll %s: compilation failed: %v", poll, err)
+		}
+		var parsed caddy.CaddyConfig
+		if err := json.Unmarshal(jsonData, &parsed); err != nil {
+			t.Fatalf("poll %s: failed to parse compiled JSON: %v", poll, err)
+		}
+		load := parsed.Admin.Config
+		if load == nil || load.LoadDelay != poll.String() || load.Load.Timeout != "10s" {
+			t.Fatalf("poll %s: expected load_delay %s and timeout 10s, got %+v", poll, poll, load)
+		}
+	}
+}
+
 func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 	compiler := caddy.NewCompiler(testSettings)
 
