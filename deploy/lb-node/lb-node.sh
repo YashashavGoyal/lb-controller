@@ -263,8 +263,9 @@ install_k3s() {
   chmod 600 "$K3S_CONFIG"
   if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
     local home; home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
-    install -d -m 0700 -o "$SUDO_USER" -g "$SUDO_USER" "${home}/.kube"
-    install -m 0600 -o "$SUDO_USER" -g "$SUDO_USER" "$K3S_CONFIG" "${home}/.kube/config"
+    local group; group="$(id -gn "$SUDO_USER")"   # the user's real group: it need not share the user's name
+    install -d -m 0700 -o "$SUDO_USER" -g "$group" "${home}/.kube"
+    install -m 0600 -o "$SUDO_USER" -g "$group" "$K3S_CONFIG" "${home}/.kube/config"
     log_success "kubectl set up for ${SUDO_USER} (~/.kube/config)."
   fi
   log_success "K3s installed (Traefik disabled)."
@@ -629,15 +630,43 @@ reset_pod() {
   fi
 }
 
+# True if pod $1 is Ready right now.
+pod_ready() {
+  [[ "$(kctl get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" == "True" ]]
+}
+
+# Number of caddy-waf pods that are Ready right now.
+ready_pod_count() {
+  local pod n=0
+  for pod in $(pod_names); do
+    if pod_ready "$pod"; then n=$((n + 1)); fi
+  done
+  echo "$n"
+}
+
 # Resets pods one at a time and stops at the first one that does not come back Ready:
 # that usually means the controller serves a bad config, and resetting the next pod
 # would take down the last one still serving. Returns 1 if a pod failed.
-# With --force as $1, resets every pod and only reports the failures at the end.
+# Pods that are not Ready go first (they serve nothing), and a Ready pod is never reset
+# while it is the last Ready one: a retry after a failed reset (lb-node.service restarts
+# configure) would otherwise reset the pod that is still serving.
+# With --force as $1, resets every pod in the given order and only reports the failures.
 reset_pods() {
   local force=""
   [[ "${1:-}" == "--force" ]] && { force=1; shift; }
-  local pods=("$@") failed=() i
+  local pods=() failed=() i pod
+  if [[ -n "$force" ]]; then
+    pods=("$@")
+  else
+    for pod in "$@"; do if ! pod_ready "$pod"; then pods+=("$pod"); fi; done   # not Ready first
+    for pod in "$@"; do if pod_ready "$pod"; then pods+=("$pod"); fi; done
+  fi
   for ((i = 0; i < ${#pods[@]}; i++)); do
+    if [[ -z "$force" ]] && pod_ready "${pods[i]}" && [[ "$(ready_pod_count)" -le 1 ]]; then
+      log_warn "${pods[i]} is the last Ready pod: not resetting it, so the LB keeps serving."
+      log_warn "Fix the controller (logs, token, config), then run 'lb-node reset-config' (or --force)."
+      return 1
+    fi
     reset_pod "${pods[i]}" && continue
     failed+=("${pods[i]}")
     if [[ -z "$force" ]]; then
@@ -732,9 +761,10 @@ cmd_configure() {
   fi
 
   if ! repair_stale_pods "$config_url"; then
-    # A reset pod did not come back. Exit non-zero so lb-node.service shows as failed.
+    # A reset pod did not come back, or the last Ready pod was kept on its old config.
+    # Exit non-zero so lb-node.service shows as failed.
     cmd_status
-    die "Configure did not finish: a pod reset to ${config_url} did not become Ready (see above)."
+    die "Configure did not finish: not every pod serves a config from ${config_url} yet (see above)."
   fi
   cmd_status
   warn_if_boot_copy_differs
