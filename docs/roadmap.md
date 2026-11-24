@@ -42,7 +42,7 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
 | 16 | Golden VM image (Rocky 10, K3s, Caddy + Coraza, Vector) | ❌ | Replaces `setup.sh` |
-| 17 | Create and delete LBs from the console | 🟡 | In the user's project: security group, port on a network routed to the public network, VM booted from a volume (lb-node image or volume snapshot), floating IP; background worker with leases. Tested on the real cloud (create, traffic, WAF, delete during boot, cleanup). Still to do: `lb-system` group, cloud-init ticket (#11), an lb-node Glance image other projects can boot (a volume snapshot only works in its own project) |
+| 17 | Create and delete LBs from the console | 🟡 | In the user's project: port (with the user's chosen security groups, or a new group of its own) on a network routed to the public network, VM booted from a volume (lb-node image or volume snapshot), floating IP; background worker with leases. Tested on the real cloud (create, traffic, WAF, delete during boot, cleanup). Still to do: `lb-system` group, cloud-init ticket (#11), an lb-node Glance image other projects can boot (a volume snapshot only works in its own project) |
 | 18 | Automatic recovery: reboot, else replace the VM and move the floating IP | ❌ | Needs #15 |
 | 19 | Shared certificate storage in the database | ❌ | Both pods and replacement VMs use the same certificates |
 | 20 | Production database | ❌ | Neon is for testing only |
@@ -62,7 +62,7 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 | 29 | Connection draining | ❌ | Also used when pods restart or a VM is replaced |
 | 30 | Client IP headers (X-Forwarded-For, X-Real-IP) | 🟡 | X-Forwarded-For is sent; X-Real-IP is not |
 | 31 | Compression (gzip, zstd) | ❌ | |
-| 32 | HTTP/2, HTTP/3, WebSocket and gRPC | 🟡 | HTTP/2 and WebSocket work; HTTP/3 needs UDP 443 in `lb-user`; gRPC needs a backend setting |
+| 32 | HTTP/2, HTTP/3, WebSocket and gRPC | 🟡 | HTTP/2 and WebSocket work; HTTP/3 needs UDP 443 in the LB's security group (the LB's own group has it); gRPC needs a backend setting |
 
 ### Step 3: TLS and certificates
 
@@ -114,7 +114,7 @@ Found in code review on Nov 12, 2026. Parked so the features come first; each ha
 | # | Feature | Status |
 | --- | --- | --- |
 | 48 | Roll back to an earlier config | ❌ |
-| 49 | Edit the LB's firewall rules | ❌ |
+| 49 | Edit the LB's firewall rules | ✅ | Groups chosen at create, or a new group of the LB's own; rules added and deleted on the console's Security groups page, groups attached and detached on the LB's Security tab (and through the API); the own group is deleted with the LB unless kept |
 | 50 | Canary and blue-green deployments | ❌ |
 | 51 | Failover to a backup target group | ❌ |
 | 52 | Rate limiting | ❌ |

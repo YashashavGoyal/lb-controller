@@ -17,6 +17,7 @@ import (
 	"github.com/lb/control-plane/src/modules/lbs"
 	"github.com/lb/control-plane/src/modules/networks"
 	"github.com/lb/control-plane/src/modules/routes"
+	"github.com/lb/control-plane/src/modules/securitygroups"
 )
 
 // Deps are the handlers and settings the router wires together.
@@ -25,12 +26,13 @@ type Deps struct {
 	Config         *config.Config
 	RequestCounter *middleware.RequestCounter // nil disables request counting
 
-	HealthHandler    *health.Handler
-	DocsHandler      *docs.Handler
-	LBsHandler       *lbs.Handler // nil also leaves the per-LB route and pod endpoints unregistered
-	NetworksHandler  *networks.Handler
-	RoutesHandler    *routes.Handler
-	DataPlaneHandler *dataplane.Handler
+	HealthHandler         *health.Handler
+	DocsHandler           *docs.Handler
+	LBsHandler            *lbs.Handler // nil also leaves the per-LB route and pod endpoints unregistered
+	NetworksHandler       *networks.Handler
+	SecurityGroupsHandler *securitygroups.Handler
+	RoutesHandler         *routes.Handler
+	DataPlaneHandler      *dataplane.Handler
 
 	UI fs.FS // dashboard files; nil disables the dashboard
 }
@@ -59,6 +61,8 @@ func New(d Deps) http.Handler {
 		})
 		// Networks a new load balancer can use: a lookup for the console, not part of the LB API.
 		networks.MountRoutes(r, d.NetworksHandler)
+		// The project's security groups, to choose from (or create one) for a new load balancer.
+		securitygroups.MountRoutes(r, d.SecurityGroupsHandler)
 		// Pods fetch their config here with the data-plane token.
 		dataplane.MountRoutes(r, dataPlane)
 	})
@@ -76,6 +80,7 @@ func mountUI(r chi.Router, ui fs.FS) {
 	r.Get("/", fileServer.ServeHTTP)
 	r.Get("/app.js", fileServer.ServeHTTP)
 	r.Get("/networks.js", fileServer.ServeHTTP)
+	r.Get("/securitygroups.js", fileServer.ServeHTTP)
 	r.Get("/style.css", fileServer.ServeHTTP)
 	r.Get("/ui", http.RedirectHandler("/ui/", http.StatusMovedPermanently).ServeHTTP)
 	r.Handle("/ui/*", http.StripPrefix("/ui", fileServer))

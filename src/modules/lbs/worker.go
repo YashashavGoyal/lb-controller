@@ -22,6 +22,7 @@ type JobStore interface {
 	SaveResources(ctx context.Context, id, owner string, res cloud.Resources) (string, error)
 	Finish(ctx context.Context, id, owner, from, to, msg string) error
 	RetryLater(ctx context.Context, id, owner, msg string, after time.Duration) error
+	ForgetSecurityGroup(ctx context.Context, id, owner, groupID string) error
 	Remove(ctx context.Context, id, owner string) error
 }
 
@@ -218,8 +219,17 @@ func (j *job) keepLease(ctx context.Context, cancel context.CancelFunc) {
 	}
 }
 
+// spec is what the cloud provider needs to know about lb. While creating, its groups are the
+// port's (none chosen: Create makes the default group; once made, it is one of them). While
+// deleting, they are the groups the tenant chose to delete.
 func (w *Worker) spec(lb *LoadBalancer) cloud.LBSpec {
-	return cloud.LBSpec{LBID: lb.ID, ProjectID: lb.ProjectID, RegionID: lb.RegionID, NetworkID: lb.NetworkID}
+	spec := cloud.LBSpec{LBID: lb.ID, Name: lb.Name, ProjectID: lb.ProjectID, RegionID: lb.RegionID, NetworkID: lb.NetworkID}
+	if lb.State == StatePendingDelete {
+		spec.DeleteSecurityGroupIDs = lb.SecurityGroupIDs
+	} else {
+		spec.SecurityGroupIDs, spec.OwnGroup = lb.SecurityGroupIDs, len(lb.SecurityGroupIDs) == 0
+	}
+	return spec
 }
 
 // errDeleteRequested stops a create when the tenant deleted the load balancer meanwhile.
@@ -294,10 +304,20 @@ func (w *Worker) create(ctx, parent context.Context, j *job) {
 	// The create failed: remove what was made, keep the error for the tenant.
 	msg := failureMessage(err, w.cfg.CreateTimeout)
 	log.WithError(err).Error("Could not create load balancer VM")
+	// The default group this create made goes too: nothing ever used it.
+	made := res.SecurityGroupID
+	if made != "" {
+		spec.DeleteSecurityGroupIDs = []string{made}
+	}
 	if delErr := w.provider.Delete(ctx, spec, res); delErr != nil {
 		log.WithError(delErr).Error("Could not clean up after failed create; deleting the load balancer retries it")
 	} else {
 		res = cloud.Resources{}
+		if made != "" {
+			if err := w.store.ForgetSecurityGroup(ctx, lb.ID, w.owner, made); err != nil {
+				log.WithError(err).Error("Could not forget the deleted security group")
+			}
+		}
 	}
 	if _, err := w.store.SaveResources(ctx, lb.ID, w.owner, res); err != nil {
 		log.WithError(err).Error("Could not save resources after failed create")

@@ -30,6 +30,10 @@ func MountRoutes(r chi.Router, d RouteDeps) {
 			r.Use(h.RequireLB)
 			r.Get("/", h.Get)
 			r.Delete("/", h.Delete)
+			r.Get("/security-groups", h.GetSecurityGroups)
+			r.Put("/security-groups", h.SetSecurityGroups)
+			r.Post("/security-groups/{sg_id}", h.AttachSecurityGroup)
+			r.Delete("/security-groups/{sg_id}", h.DetachSecurityGroup)
 			for _, mount := range d.PerLB {
 				mount(r)
 			}

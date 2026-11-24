@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -395,6 +397,244 @@ func (p *Provider) routedToPublic(ctx context.Context, c *clientSet, projectID s
 	return false, nil
 }
 
+// --- Security groups ---
+
+func toSecurityGroup(g groups.SecGroup) cloud.SecurityGroup {
+	out := cloud.SecurityGroup{ID: g.ID, Name: g.Name, Description: g.Description, Rules: []cloud.SecurityGroupRule{}}
+	for _, r := range g.Rules {
+		out.Rules = append(out.Rules, toRule(r))
+	}
+	return out
+}
+
+func (p *Provider) SecurityGroups(ctx context.Context, projectID, regionID string) ([]cloud.SecurityGroup, error) {
+	c, err := p.clientsFor(ctx, projectID, regionID)
+	if err != nil {
+		return nil, err
+	}
+	// Filtered by Neutron itself: with an admin account an unfiltered list would hold every
+	// project's groups.
+	page, err := groups.List(c.network, groups.ListOpts{ProjectID: projectID}).AllPages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	list, err := groups.ExtractGroups(page)
+	if err != nil {
+		return nil, err
+	}
+	out := []cloud.SecurityGroup{}
+	for _, g := range list {
+		if g.ProjectID == projectID || g.TenantID == projectID {
+			out = append(out, toSecurityGroup(g))
+		}
+	}
+	return out, nil
+}
+
+func (p *Provider) SecurityGroup(ctx context.Context, projectID, regionID, id string) (*cloud.SecurityGroup, error) {
+	c, err := p.clientsFor(ctx, projectID, regionID)
+	if err != nil {
+		return nil, err
+	}
+	return p.securityGroup(ctx, c, projectID, id)
+}
+
+// securityGroup returns group id if it is in projectID, else nil.
+func (p *Provider) securityGroup(ctx context.Context, c *clientSet, projectID, id string) (*cloud.SecurityGroup, error) {
+	g, err := groups.Get(ctx, c.network, id).Extract()
+	if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if g.ProjectID != projectID && g.TenantID != projectID {
+		return nil, nil
+	}
+	out := toSecurityGroup(*g)
+	return &out, nil
+}
+
+func (p *Provider) CreateSecurityGroup(ctx context.Context, projectID, regionID string, spec cloud.SecurityGroupSpec) (*cloud.SecurityGroup, error) {
+	c, err := p.clientsFor(ctx, projectID, regionID)
+	if err != nil {
+		return nil, err
+	}
+	return p.createGroup(ctx, c, projectID, spec)
+}
+
+func toRule(r rules.SecGroupRule) cloud.SecurityGroupRule {
+	return cloud.SecurityGroupRule{
+		ID: r.ID, Direction: r.Direction, EtherType: r.EtherType, Protocol: r.Protocol,
+		PortMin: r.PortRangeMin, PortMax: r.PortRangeMax,
+		RemoteIPPrefix: r.RemoteIPPrefix, RemoteGroupID: r.RemoteGroupID,
+	}
+}
+
+func createRule(ctx context.Context, c *clientSet, groupID string, r cloud.SecurityGroupRule) (*rules.SecGroupRule, error) {
+	return rules.Create(ctx, c.network, rules.CreateOpts{
+		Direction: rules.RuleDirection(r.Direction), EtherType: rules.RuleEtherType(r.EtherType), SecGroupID: groupID,
+		Protocol: rules.RuleProtocol(r.Protocol), PortRangeMin: r.PortMin, PortRangeMax: r.PortMax,
+		RemoteIPPrefix: r.RemoteIPPrefix, RemoteGroupID: r.RemoteGroupID,
+	}).Extract()
+}
+
+// mustOwn returns a UserError unless groupID is one of projectID's groups.
+func (p *Provider) mustOwn(ctx context.Context, c *clientSet, projectID, groupID string) error {
+	g, err := p.securityGroup(ctx, c, projectID, groupID)
+	if err != nil {
+		return err
+	}
+	if g == nil {
+		return &cloud.UserError{Msg: "security group " + groupID + " not found in the project"}
+	}
+	return nil
+}
+
+func (p *Provider) AddSecurityGroupRules(ctx context.Context, projectID, regionID, groupID string, add []cloud.SecurityGroupRule) (added, existing []cloud.SecurityGroupRule, err error) {
+	c, err := p.clientsFor(ctx, projectID, regionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	g, err := p.securityGroup(ctx, c, projectID, groupID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if g == nil {
+		return nil, nil, &cloud.UserError{Msg: "security group " + groupID + " not found in the project"}
+	}
+	// Idempotent: rules the group already has are reported, not made again.
+	var todo []cloud.SecurityGroupRule
+	for _, r := range add {
+		if i := slices.IndexFunc(g.Rules, func(have cloud.SecurityGroupRule) bool { return cloud.SameRule(have, r) }); i >= 0 {
+			existing = append(existing, g.Rules[i])
+		} else {
+			todo = append(todo, r)
+		}
+	}
+	for _, r := range todo {
+		got, err := createRule(ctx, c, groupID, r)
+		if gophercloud.ResponseCodeIs(err, http.StatusConflict) {
+			existing = append(existing, r) // made by someone else meanwhile: there now, as asked
+			continue
+		}
+		if err != nil {
+			// All or nothing: remove the rules this call already added.
+			for _, m := range added {
+				_ = rules.Delete(context.WithoutCancel(ctx), c.network, m.ID).ExtractErr()
+			}
+			return nil, nil, userFacing(err)
+		}
+		added = append(added, toRule(*got))
+	}
+	return added, existing, nil
+}
+
+func (p *Provider) SecurityGroupPorts(ctx context.Context, projectID, regionID, groupID string) ([]cloud.PortRef, error) {
+	c, err := p.clientsFor(ctx, projectID, regionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.mustOwn(ctx, c, projectID, groupID); err != nil {
+		return nil, err
+	}
+	page, err := ports.List(c.network, ports.ListOpts{ProjectID: projectID, SecurityGroups: []string{groupID}}).AllPages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	list, err := ports.ExtractPorts(page)
+	if err != nil {
+		return nil, err
+	}
+	out := []cloud.PortRef{}
+	for _, port := range list {
+		// Checked here too: a Neutron without the security_groups filter returns every port.
+		if slices.Contains(port.SecurityGroups, groupID) {
+			out = append(out, cloud.PortRef{ID: port.ID, Name: port.Name, DeviceID: port.DeviceID, DeviceOwner: port.DeviceOwner})
+		}
+	}
+	return out, nil
+}
+
+func (p *Provider) PortSecurityGroups(ctx context.Context, projectID, regionID, portID string) ([]string, error) {
+	c, err := p.clientsFor(ctx, projectID, regionID)
+	if err != nil {
+		return nil, err
+	}
+	port, err := ports.Get(ctx, c.network, portID).Extract()
+	if err != nil {
+		return nil, fmt.Errorf("port %s: %w", portID, err)
+	}
+	if port.ProjectID != projectID && port.TenantID != projectID {
+		return nil, fmt.Errorf("port %s is not in project %s", portID, projectID)
+	}
+	return append([]string{}, port.SecurityGroups...), nil
+}
+
+func (p *Provider) DeleteSecurityGroupRule(ctx context.Context, projectID, regionID, groupID, ruleID string) error {
+	c, err := p.clientsFor(ctx, projectID, regionID)
+	if err != nil {
+		return err
+	}
+	if err := p.mustOwn(ctx, c, projectID, groupID); err != nil {
+		return err
+	}
+	r, err := rules.Get(ctx, c.network, ruleID).Extract()
+	if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+		return nil // already gone: deleted, as asked
+	}
+	if err != nil {
+		return err
+	}
+	if r.SecGroupID != groupID {
+		return &cloud.UserError{Msg: "rule " + ruleID + " is not in security group " + groupID}
+	}
+	return userFacing(ignoreNotFound(rules.Delete(ctx, c.network, ruleID).ExtractErr()))
+}
+
+func (p *Provider) SetPortSecurityGroups(ctx context.Context, projectID, regionID, portID string, groupIDs []string) error {
+	c, err := p.clientsFor(ctx, projectID, regionID)
+	if err != nil {
+		return err
+	}
+	// Checked here, like the network: with an admin account Neutron would accept another
+	// project's group on the port.
+	for _, id := range groupIDs {
+		if err := p.mustOwn(ctx, c, projectID, id); err != nil {
+			return err
+		}
+	}
+	ids := append([]string{}, groupIDs...)
+	_, err = ports.Update(ctx, c.network, portID, ports.UpdateOpts{SecurityGroups: &ids}).Extract()
+	return userFacing(err)
+}
+
+// createGroup makes a group with spec's rules; a refused rule removes the group again.
+func (p *Provider) createGroup(ctx context.Context, c *clientSet, projectID string, spec cloud.SecurityGroupSpec) (*cloud.SecurityGroup, error) {
+	g, err := groups.Create(ctx, c.network, groups.CreateOpts{Name: spec.Name, Description: spec.Description}).Extract()
+	if err != nil {
+		return nil, userFacing(err)
+	}
+	for _, r := range spec.Rules {
+		_, err := createRule(ctx, c, g.ID, r)
+		if err != nil && !gophercloud.ResponseCodeIs(err, http.StatusConflict) { // 409: same rule twice
+			// A group with only some of its rules would be a surprise: remove it.
+			if delErr := ignoreNotFound(groups.Delete(context.WithoutCancel(ctx), c.network, g.ID).ExtractErr()); delErr != nil {
+				logrus.WithError(delErr).WithField("security_group_id", g.ID).Warn("Could not remove half-made security group")
+			}
+			return nil, userFacing(err)
+		}
+	}
+	// Read back, so the result also shows the egress rules Neutron adds to every new group.
+	out, err := p.securityGroup(ctx, c, projectID, g.ID)
+	if err != nil || out == nil {
+		fallback := toSecurityGroup(*g)
+		fallback.Rules = append(fallback.Rules, spec.Rules...)
+		return &fallback, nil
+	}
+	return out, nil
+}
+
 // --- Create ---
 
 func (p *Provider) Create(ctx context.Context, spec cloud.LBSpec, res cloud.Resources, save cloud.SaveFunc) (cloud.Resources, error) {
@@ -405,9 +645,9 @@ func (p *Provider) Create(ctx context.Context, spec cloud.LBSpec, res cloud.Reso
 	name := spec.LBID
 	log := logrus.WithFields(logrus.Fields{"lb_id": spec.LBID, "project_id": spec.ProjectID})
 
-	// 1. Security group: HTTP, HTTPS and HTTP/3 from anywhere.
-	if res.SecurityGroupID == "" {
-		if res.SecurityGroupID, err = p.ensureSecGroup(ctx, c, name); err != nil {
+	// 1. The load balancer's own security group, when it wants one (no group was chosen).
+	if res.SecurityGroupID == "" && spec.OwnGroup {
+		if res.SecurityGroupID, err = p.ensureOwnGroup(ctx, c, spec); err != nil {
 			return res, fmt.Errorf("security group: %w", err)
 		}
 		if err := save(ctx, res); err != nil {
@@ -416,9 +656,9 @@ func (p *Provider) Create(ctx context.Context, spec cloud.LBSpec, res cloud.Reso
 		log.WithField("security_group_id", res.SecurityGroupID).Info("Security group ready")
 	}
 
-	// 2. Port on the tenant's network.
+	// 2. Port on the tenant's network, with the chosen groups and the own one.
 	if res.PortID == "" {
-		port, err := p.ensurePort(ctx, c, spec.ProjectID, name, spec.NetworkID, res.SecurityGroupID)
+		port, err := p.ensurePort(ctx, c, spec.ProjectID, name, spec.NetworkID, portGroups(spec, res))
 		if err != nil {
 			return res, fmt.Errorf("port: %w", err)
 		}
@@ -463,67 +703,91 @@ func (p *Provider) Create(ctx context.Context, spec cloud.LBSpec, res cloud.Reso
 	return res, nil
 }
 
-func (p *Provider) ensureSecGroup(ctx context.Context, c *clientSet, name string) (string, error) {
-	id, err := p.findSecGroup(ctx, c, name)
-	if err != nil {
-		return "", err
+// portGroups are the groups a load balancer's port gets: the chosen ones and its own.
+func portGroups(spec cloud.LBSpec, res cloud.Resources) []string {
+	out := append([]string{}, spec.SecurityGroupIDs...)
+	if res.SecurityGroupID != "" && !slices.Contains(out, res.SecurityGroupID) {
+		out = append(out, res.SecurityGroupID)
 	}
-	if id == "" {
-		g, err := groups.Create(ctx, c.network, groups.CreateOpts{
-			Name:        name,
-			Description: "Load balancer " + name + " (managed by lb-controller)",
-		}).Extract()
-		if err != nil {
-			return "", userFacing(err)
-		}
-		id = g.ID
-	}
-	type rule struct {
-		proto rules.RuleProtocol
-		port  int
-	}
-	want := []rule{{rules.ProtocolTCP, 80}, {rules.ProtocolTCP, 443}, {rules.ProtocolUDP, 443}}
-	if p.cfg.KeyName != "" {
-		want = append(want, rule{rules.ProtocolTCP, 22})
-	}
-	for _, eth := range []rules.RuleEtherType{rules.EtherType4, rules.EtherType6} {
-		for _, r := range want {
-			_, err := rules.Create(ctx, c.network, rules.CreateOpts{
-				Direction: rules.DirIngress, EtherType: eth, SecGroupID: id,
-				Protocol: r.proto, PortRangeMin: r.port, PortRangeMax: r.port,
-			}).Extract()
-			if err != nil && !gophercloud.ResponseCodeIs(err, http.StatusConflict) { // 409: rule exists
-				return id, userFacing(err)
-			}
-		}
-	}
-	return id, nil
+	return out
 }
 
-func (p *Provider) findSecGroup(ctx context.Context, c *clientSet, name string) (string, error) {
-	page, err := groups.List(c.network, groups.ListOpts{Name: name}).AllPages(ctx)
+// ownGroupName is a readable group name for the load balancer: lb-<its name>.
+func ownGroupName(spec cloud.LBSpec) string {
+	n := strings.Map(func(r rune) rune {
+		if r == ' ' {
+			return '-'
+		}
+		return r
+	}, spec.Name)
+	if n == "" {
+		return spec.LBID
+	}
+	return "lb-" + n
+}
+
+// ownGroupDescription names the load balancer by ID. It is how a create resumed after a crash
+// (group made, ID not yet saved) finds the group again instead of making a second one.
+func ownGroupDescription(spec cloud.LBSpec) string {
+	return "Security group of load balancer " + spec.LBID + ", made by lb-controller. Edit its rules freely."
+}
+
+// findOwnGroup returns the ID of the load balancer's own group, found by its description
+// (which names the load balancer ID), or "" if there is none.
+func (p *Provider) findOwnGroup(ctx context.Context, c *clientSet, spec cloud.LBSpec) (string, error) {
+	desc := ownGroupDescription(spec)
+	page, err := groups.List(c.network, groups.ListOpts{ProjectID: spec.ProjectID, Description: desc}).AllPages(ctx)
 	if err != nil {
 		return "", err
 	}
 	list, err := groups.ExtractGroups(page)
-	if err != nil || len(list) == 0 {
+	if err != nil {
 		return "", err
 	}
-	return list[0].ID, nil
+	for _, g := range list {
+		if g.Description == desc {
+			return g.ID, nil
+		}
+	}
+	return "", nil
 }
 
-func (p *Provider) ensurePort(ctx context.Context, c *clientSet, projectID, name, networkID, secGroupID string) (*ports.Port, error) {
+// ensureOwnGroup returns the load balancer's own group, made if it does not exist yet. A
+// create resumed after a crash finds the group it made before instead of making another.
+func (p *Provider) ensureOwnGroup(ctx context.Context, c *clientSet, spec cloud.LBSpec) (string, error) {
+	if id, err := p.findOwnGroup(ctx, c, spec); err != nil || id != "" {
+		return id, err
+	}
+	g, err := p.createGroup(ctx, c, spec.ProjectID, cloud.SecurityGroupSpec{Name: ownGroupName(spec), Description: ownGroupDescription(spec), Rules: cloud.LBGroupRules})
+	if err != nil {
+		return "", err
+	}
+	return g.ID, nil
+}
+
+func (p *Provider) ensurePort(ctx context.Context, c *clientSet, projectID, name, networkID string, secGroupIDs []string) (*ports.Port, error) {
 	if port, err := p.findPort(ctx, c, name); err != nil || port != nil {
 		return port, err
 	}
 	if err := p.checkNetwork(ctx, c, projectID, networkID); err != nil {
 		return nil, err
 	}
+	// Checked again here, like the network: with an admin account Neutron would accept
+	// another project's group on the port.
+	for _, id := range secGroupIDs {
+		g, err := p.securityGroup(ctx, c, projectID, id)
+		if err != nil {
+			return nil, err
+		}
+		if g == nil {
+			return nil, &cloud.UserError{Msg: "security group " + id + " not found in the project"}
+		}
+	}
 	port, err := ports.Create(ctx, c.network, ports.CreateOpts{
 		NetworkID:      networkID,
 		Name:           name,
 		Description:    "Load balancer " + name + " (managed by lb-controller)",
-		SecurityGroups: &[]string{secGroupID},
+		SecurityGroups: &secGroupIDs,
 	}).Extract()
 	if err != nil {
 		if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
@@ -748,8 +1012,9 @@ func (p *Provider) externalNetwork(ctx context.Context, c *clientSet) (string, e
 
 // --- Delete ---
 
-// Delete removes the floating IP, server, port and security group, in that order. Objects not
-// recorded in res (a crash before they were saved) are found by name.
+// Delete removes the floating IP, server and port, in that order, then the security groups in
+// spec.DeleteSecurityGroupIDs, all at once. A group can only go once no port uses it, so they
+// come last. Objects not recorded in res (a crash before they were saved) are found by name.
 func (p *Provider) Delete(ctx context.Context, spec cloud.LBSpec, res cloud.Resources) error {
 	c, err := p.clientsFor(ctx, spec.ProjectID, spec.RegionID)
 	if err != nil {
@@ -805,27 +1070,40 @@ func (p *Provider) Delete(ctx context.Context, spec cloud.LBSpec, res cloud.Reso
 		}
 	}
 
-	// Security group. Neutron may still see it in use for a moment after the port is gone.
-	if res.SecurityGroupID == "" {
-		if res.SecurityGroupID, err = p.findSecGroup(ctx, c, name); err != nil {
+	// The groups the tenant ticked, in parallel.
+	errs := make([]error, len(spec.DeleteSecurityGroupIDs))
+	var wg sync.WaitGroup
+	for i, id := range spec.DeleteSecurityGroupIDs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = p.deleteGroup(ctx, c, spec.LBID, id)
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// deleteGroup deletes one group. Neutron may still see it in use for a moment after the port
+// is gone; if it stays in use (another server uses it, which the delete request checked
+// against but which can change), it is kept. Already gone is not an error.
+func (p *Provider) deleteGroup(ctx context.Context, c *clientSet, lbID, id string) error {
+	for attempt := 0; ; attempt++ {
+		err := ignoreNotFound(groups.Delete(ctx, c.network, id).ExtractErr())
+		if err == nil {
+			return nil
+		}
+		if gophercloud.ResponseCodeIs(err, http.StatusConflict) && attempt >= 5 {
+			logrus.WithFields(logrus.Fields{"lb_id": lbID, "security_group_id": id}).Warn("Security group still in use by another port; keeping it")
+			return nil
+		}
+		if !gophercloud.ResponseCodeIs(err, http.StatusConflict) {
+			return fmt.Errorf("delete security group %s: %w", id, err)
+		}
+		if err := sleep(ctx, 2*time.Second); err != nil {
 			return err
 		}
 	}
-	if res.SecurityGroupID != "" {
-		for attempt := 0; ; attempt++ {
-			err := ignoreNotFound(groups.Delete(ctx, c.network, res.SecurityGroupID).ExtractErr())
-			if err == nil {
-				break
-			}
-			if !gophercloud.ResponseCodeIs(err, http.StatusConflict) || attempt >= 5 {
-				return fmt.Errorf("delete security group: %w", err)
-			}
-			if err := sleep(ctx, 2*time.Second); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func (p *Provider) waitGone(ctx context.Context, c *clientSet, id string) error {

@@ -11,6 +11,7 @@ import (
 	"github.com/lb/control-plane/internal/database"
 	"github.com/lb/control-plane/internal/tenant"
 	"github.com/lb/control-plane/src/modules/lbs"
+	"github.com/lb/control-plane/src/modules/securitygroups"
 )
 
 // TestWorker_CreateAndDelete runs the worker against a real database and the fake cloud:
@@ -34,7 +35,7 @@ func TestWorker_CreateAndDelete(t *testing.T) {
 	cloud := fake.New(50 * time.Millisecond)
 	pub := &fakePublisher{}
 	worker := lbs.NewWorker(repo, cloud, pub, lbs.WorkerConfig{Interval: 20 * time.Millisecond})
-	svc := lbs.NewService(repo, pub, cloud, worker)
+	svc := lbs.NewService(repo, pub, cloud, securitygroups.NewService(cloud), worker)
 
 	runCtx, stop := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -77,11 +78,12 @@ func TestWorker_CreateAndDelete(t *testing.T) {
 		t.Fatalf("expected an error and no server, got %+v", failed)
 	}
 	if n := cloud.Objects(); n != 4 {
-		t.Fatalf("expected the 4 objects of the good load balancer only, got %d", n)
+		t.Fatalf("expected the 4 objects of the good load balancer only (own group, port, server, IP), got %d", n)
 	}
 
-	for _, id := range []string{ok.ID, bad.ID} {
-		if err := svc.Delete(ctx, scope, id); err != nil {
+	// The good one is deleted with its default group ticked; the failed one has no group left.
+	for id, groups := range map[string][]string{ok.ID: lb.SecurityGroupIDs, bad.ID: nil} {
+		if err := svc.Delete(ctx, scope, id, groups); err != nil {
 			t.Fatal(err)
 		}
 		wait(id, "")

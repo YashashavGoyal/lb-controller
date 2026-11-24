@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/lb/control-plane/internal/apperror"
 	"github.com/lb/control-plane/internal/cloud"
 	"github.com/lb/control-plane/internal/database"
 	"github.com/lb/control-plane/internal/tenant"
@@ -31,14 +32,15 @@ func NewRepository(db *database.DB) *Repository {
 
 const selectLB = `
 	SELECT id, project_id, region_id, name, state, network_id, server_id, private_ip, floating_ip, error,
-	       security_group_id, port_id, floating_ip_id, created_at, updated_at
+	       port_id, floating_ip_id, security_group_ids, created_at, updated_at
 	FROM lbs
 `
 
 func scanLB(row pgx.Row) (*LoadBalancer, error) {
 	var lb LoadBalancer
 	err := row.Scan(&lb.ID, &lb.ProjectID, &lb.RegionID, &lb.Name, &lb.State, &lb.NetworkID, &lb.ServerID, &lb.PrivateIP,
-		&lb.FloatingIP, &lb.Error, &lb.SecurityGroupID, &lb.PortID, &lb.FloatingIPID, &lb.CreatedAt, &lb.UpdatedAt)
+		&lb.FloatingIP, &lb.Error, &lb.PortID, &lb.FloatingIPID, &lb.SecurityGroupIDs,
+		&lb.CreatedAt, &lb.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -54,9 +56,9 @@ func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) er
 // Create saves a new load balancer. A name already used in the same project and region is ErrNameTaken.
 func (r *Repository) Create(ctx context.Context, lb *LoadBalancer) error {
 	_, err := r.db.Conn(ctx).Exec(ctx, `
-		INSERT INTO lbs (id, project_id, region_id, name, state, network_id, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-	`, lb.ID, lb.ProjectID, lb.RegionID, lb.Name, lb.State, lb.NetworkID, lb.CreatedAt, lb.UpdatedAt)
+		INSERT INTO lbs (id, project_id, region_id, name, state, network_id, security_group_ids, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, lb.ID, lb.ProjectID, lb.RegionID, lb.Name, lb.State, lb.NetworkID, nonNil(lb.SecurityGroupIDs), lb.CreatedAt, lb.UpdatedAt)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation
 		return ErrNameTaken
@@ -65,6 +67,14 @@ func (r *Repository) Create(ctx context.Context, lb *LoadBalancer) error {
 		return fmt.Errorf("failed to save load balancer: %w", err)
 	}
 	return nil
+}
+
+// nonNil keeps a nil slice from being stored as NULL in a NOT NULL array column.
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 // Get returns load balancer id if it belongs to scope, else ErrNotFound.
@@ -97,12 +107,13 @@ func (r *Repository) List(ctx context.Context, scope tenant.Scope) ([]LoadBalanc
 	return out, rows.Err()
 }
 
-// MarkDeleting moves load balancer id of scope to PENDING_DELETE, whatever its state.
-func (r *Repository) MarkDeleting(ctx context.Context, scope tenant.Scope, id string) error {
+// MarkDeleting moves load balancer id of scope to PENDING_DELETE, whatever its state, and saves
+// the groups to delete with it in security_group_ids (the port's list is no longer needed).
+func (r *Repository) MarkDeleting(ctx context.Context, scope tenant.Scope, id string, deleteGroups []string) error {
 	tag, err := r.db.Conn(ctx).Exec(ctx, `
-		UPDATE lbs SET state = $4, error = '', updated_at = NOW()
+		UPDATE lbs SET state = $4, error = '', updated_at = NOW(), security_group_ids = $5
 		WHERE project_id = $1 AND region_id = $2 AND id = $3
-	`, scope.ProjectID, scope.RegionID, id, StatePendingDelete)
+	`, scope.ProjectID, scope.RegionID, id, StatePendingDelete, nonNil(deleteGroups))
 	if err != nil {
 		return err
 	}
@@ -110,6 +121,34 @@ func (r *Repository) MarkDeleting(ctx context.Context, scope tenant.Scope, id st
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetSecurityGroups records the groups on the port of ACTIVE load balancer id of scope.
+func (r *Repository) SetSecurityGroups(ctx context.Context, scope tenant.Scope, id string, ids []string) error {
+	tag, err := r.db.Conn(ctx).Exec(ctx, `
+		UPDATE lbs SET security_group_ids = $4, updated_at = NOW()
+		WHERE project_id = $1 AND region_id = $2 AND id = $3 AND state = $5
+	`, scope.ProjectID, scope.RegionID, id, nonNil(ids), StateActive)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return apperror.Conflict("security groups can only be changed while the load balancer is ACTIVE")
+	}
+	return nil
+}
+
+// RefreshSecurityGroups replaces the saved copy of the port's groups of load balancer id.
+func (r *Repository) RefreshSecurityGroups(ctx context.Context, scope tenant.Scope, id string, ids []string) error {
+	_, err := r.db.Conn(ctx).Exec(ctx, `
+		UPDATE lbs SET security_group_ids = $4 WHERE project_id = $1 AND region_id = $2 AND id = $3
+	`, scope.ProjectID, scope.RegionID, id, nonNil(ids))
+	return err
+}
+
+// LockChanges holds key until the transaction ends; see database.DB.LockChanges.
+func (r *Repository) LockChanges(ctx context.Context, key string) error {
+	return r.db.LockChanges(ctx, key)
 }
 
 // --- Worker jobs. These are not limited to one project: the worker serves every tenant. ---
@@ -162,15 +201,21 @@ func (r *Repository) Renew(ctx context.Context, id, owner string, lease time.Dur
 }
 
 // SaveResources stores the OpenStack objects of id and returns its current state, so a
-// create learns that a delete was asked for meanwhile.
+// create learns that a delete was asked for meanwhile. The default group a create made joins
+// the port's groups, only while creating: once a delete was asked for, security_group_ids
+// holds the groups the tenant chose to delete, which must not change.
 func (r *Repository) SaveResources(ctx context.Context, id, owner string, res cloud.Resources) (string, error) {
 	var state string
 	err := r.db.Conn(ctx).QueryRow(ctx, `
-		UPDATE lbs SET security_group_id = $3, port_id = $4, private_ip = $5, server_id = $6,
+		UPDATE lbs SET security_group_ids = CASE
+		                   WHEN state = $9 AND $3::text <> '' AND NOT ($3::text = ANY(security_group_ids))
+		                       THEN array_append(security_group_ids, $3::text)
+		                   ELSE security_group_ids END,
+		               port_id = $4, private_ip = $5, server_id = $6,
 		               floating_ip_id = $7, floating_ip = $8, updated_at = NOW()
 		WHERE id = $1 AND claimed_by = $2
 		RETURNING state
-	`, id, owner, res.SecurityGroupID, res.PortID, res.PrivateIP, res.ServerID, res.FloatingIPID, res.FloatingIP).Scan(&state)
+	`, id, owner, res.SecurityGroupID, res.PortID, res.PrivateIP, res.ServerID, res.FloatingIPID, res.FloatingIP, StatePendingCreate).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", errLeaseLost
 	}
@@ -186,6 +231,14 @@ func (r *Repository) Finish(ctx context.Context, id, owner, from, to, msg string
 		               claimed_by = '', claimed_until = NULL, updated_at = NOW()
 		WHERE id = $1 AND claimed_by = $2
 	`, id, owner, from, to, msg))
+}
+
+// ForgetSecurityGroup takes groupID out of id's groups: a failed create deleted the default
+// group it made.
+func (r *Repository) ForgetSecurityGroup(ctx context.Context, id, owner, groupID string) error {
+	return leaseKept(r.db.Conn(ctx).Exec(ctx, `
+		UPDATE lbs SET security_group_ids = array_remove(security_group_ids, $3::text) WHERE id = $1 AND claimed_by = $2
+	`, id, owner, groupID))
 }
 
 // RetryLater keeps the lease for after (so no replica picks id up before then), records msg

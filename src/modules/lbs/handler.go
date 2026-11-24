@@ -3,6 +3,7 @@ package lbs
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -18,7 +19,11 @@ type LBService interface {
 	Create(ctx context.Context, scope tenant.Scope, req CreateRequest) (*LoadBalancer, error)
 	Get(ctx context.Context, scope tenant.Scope, id string) (*LoadBalancer, error)
 	List(ctx context.Context, scope tenant.Scope) ([]LoadBalancer, error)
-	Delete(ctx context.Context, scope tenant.Scope, id string) error
+	Delete(ctx context.Context, scope tenant.Scope, id string, deleteGroups []string) error
+	SecurityGroups(ctx context.Context, scope tenant.Scope, id string) (*SecurityGroupsView, error)
+	SetSecurityGroups(ctx context.Context, scope tenant.Scope, id string, req SecurityGroupsRequest) (*SecurityGroupsView, error)
+	AttachSecurityGroup(ctx context.Context, scope tenant.Scope, id, sgID string) (*SecurityGroupsView, error)
+	DetachSecurityGroup(ctx context.Context, scope tenant.Scope, id, sgID string) (*SecurityGroupsView, error)
 }
 
 // Handler serves the load balancer API. It runs behind tenant.Middleware, which supplies the
@@ -74,6 +79,9 @@ func (h *Handler) RequireLB(next http.Handler) http.Handler {
 //	@Description	Saves the load balancer as PENDING_CREATE, publishes its first config (no routes: every
 //	@Description	host gets 404 until routes are added) and starts building its VM in the project. Poll
 //	@Description	GET /api/v1/lbs/{lb_id} until the state is ACTIVE (floating_ip set) or ERROR (error set).
+//	@Description	The VM gets the security_group_ids given or, with none, a default group made for it,
+//	@Description	lb-<name> (HTTP, HTTPS and HTTP/3 in from anywhere). warnings in the response say if
+//	@Description	the chosen groups leave TCP 80 or 443 closed.
 //	@Tags			loadbalancers
 //	@Accept			json
 //	@Produce		json
@@ -156,13 +164,16 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 // Delete godoc
 //
 //	@Summary		Delete a load balancer
-//	@Description	Marks the load balancer PENDING_DELETE. Its VM, security group, port and floating IP are
-//	@Description	deleted in the background, then the load balancer with its routes, revisions and pod status.
+//	@Description	Marks the load balancer PENDING_DELETE. Its VM, port and floating IP are deleted in the
+//	@Description	background, then the security groups listed in delete_security_group_ids (none by default),
+//	@Description	then the load balancer with its routes, revisions and pod status. Each listed group must be
+//	@Description	on the load balancer and used by nothing else; otherwise nothing is deleted (422 / 409).
 //	@Tags			loadbalancers
 //	@Produce		json
-//	@Param			project_id	query		string					true	"OpenStack project ID"
-//	@Param			region_id	query		string					true	"Region ID"
-//	@Param			lb_id		path		string					true	"Load balancer ID"
+//	@Param			project_id				query		string					true	"OpenStack project ID"
+//	@Param			region_id				query		string					true	"Region ID"
+//	@Param			lb_id					path		string					true	"Load balancer ID"
+//	@Param			delete_security_group_ids	query		string					false	"Comma-separated IDs of the load balancer's security groups to delete with it"
 //	@Success		202			{object}	response.SuccessBody	"Load balancer being deleted"
 //	@Failure		404			{object}	response.ErrorBody		"Not found in this project and region (NOT_FOUND)"
 //	@Security		BearerAuth
@@ -172,7 +183,18 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.svc.Delete(r.Context(), scope, chi.URLParam(r, "lb_id")); err != nil {
+	var deleteGroups []string
+	for _, id := range strings.Split(r.URL.Query().Get("delete_security_group_ids"), ",") {
+		if id = strings.TrimSpace(id); id == "" {
+			continue
+		}
+		if !tenant.ValidID(id) {
+			writeErr(w, r, apperror.Validation("invalid input data: delete_security_group_ids must be security group IDs separated by commas"))
+			return
+		}
+		deleteGroups = append(deleteGroups, id)
+	}
+	if err := h.svc.Delete(r.Context(), scope, chi.URLParam(r, "lb_id"), deleteGroups); err != nil {
 		writeErr(w, r, err)
 		return
 	}

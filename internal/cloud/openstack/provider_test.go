@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,8 +26,9 @@ type fakeOpenStack struct {
 	mu sync.Mutex
 
 	next      int
-	secGroups map[string]string // id -> name
+	secGroups map[string]map[string]any // id -> group, with its "security_group_rules"
 	rules     int
+	failRules string // a rule with this remote_ip_prefix is refused (400)
 	ports     map[string]map[string]any
 	servers   map[string]map[string]any
 	fips      map[string]map[string]any
@@ -41,7 +43,11 @@ type fakeOpenStack struct {
 
 func newFakeOpenStack(t *testing.T) *fakeOpenStack {
 	f := &fakeOpenStack{
-		t: t, secGroups: map[string]string{}, ports: map[string]map[string]any{},
+		t: t, ports: map[string]map[string]any{},
+		secGroups: map[string]map[string]any{
+			"sg-web":   {"id": "sg-web", "name": "web", "project_id": "p1", "security_group_rules": []any{}},
+			"sg-other": {"id": "sg-other", "name": "theirs", "project_id": "p2", "security_group_rules": []any{}},
+		},
 		servers: map[string]map[string]any{}, fips: map[string]map[string]any{},
 		networks: map[string]map[string]any{
 			"net-own":      {"id": "net-own", "name": "private", "project_id": "p1", "shared": false, "router:external": false, "subnets": []string{"sub-own"}},
@@ -102,19 +108,72 @@ func (f *fakeOpenStack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// --- Neutron ---
 	case path == "/network/v2.0/security-groups" && r.Method == http.MethodGet:
 		out := []map[string]any{}
-		for id, name := range f.secGroups {
-			if q.Get("name") == "" || q.Get("name") == name {
-				out = append(out, map[string]any{"id": id, "name": name})
+		for _, g := range f.secGroups {
+			if (q.Get("name") == "" || q.Get("name") == g["name"]) && (q.Get("project_id") == "" || q.Get("project_id") == g["project_id"]) &&
+				(q.Get("description") == "" || q.Get("description") == g["description"]) {
+				out = append(out, g)
 			}
 		}
 		writeJSON(w, 200, map[string]any{"security_groups": out})
 	case path == "/network/v2.0/security-groups" && r.Method == http.MethodPost:
+		body := decode(r)["security_group"]
 		id := f.id("sg")
-		f.secGroups[id] = decode(r)["security_group"]["name"].(string)
-		writeJSON(w, 201, map[string]any{"security_group": map[string]any{"id": id}})
+		// Neutron puts every new group in the token's project, with egress rules.
+		f.secGroups[id] = map[string]any{"id": id, "name": body["name"], "description": body["description"], "project_id": "p1",
+			"security_group_rules": []any{map[string]any{"id": f.id("rule"), "direction": "egress", "ethertype": "IPv4"}}}
+		writeJSON(w, 201, map[string]any{"security_group": f.secGroups[id]})
+	case strings.HasPrefix(path, "/network/v2.0/security-groups/") && r.Method == http.MethodPut:
+		g, ok := f.secGroups[strings.TrimPrefix(path, "/network/v2.0/security-groups/")]
+		if !ok {
+			notFound()
+			return
+		}
+		if d, ok := decode(r)["security_group"]["description"]; ok {
+			g["description"] = d
+		}
+		writeJSON(w, 200, map[string]any{"security_group": g})
+	case strings.HasPrefix(path, "/network/v2.0/security-groups/") && r.Method == http.MethodGet:
+		g, ok := f.secGroups[strings.TrimPrefix(path, "/network/v2.0/security-groups/")]
+		if !ok {
+			notFound()
+			return
+		}
+		writeJSON(w, 200, map[string]any{"security_group": g})
+	case strings.HasPrefix(path, "/network/v2.0/security-group-rules/"):
+		id := strings.TrimPrefix(path, "/network/v2.0/security-group-rules/")
+		var found map[string]any
+		for _, g := range f.secGroups {
+			rules := g["security_group_rules"].([]any)
+			for i, rr := range rules {
+				if m := rr.(map[string]any); m["id"] == id {
+					found = m
+					if r.Method == http.MethodDelete {
+						g["security_group_rules"] = append(rules[:i:i], rules[i+1:]...)
+					}
+					break
+				}
+			}
+		}
+		switch {
+		case found == nil:
+			notFound()
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(204)
+		default:
+			writeJSON(w, 200, map[string]any{"security_group_rule": found})
+		}
 	case path == "/network/v2.0/security-group-rules":
+		rule := decode(r)["security_group_rule"]
+		if f.failRules != "" && rule["remote_ip_prefix"] == f.failRules {
+			writeJSON(w, 400, map[string]any{"NeutronError": map[string]any{"message": "bad rule"}})
+			return
+		}
 		f.rules++
-		writeJSON(w, 201, map[string]any{"security_group_rule": map[string]any{"id": f.id("rule")}})
+		rule["id"] = f.id("rule")
+		if g, ok := f.secGroups[rule["security_group_id"].(string)]; ok {
+			g["security_group_rules"] = append(g["security_group_rules"].([]any), rule)
+		}
+		writeJSON(w, 201, map[string]any{"security_group_rule": rule})
 	case strings.HasPrefix(path, "/network/v2.0/security-groups/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/network/v2.0/security-groups/")
 		if _, ok := f.secGroups[id]; !ok {
@@ -131,7 +190,9 @@ func (f *fakeOpenStack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			all = append(all, p)
 		}
 		for _, p := range all {
-			if (q.Get("name") == "" || q.Get("name") == p["name"]) && (q.Get("network_id") == "" || q.Get("network_id") == p["network_id"]) {
+			sgs, _ := p["security_groups"].([]any)
+			if (q.Get("name") == "" || q.Get("name") == p["name"]) && (q.Get("network_id") == "" || q.Get("network_id") == p["network_id"]) &&
+				(q.Get("security_groups") == "" || slices.Contains(sgs, any(q.Get("security_groups")))) {
 				out = append(out, p)
 			}
 		}
@@ -139,10 +200,25 @@ func (f *fakeOpenStack) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/network/v2.0/ports" && r.Method == http.MethodPost:
 		body := decode(r)["port"]
 		id := f.id("port")
-		p := map[string]any{"id": id, "name": body["name"], "network_id": body["network_id"],
+		p := map[string]any{"id": id, "name": body["name"], "network_id": body["network_id"], "security_groups": body["security_groups"], "project_id": "p1",
 			"fixed_ips": []map[string]any{{"ip_address": "10.0.0.5", "subnet_id": "sub-own"}}}
 		f.ports[id] = p
 		writeJSON(w, 201, map[string]any{"port": p})
+	case strings.HasPrefix(path, "/network/v2.0/ports/") && r.Method == http.MethodGet:
+		p, ok := f.ports[strings.TrimPrefix(path, "/network/v2.0/ports/")]
+		if !ok {
+			notFound()
+			return
+		}
+		writeJSON(w, 200, map[string]any{"port": p})
+	case strings.HasPrefix(path, "/network/v2.0/ports/") && r.Method == http.MethodPut:
+		p, ok := f.ports[strings.TrimPrefix(path, "/network/v2.0/ports/")]
+		if !ok {
+			notFound()
+			return
+		}
+		p["security_groups"] = decode(r)["port"]["security_groups"]
+		writeJSON(w, 200, map[string]any{"port": p})
 	case strings.HasPrefix(path, "/network/v2.0/ports/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(path, "/network/v2.0/ports/")
 		if _, ok := f.ports[id]; !ok {
@@ -267,7 +343,8 @@ func noSave(context.Context, cloud.Resources) error { return nil }
 func TestProvider_CreateAndDelete(t *testing.T) {
 	p, f := testProvider(t)
 	f.getFailures = 2 // two 503s while booting must not fail the create
-	spec := cloud.LBSpec{LBID: "lb-1", ProjectID: "p1", RegionID: "1", NetworkID: "net-own", UserData: []byte("#!/bin/bash\n")}
+	spec := cloud.LBSpec{LBID: "lb-1", ProjectID: "p1", RegionID: "1", NetworkID: "net-own", UserData: []byte("#!/bin/bash\n"),
+		SecurityGroupIDs: []string{"sg-web"}}
 
 	var saved []cloud.Resources
 	res, err := p.Create(context.Background(), spec, cloud.Resources{}, func(_ context.Context, r cloud.Resources) error {
@@ -277,13 +354,12 @@ func TestProvider_CreateAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if res.SecurityGroupID == "" || res.PortID == "" || res.ServerID == "" || res.FloatingIPID == "" ||
+	if res.SecurityGroupID != "" || res.PortID == "" || res.ServerID == "" || res.FloatingIPID == "" ||
 		res.PrivateIP != "10.0.0.5" || res.FloatingIP != "203.0.113.7" {
 		t.Fatalf("expected every object, got %+v", res)
 	}
 	// Saved after each object (and on each boot poll): every step shows up, in order.
 	steps := []func(cloud.Resources) bool{
-		func(r cloud.Resources) bool { return r.SecurityGroupID != "" && r.PortID == "" },
 		func(r cloud.Resources) bool { return r.PortID != "" && r.ServerID == "" },
 		func(r cloud.Resources) bool { return r.ServerID != "" && r.FloatingIPID == "" },
 		func(r cloud.Resources) bool { return r.FloatingIPID != "" },
@@ -295,10 +371,13 @@ func TestProvider_CreateAndDelete(t *testing.T) {
 		}
 	}
 	if i != len(steps) {
-		t.Fatalf("expected progress saved after each of the 4 objects, got %+v", saved)
+		t.Fatalf("expected progress saved after each of the 3 objects, got %+v", saved)
 	}
-	if f.rules != 6 {
-		t.Fatalf("expected 80/tcp, 443/tcp, 443/udp for IPv4 and IPv6 (6 rules), got %d", f.rules)
+	if f.rules != 0 || len(f.secGroups) != 2 {
+		t.Fatalf("expected no security group made for the load balancer, got %d rules, %d groups", f.rules, len(f.secGroups))
+	}
+	if sgs, _ := f.ports[res.PortID]["security_groups"].([]any); len(sgs) != 1 || sgs[0] != "sg-web" {
+		t.Fatalf("expected the port to get the chosen group, got %+v", f.ports[res.PortID]["security_groups"])
 	}
 	server := f.servers[res.ServerID]
 	if server["flavorRef"] != "flv-1" || server["availability_zone"] != "nova" || server["user_data"] == "" {
@@ -320,8 +399,11 @@ func TestProvider_CreateAndDelete(t *testing.T) {
 	if err := p.Delete(context.Background(), spec, res); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if len(f.secGroups)+len(f.ports)+len(f.servers)+len(f.fips) != 0 {
-		t.Fatalf("expected everything deleted, left sg=%d port=%d server=%d fip=%d", len(f.secGroups), len(f.ports), len(f.servers), len(f.fips))
+	if len(f.ports)+len(f.servers)+len(f.fips) != 0 {
+		t.Fatalf("expected everything deleted, left port=%d server=%d fip=%d", len(f.ports), len(f.servers), len(f.fips))
+	}
+	if _, ok := f.secGroups["sg-web"]; !ok {
+		t.Fatal("the tenant's security group must survive deleting the load balancer")
 	}
 	// Deleting again (objects already gone) is not an error.
 	if err := p.Delete(context.Background(), spec, res); err != nil {
@@ -334,7 +416,7 @@ func TestProvider_DeleteWhileBootingStopsBeforeFloatingIP(t *testing.T) {
 	p, f := testProvider(t)
 	f.getFailures = 1000 // the VM never finishes booting on its own
 	stop := errors.New("load balancer is being deleted")
-	spec := cloud.LBSpec{LBID: "lb-del", ProjectID: "p1", RegionID: "1", NetworkID: "net-own"}
+	spec := cloud.LBSpec{LBID: "lb-del", ProjectID: "p1", RegionID: "1", NetworkID: "net-own", SecurityGroupIDs: []string{"sg-web"}}
 	withServer := 0
 	res, err := p.Create(context.Background(), spec, cloud.Resources{}, func(_ context.Context, r cloud.Resources) error {
 		if r.ServerID != "" {
@@ -354,7 +436,7 @@ func TestProvider_DeleteWhileBootingStopsBeforeFloatingIP(t *testing.T) {
 
 func TestProvider_ResumeFindsUnsavedServerByName(t *testing.T) {
 	p, f := testProvider(t)
-	spec := cloud.LBSpec{LBID: "lb-2", ProjectID: "p1", RegionID: "1", NetworkID: "net-own"}
+	spec := cloud.LBSpec{LBID: "lb-2", ProjectID: "p1", RegionID: "1", NetworkID: "net-own", SecurityGroupIDs: []string{"sg-web"}}
 	res, err := p.Create(context.Background(), spec, cloud.Resources{}, noSave)
 	if err != nil {
 		t.Fatal(err)
@@ -387,7 +469,8 @@ func TestProvider_RejectsNetworksOutsideTheProject(t *testing.T) {
 			t.Errorf("%s: expected a user error about %q, got %v", net, why, err)
 		}
 		// The worker checks again before making the port.
-		_, err = p.Create(context.Background(), cloud.LBSpec{LBID: "lb-" + net, ProjectID: "p1", RegionID: "1", NetworkID: net}, cloud.Resources{}, noSave)
+		_, err = p.Create(context.Background(), cloud.LBSpec{LBID: "lb-" + net, ProjectID: "p1", RegionID: "1", NetworkID: net,
+			SecurityGroupIDs: []string{"sg-web"}}, cloud.Resources{}, noSave)
 		if err == nil || !strings.Contains(err.Error(), why) {
 			t.Errorf("%s: expected create to fail on the network, got %v", net, err)
 		}
@@ -397,6 +480,180 @@ func TestProvider_RejectsNetworksOutsideTheProject(t *testing.T) {
 	}
 	if err := p.CheckNetwork(context.Background(), "p1", "1", "net-shared"); err != nil {
 		t.Fatalf("shared network should be allowed: %v", err)
+	}
+}
+
+// The port only gets groups of the project, checked again by the worker: with an admin
+// account Neutron would accept another project's group.
+func TestProvider_RejectsSecurityGroupsOutsideTheProject(t *testing.T) {
+	p, f := testProvider(t)
+	for _, ids := range [][]string{{"sg-other"}, {"sg-web", "sg-missing"}} {
+		_, err := p.Create(context.Background(), cloud.LBSpec{LBID: "lb-sg", ProjectID: "p1", RegionID: "1", NetworkID: "net-own",
+			SecurityGroupIDs: ids}, cloud.Resources{}, noSave)
+		var ue *cloud.UserError
+		if !errorsAs(err, &ue) || !strings.Contains(ue.Msg, "security group") {
+			t.Errorf("%v: expected a user error about the security group, got %v", ids, err)
+		}
+	}
+	if len(f.ports) != 0 {
+		t.Fatalf("expected no port, got %d", len(f.ports))
+	}
+	if g, err := p.SecurityGroup(context.Background(), "p1", "1", "sg-other"); err != nil || g != nil {
+		t.Fatalf("expected another project's group to read as missing, got %+v, %v", g, err)
+	}
+}
+
+// Delete removes the groups the tenant chose, after the port; never others. A group another
+// port still uses is kept; one already gone is not an error.
+func TestProvider_DeleteChosenGroups(t *testing.T) {
+	p, f := testProvider(t)
+	ctx := context.Background()
+	for _, id := range []string{"sg-x", "sg-y", "sg-keep"} {
+		f.secGroups[id] = map[string]any{"id": id, "name": id, "project_id": "p1", "security_group_rules": []any{}}
+	}
+	spec := cloud.LBSpec{LBID: "lb-d", ProjectID: "p1", RegionID: "1", DeleteSecurityGroupIDs: []string{"sg-x", "sg-y", "sg-gone"}}
+	if err := p.Delete(ctx, spec, cloud.Resources{}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"sg-x": false, "sg-y": false, "sg-keep": true} {
+		if _, ok := f.secGroups[id]; ok != want {
+			t.Errorf("%s: expected exists=%v", id, want)
+		}
+	}
+}
+
+// No group chosen: the load balancer gets its own, lb-<name>, opening HTTP, HTTPS and HTTP/3.
+// A create resumed after a crash (group made, ID not saved) finds it again by its
+// description instead of making a second one. Delete removes it.
+func TestProvider_OwnGroup(t *testing.T) {
+	p, f := testProvider(t)
+	spec := cloud.LBSpec{LBID: "lb-own", Name: "web app", ProjectID: "p1", RegionID: "1", NetworkID: "net-own", OwnGroup: true}
+	crash := errors.New("crash")
+	_, err := p.Create(context.Background(), spec, cloud.Resources{}, func(context.Context, cloud.Resources) error { return crash })
+	if !errors.Is(err, crash) || len(f.secGroups) != 3 {
+		t.Fatalf("expected the group made, then the crash, got %v with %d groups", err, len(f.secGroups))
+	}
+	res, err := p.Create(context.Background(), spec, cloud.Resources{}, noSave)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.secGroups) != 3 || res.SecurityGroupID == "" {
+		t.Fatalf("expected the resumed create to reuse the group, got %d groups, %+v", len(f.secGroups), res)
+	}
+	g, err := p.SecurityGroup(context.Background(), "p1", "1", res.SecurityGroupID)
+	if err != nil || g == nil || g.Name != "lb-web-app" || !g.AllowsIngressTCP(80) || !g.AllowsIngressTCP(443) || g.AllowsIngressTCP(22) {
+		t.Fatalf("expected lb-web-app opening 80 and 443 (no SSH), got %+v, %v", g, err)
+	}
+	if sgs, _ := f.ports[res.PortID]["security_groups"].([]any); len(sgs) != 1 || sgs[0] != res.SecurityGroupID {
+		t.Fatalf("expected the port to get the own group, got %+v", f.ports[res.PortID]["security_groups"])
+	}
+	spec.DeleteSecurityGroupIDs = []string{res.SecurityGroupID}
+	if err := p.Delete(context.Background(), spec, res); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.secGroups[res.SecurityGroupID]; ok {
+		t.Fatal("expected the default group deleted when chosen")
+	}
+}
+
+func TestProvider_EditRulesAndPortGroups(t *testing.T) {
+	p, f := testProvider(t)
+	ctx := context.Background()
+	add := []cloud.SecurityGroupRule{
+		{Direction: "ingress", EtherType: "IPv4", Protocol: "tcp", PortMin: 22, PortMax: 22, RemoteIPPrefix: "203.0.113.0/24"},
+		{Direction: "egress", EtherType: "IPv4", Protocol: "tcp", PortMin: 5432, PortMax: 5432, RemoteIPPrefix: "10.0.0.0/8"},
+	}
+	made, existing, err := p.AddSecurityGroupRules(ctx, "p1", "1", "sg-web", add)
+	if err != nil || len(made) != 2 || len(existing) != 0 || made[0].ID == "" {
+		t.Fatalf("expected 2 rules made, got %+v %+v, %v", made, existing, err)
+	}
+	// Idempotent: the same rules again are reported as existing, nothing is made.
+	made2, existing2, err := p.AddSecurityGroupRules(ctx, "p1", "1", "sg-web", add)
+	if err != nil || len(made2) != 0 || len(existing2) != 2 || f.rules != 2 {
+		t.Fatalf("expected both reported as existing and no new rule, got %+v %+v, %d rules made, %v", made2, existing2, f.rules, err)
+	}
+	// Half there (IPv4 only): the IPv6 twin is made, the IPv4 one reported.
+	twins := []cloud.SecurityGroupRule{add[0], add[0]}
+	twins[1].EtherType, twins[1].RemoteIPPrefix = "IPv6", "2001:db8::/32"
+	if made3, existing3, err := p.AddSecurityGroupRules(ctx, "p1", "1", "sg-web", twins); err != nil || len(made3) != 1 || len(existing3) != 1 {
+		t.Fatalf("expected 1 made and 1 existing, got %+v %+v, %v", made3, existing3, err)
+	}
+	// All or nothing: a refused second rule removes the first.
+	f.failRules = "192.0.2.0/24"
+	before := len(f.secGroups["sg-web"]["security_group_rules"].([]any))
+	var ue *cloud.UserError
+	if _, _, err := p.AddSecurityGroupRules(ctx, "p1", "1", "sg-web", []cloud.SecurityGroupRule{
+		{Direction: "ingress", EtherType: "IPv4", Protocol: "tcp", PortMin: 25, PortMax: 25, RemoteIPPrefix: "0.0.0.0/0"},
+		{Direction: "ingress", EtherType: "IPv4", Protocol: "tcp", PortMin: 26, PortMax: 26, RemoteIPPrefix: "192.0.2.0/24"}}); !errorsAs(err, &ue) {
+		t.Fatalf("expected a user error, got %v", err)
+	}
+	if n := len(f.secGroups["sg-web"]["security_group_rules"].([]any)); n != before {
+		t.Fatalf("expected no rule left from the failed call, had %d, now %d", before, n)
+	}
+	if _, _, err := p.AddSecurityGroupRules(ctx, "p1", "1", "sg-other", add); !errorsAs(err, &ue) {
+		t.Fatalf("expected another project's group refused, got %v", err)
+	}
+
+	// Delete is idempotent; a rule of another group is refused.
+	if err := p.DeleteSecurityGroupRule(ctx, "p1", "1", "sg-web", made[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DeleteSecurityGroupRule(ctx, "p1", "1", "sg-web", made[0].ID); err != nil {
+		t.Fatalf("deleting a rule that is already gone must succeed, got %v", err)
+	}
+	f.secGroups["sg-two"] = map[string]any{"id": "sg-two", "name": "two", "project_id": "p1", "security_group_rules": []any{}}
+	if err := p.DeleteSecurityGroupRule(ctx, "p1", "1", "sg-two", made[1].ID); !errorsAs(err, &ue) {
+		t.Fatalf("expected a rule of another group refused, got %v", err)
+	}
+
+	f.ports["port-x"] = map[string]any{"id": "port-x", "name": "lb-x", "project_id": "p1", "security_groups": []any{"sg-web"}}
+	if err := p.SetPortSecurityGroups(ctx, "p1", "1", "port-x", []string{"sg-web", "sg-other"}); !errorsAs(err, &ue) {
+		t.Fatalf("expected another project's group refused on the port, got %v", err)
+	}
+	f.secGroups["sg-ssh"] = map[string]any{"id": "sg-ssh", "name": "ssh", "project_id": "p1", "security_group_rules": []any{}}
+	if err := p.SetPortSecurityGroups(ctx, "p1", "1", "port-x", []string{"sg-web", "sg-ssh"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.PortSecurityGroups(ctx, "p1", "1", "port-x")
+	if err != nil || len(got) != 2 || got[1] != "sg-ssh" {
+		t.Fatalf("expected the port's groups read back, got %v, %v", got, err)
+	}
+	users, err := p.SecurityGroupPorts(ctx, "p1", "1", "sg-ssh")
+	if err != nil || len(users) != 1 || users[0].ID != "port-x" {
+		t.Fatalf("expected port-x as the only user of sg-ssh, got %+v, %v", users, err)
+	}
+	if sgs, _ := f.ports["port-x"]["security_groups"].([]any); len(sgs) != 2 || sgs[1] != "sg-ssh" {
+		t.Fatalf("expected both groups on the port, got %+v", f.ports["port-x"]["security_groups"])
+	}
+}
+
+func TestProvider_CreateSecurityGroup(t *testing.T) {
+	p, f := testProvider(t)
+	spec := cloud.SecurityGroupSpec{Name: "lb-default", Description: "d", Rules: []cloud.SecurityGroupRule{
+		{Direction: "ingress", EtherType: "IPv4", Protocol: "tcp", PortMin: 443, PortMax: 443, RemoteIPPrefix: "0.0.0.0/0"},
+		{Direction: "ingress", EtherType: "IPv6", Protocol: "tcp", PortMin: 443, PortMax: 443, RemoteIPPrefix: "::/0"},
+	}}
+	g, err := p.CreateSecurityGroup(context.Background(), "p1", "1", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Name != "lb-default" || len(g.Rules) != 3 || !g.AllowsIngressTCP(443) || g.AllowsIngressTCP(80) {
+		t.Fatalf("expected the group with its 2 rules and Neutron's egress rule, got %+v", g)
+	}
+	list, err := p.SecurityGroups(context.Background(), "p1", "1")
+	if err != nil || len(list) != 2 { // sg-web and the new one; never p2's
+		t.Fatalf("expected the project's 2 groups, got %+v, %v", list, err)
+	}
+
+	// A refused rule removes the half-made group.
+	f.failRules = "::/0"
+	before := len(f.secGroups)
+	var ue *cloud.UserError
+	if _, err := p.CreateSecurityGroup(context.Background(), "p1", "1", spec); !errorsAs(err, &ue) {
+		t.Fatalf("expected a user error for the refused rule, got %v", err)
+	}
+	if len(f.secGroups) != before {
+		t.Fatalf("expected the half-made group removed, have %d groups (was %d)", len(f.secGroups), before)
 	}
 }
 

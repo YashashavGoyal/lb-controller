@@ -30,10 +30,14 @@ Every `/api/v1/lbs` endpoint needs `?project_id=<OpenStack project ID>&region_id
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/v1/lbs` | Create a load balancer (`PENDING_CREATE`), publish its first (empty) config and build its VM in the project |
+| `POST` | `/api/v1/lbs` | Create a load balancer (`PENDING_CREATE`), publish its first (empty) config and build its VM in the project. Optional `security_group_ids`; without them the VM gets a new group of its own, `lb-<name>` |
 | `GET` | `/api/v1/lbs` | List the project's load balancers in the region |
 | `GET` | `/api/v1/lbs/{lb_id}` | Get a load balancer |
-| `DELETE`| `/api/v1/lbs/{lb_id}` | 202: delete the VM, floating IP, port and security group, then the load balancer with its routes, revisions and pod status |
+| `DELETE`| `/api/v1/lbs/{lb_id}` | 202: delete the VM, floating IP and port, then the security groups in `?delete_security_group_ids=a,b` (none by default; each must be on this LB and used by nothing else, else 422/409 and nothing is deleted), then the load balancer with its routes, revisions and pod status |
+| `GET` | `/api/v1/lbs/{lb_id}/security-groups` | The groups on the LB's VM port, read from OpenStack (the saved copy is refreshed from it) |
+| `PUT` | `/api/v1/lbs/{lb_id}/security-groups` | Replace the groups on the LB's VM port (1 to 10; only while `ACTIVE`). Idempotent; applies at once |
+| `POST` | `/api/v1/lbs/{lb_id}/security-groups/{sg_id}` | Attach a group. Idempotent (already attached: `changed=false`) |
+| `DELETE` | `/api/v1/lbs/{lb_id}/security-groups/{sg_id}` | Remove a group (not deleted). Idempotent; never the last one |
 | `POST` | `/api/v1/lbs/{lb_id}/routes` | Create a route + upstream pool + Coraza WAF policy |
 | `GET` | `/api/v1/lbs/{lb_id}/routes` | List the load balancer's active routes |
 | `GET` | `/api/v1/lbs/{lb_id}/routes/{id}` | Get a route |
@@ -43,6 +47,11 @@ Every `/api/v1/lbs` endpoint needs `?project_id=<OpenStack project ID>&region_id
 | `GET` | `/api/v1/lbs/{lb_id}/preview` | The config the load balancer's pods should be running (newest revision) |
 | `GET` | `/api/v1/lbs/{lb_id}/revisions` | Recent published config revisions of the load balancer |
 | `GET` | `/api/v1/lbs/{lb_id}/pods` | Which revision each pod of the load balancer runs, and stale pods |
+| `GET` | `/api/v1/security-groups` | The project's security groups with all their rules (in and out) |
+| `POST` | `/api/v1/security-groups` | Create a security group with rules in the project, to pass in `security_group_ids` |
+| `GET` | `/api/v1/security-groups/{sg_id}` | One group with its rules and the ports that use it |
+| `POST` | `/api/v1/security-groups/{sg_id}/rules` | Add a rule (in or out). All or nothing; idempotent (rules already there come back in `existing`) |
+| `DELETE` | `/api/v1/security-groups/{sg_id}/rules/{rule_id}` | Delete a rule. Idempotent (already gone: success) |
 | `GET` | `/api/v1/networks` | Networks a new load balancer can use: the project's own and shared ones (a lookup for the console; `POST /lbs` checks the network again) |
 | `GET` | `/api/v1/dataplane/config` | Caddy pods fetch their load balancer's config here (data-plane token, `X-LB-ID` header) |
 | `GET` | `/healthz` | Kubernetes Liveness Probe |
@@ -187,10 +196,20 @@ Every poll says which load balancer the pod serves (`X-LB-ID`). `lb-node` sends 
 
 `CLOUD_PROVIDER=openstack` creates each load balancer in the tenant's own project, with a Keystone token scoped to that project:
 
-1. Security group `<lb_id>`: 80/tcp, 443/tcp, 443/udp (and 22/tcp if `LB_KEY_NAME` is set).
-2. Port on the chosen network, with that group.
-3. Server booted from a new volume (deleted with it) made from the lb-node image `LB_IMAGE_ID` or volume snapshot `LB_VOLUME_SNAPSHOT_ID`, with `LB_FLAVOR` and `LB_AVAILABILITY_ZONE`; flavors with no local disk work. Its user data writes `/etc/lb/lb.env` (`CONTROLLER_URL`, `DATAPLANE_TOKEN`, `LB_ID`) and restarts `lb-node`, which deploys the Caddy pods. The snapshot must have the current `deploy/lb-node/lb-node.sh` (it sends `X-LB-ID`); on an older one the user data stops with an error in `/var/log/lb-node-userdata.log` instead of starting pods on the wrong config.
-4. Floating IP on the port, once the server is `ACTIVE`.
+1. Port on the chosen network, with the load balancer's security groups (see below).
+2. Server booted from a new volume (deleted with it) made from the lb-node image `LB_IMAGE_ID` or volume snapshot `LB_VOLUME_SNAPSHOT_ID`, with `LB_FLAVOR` and `LB_AVAILABILITY_ZONE`; flavors with no local disk work. Its user data writes `/etc/lb/lb.env` (`CONTROLLER_URL`, `DATAPLANE_TOKEN`, `LB_ID`) and restarts `lb-node`, which deploys the Caddy pods. The snapshot must have the current `deploy/lb-node/lb-node.sh` (it sends `X-LB-ID`); on an older one the user data stops with an error in `/var/log/lb-node-userdata.log` instead of starting pods on the wrong config.
+3. Floating IP on the port, once the server is `ACTIVE`.
+
+**Security groups.** Every group lives in the tenant's project, where the tenant can also see and edit it in OpenStack. Every change is all or nothing and idempotent; the rules are in [docs/security-groups.md](docs/security-groups.md).
+
+- `POST /api/v1/lbs` takes optional `security_group_ids` (up to 10, from `GET /api/v1/security-groups`; create one first with `POST /api/v1/security-groups`). Each must be one of the project's own groups; `POST /lbs` and the worker both check it.
+- Without `security_group_ids`, the worker makes a group just for this load balancer, `lb-<name>`: 80/tcp, 443/tcp and 443/udp in from anywhere (IPv4 and IPv6), all traffic out, no SSH. After that it is just one of the port's groups. Its description names the load balancer ID, which only a create resumed after a crash uses, to find it instead of making a second one.
+- The tenant edits any group's rules (`POST`/`DELETE /api/v1/security-groups/{sg_id}/rules...`) and changes which groups the load balancer has (`PUT /api/v1/lbs/{lb_id}/security-groups`, a port update: no VM rebuild, same IP). The controller sets the own group's rules only when it makes it and never changes them afterwards.
+- When none of the groups allows inbound TCP 80 or 443, the call still succeeds (an internal load balancer may want that) and the response has `warnings`.
+- Deleting a load balancer asks which of its groups to delete with it: none is ticked. The ticked ones are saved with the delete and removed after the VM is gone (a group can only be deleted once no port uses it). A group something else uses can't be ticked (the API answers 409).
+- Attach and remove run one at a time per LB (a Postgres advisory lock), starting from the groups the port has in OpenStack, so two changes at once are both kept; if saving fails after the port changed, the port is put back.
+- `LB_KEY_NAME` does not open 22/tcp. To SSH into an LB VM for debugging, attach a group that allows it.
+- In the console (`ui/securitygroups.js`): a **Security groups** page lists the project's groups and which load balancers use them; each group's page edits its rules and says which load balancers a change hits; groups are created on their own page. A load balancer's Security tab attaches and detaches groups and links to those pages. On the Create load balancer form, "+ New security group" opens a pop-up that creates the group and selects it; on the Security tab it opens the create page, which attaches the group and comes back. The tab's Remove button detaches a group (never the last one; the group is not deleted).
 
 A background worker in every replica does this. Replicas share the work through a lease on each row (`claimed_by`, `claimed_until`, `FOR UPDATE SKIP LOCKED`), so a load balancer is worked on by one replica at a time and work a crashed replica left is resumed. Each object is recorded as soon as it exists; a failed create removes what it made and marks the load balancer `ERROR`.
 
