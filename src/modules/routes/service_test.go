@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/lb/control-plane/internal/apperror"
 	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/src/modules/routes"
+	"github.com/lb/control-plane/src/modules/targetgroups"
 )
 
 // fakeRepo is an in-memory repository whose WithTx undoes the transaction's own writes when fn fails.
@@ -25,7 +27,13 @@ type fakeRepo struct {
 	routes    map[string]routes.CaddyRoute
 	revisions []routes.ConfigRevision
 	nextRev   map[string]int64 // per-LB counter, like lbs.revision_counter
-	dbDown    bool // revision checks fail, as if the database were unreachable
+	dbDown    bool             // revision checks fail, as if the database were unreachable
+	// Target groups by ID, and the project of each load balancer (default "p1"): a route can
+	// only use groups of its load balancer's project.
+	groups    map[string]*targetgroups.TargetGroup
+	lbProject map[string]string
+	shared    []string       // LockShared keys, in order
+	order     map[string]int // route ID -> when it was first saved, like created_at
 
 	changeLock sync.Mutex // LockChanges, held until the transaction ends
 	lockCalls  int
@@ -55,7 +63,90 @@ const (
 )
 
 func newFakeRepo() *fakeRepo {
-	return &fakeRepo{lbs: []string{lbA}, routes: map[string]routes.CaddyRoute{}, nextRev: map[string]int64{}}
+	return &fakeRepo{lbs: []string{lbA}, routes: map[string]routes.CaddyRoute{}, nextRev: map[string]int64{},
+		groups: map[string]*targetgroups.TargetGroup{
+			"tg-web":   testGroup("tg-web", "p1", "10.0.0.15"),
+			"tg-api":   testGroup("tg-api", "p1", "10.0.0.21"),
+			"tg-other": testGroup("tg-other", "p2", "10.9.0.1"),
+		},
+		lbProject: map[string]string{}, order: map[string]int{}}
+}
+
+func testGroup(id, project string, ips ...string) *targetgroups.TargetGroup {
+	g := &targetgroups.TargetGroup{ID: id, Name: id, ProjectID: project, RegionID: "1", Protocol: "HTTP", Port: 8080,
+		Algorithm: "round_robin", HealthCheck: targetgroups.DefaultHealthCheck}
+	for _, ip := range ips {
+		g.Targets = append(g.Targets, targetgroups.Target{ID: "tgt-" + ip, IP: ip, Weight: 1})
+	}
+	return g
+}
+
+func (f *fakeRepo) projectOf(lbID string) string {
+	if p, ok := f.lbProject[lbID]; ok {
+		return p
+	}
+	return "p1"
+}
+
+func (f *fakeRepo) LockShared(_ context.Context, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.shared = append(f.shared, key)
+	return nil
+}
+
+func (f *fakeRepo) TargetGroupIDsOfLB(_ context.Context, lbID string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range f.routes {
+		if r.LBID != lbID {
+			continue
+		}
+		for _, id := range r.TargetGroupIDs() {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (f *fakeRepo) LBsUsingTargetGroup(_ context.Context, id string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range f.routes {
+		for _, g := range r.TargetGroupIDs() {
+			if g == id && !seen[r.LBID] {
+				seen[r.LBID] = true
+				out = append(out, r.LBID)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// withGroups loads the target groups of r's forward actions, like the repository. Callers hold f.mu.
+func (f *fakeRepo) withGroups(r routes.CaddyRoute) routes.CaddyRoute {
+	load := func(a *routes.Action) {
+		a.TargetGroup = nil
+		if g, ok := f.groups[a.TargetGroupID]; ok && a.Type == routes.ActionForward && g.ProjectID == f.projectOf(r.LBID) {
+			c := *g
+			c.Targets = append([]targetgroups.Target(nil), g.Targets...)
+			a.TargetGroup = &c
+		}
+	}
+	load(&r.DefaultAction)
+	for i := range r.Rules {
+		load(&r.Rules[i].Action)
+	}
+	return r
 }
 
 func (f *fakeRepo) ListLBIDs(context.Context) ([]string, error) {
@@ -70,6 +161,9 @@ func (f *fakeRepo) LockChanges(ctx context.Context, _ string) error {
 	tx, ok := ctx.Value(fakeTxKey{}).(*fakeTx)
 	if !ok {
 		return errors.New("LockChanges outside WithTx")
+	}
+	if tx.locked {
+		return nil // already held by this transaction
 	}
 	f.changeLock.Lock()
 	tx.locked = true
@@ -118,7 +212,7 @@ func (f *fakeRepo) revisionsOf(lbID string) []routes.ConfigRevision {
 func clone(r routes.CaddyRoute) routes.CaddyRoute {
 	r.Domains = append([]string(nil), r.Domains...)
 	r.ListenPorts = append([]string(nil), r.ListenPorts...)
-	r.Pool.Targets = append([]routes.UpstreamTarget(nil), r.Pool.Targets...)
+	r.Rules = append([]routes.Rule(nil), r.Rules...)
 	return r
 }
 
@@ -156,6 +250,9 @@ func (f *fakeRepo) SaveRoute(ctx context.Context, r *routes.CaddyRoute) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	onRollback(ctx, f.restoreRoute(r.ID))
+	if _, ok := f.order[r.ID]; !ok {
+		f.order[r.ID] = len(f.order)
+	}
 	f.routes[r.ID] = clone(*r)
 	return nil
 }
@@ -167,7 +264,7 @@ func (f *fakeRepo) GetRouteByID(_ context.Context, lbID, id string) (*routes.Cad
 	if !ok || r.LBID != lbID {
 		return nil, routes.ErrRouteNotFound
 	}
-	c := clone(r)
+	c := f.withGroups(clone(r))
 	return &c, nil
 }
 
@@ -177,10 +274,11 @@ func (f *fakeRepo) ListActiveRoutes(_ context.Context, lbID string) ([]routes.Ca
 	out := []routes.CaddyRoute{}
 	for _, r := range f.routes {
 		if r.IsActive && r.LBID == lbID {
-			out = append(out, clone(r))
+			out = append(out, f.withGroups(clone(r)))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	// Like the repository: oldest first.
+	sort.Slice(out, func(i, j int) bool { return f.order[out[i].ID] < f.order[out[j].ID] })
 	return out, nil
 }
 
@@ -259,9 +357,9 @@ func newService() (*routes.Service, *fakeRepo, *fakeValidator) {
 
 func validRequest(name, host string) routes.CreateRouteRequest {
 	return routes.CreateRouteRequest{
-		Name:    name,
-		Domains: []string{host},
-		Targets: []routes.UpstreamTarget{{Dial: "10.0.0.15:8080"}},
+		Name:          name,
+		Domains:       []string{host},
+		DefaultAction: routes.Action{Type: routes.ActionForward, TargetGroupID: "tg-web"},
 	}
 }
 
@@ -408,8 +506,15 @@ func TestCreateRoute_DuplicateHostConflicts(t *testing.T) {
 	}
 
 	// Same host on a different port is fine.
-	req := validRequest("third", "api.example.com")
-	req.ListenPorts = []string{":8080"}
+	if _, err := svc.CreateRoute(context.Background(), lbA, func() routes.CreateRouteRequest {
+		r := validRequest("tls-only", "tls.example.com")
+		r.ListenPorts = []string{":443"}
+		return r
+	}()); err != nil {
+		t.Fatal(err)
+	}
+	req := validRequest("plain-only", "tls.example.com")
+	req.ListenPorts = []string{":80"}
 	if _, err := svc.CreateRoute(context.Background(), lbA, req); err != nil {
 		t.Fatalf("expected a different port to be allowed: %v", err)
 	}
@@ -417,15 +522,38 @@ func TestCreateRoute_DuplicateHostConflicts(t *testing.T) {
 
 func TestCreateRoute_Validation(t *testing.T) {
 	cases := map[string]func(r *routes.CreateRouteRequest){
-		"bad policy":          func(r *routes.CreateRouteRequest) { r.SelectionPolicy = "fastest" },
-		"dial without port":   func(r *routes.CreateRouteRequest) { r.Targets[0].Dial = "10.0.0.1:" },
-		"negative weight":     func(r *routes.CreateRouteRequest) { r.Targets[0].Weight = -5 },
+		"no default action": func(r *routes.CreateRouteRequest) { r.DefaultAction = routes.Action{} },
+		"unknown action":    func(r *routes.CreateRouteRequest) { r.DefaultAction.Type = "teleport" },
+		"forward no group":  func(r *routes.CreateRouteRequest) { r.DefaultAction.TargetGroupID = "" },
+		"redirect no url":   func(r *routes.CreateRouteRequest) { r.DefaultAction = routes.Action{Type: "redirect"} },
+		"redirect relative": func(r *routes.CreateRouteRequest) { r.DefaultAction = redirectTo("/elsewhere") },
+		"redirect bad status": func(r *routes.CreateRouteRequest) {
+			r.DefaultAction = redirectTo("https://x.example.com")
+			r.DefaultAction.Redirect.StatusCode = 200
+		},
+		"placeholder in url": func(r *routes.CreateRouteRequest) {
+			r.DefaultAction = redirectTo("https://x.example.com/{env.DATAPLANE_TOKEN}")
+		},
+		"placeholder in body": func(r *routes.CreateRouteRequest) { r.DefaultAction = fixed(200, "{env.DATAPLANE_TOKEN}") },
+		"fixed bad status":    func(r *routes.CreateRouteRequest) { r.DefaultAction = fixed(99, "") },
+		"rule without match":  func(r *routes.CreateRouteRequest) { r.Rules = []routes.Rule{{Priority: 1, Action: r.DefaultAction}} },
+		"rule priority zero":  func(r *routes.CreateRouteRequest) { r.Rules = []routes.Rule{pathRule(0, "/a", "tg-api")} },
+		"same priority": func(r *routes.CreateRouteRequest) {
+			r.Rules = []routes.Rule{pathRule(5, "/a", "tg-api"), pathRule(5, "/b", "tg-api")}
+		},
+		"relative path": func(r *routes.CreateRouteRequest) { r.Rules = []routes.Rule{pathRule(1, "api/*", "tg-api")} },
+		"unknown method": func(r *routes.CreateRouteRequest) {
+			r.Rules = []routes.Rule{{Priority: 1, Match: routes.Match{Methods: []string{"FETCH"}}, Action: r.DefaultAction}}
+		},
+		"placeholder header": func(r *routes.CreateRouteRequest) {
+			r.Rules = []routes.Rule{{Priority: 1, Match: routes.Match{Headers: map[string][]string{"X-A": {"{env.X}"}}}, Action: r.DefaultAction}}
+		},
+		"port not served":     func(r *routes.CreateRouteRequest) { r.ListenPorts = []string{":8080"} },
 		"domain with path":    func(r *routes.CreateRouteRequest) { r.Domains = []string{"api.example.com/v1"} },
 		"bad port":            func(r *routes.CreateRouteRequest) { r.ListenPorts = []string{":99999"} },
 		"reserved healthport": func(r *routes.CreateRouteRequest) { r.ListenPorts = []string{routes.HealthPort} },
 		"name too long":       func(r *routes.CreateRouteRequest) { r.Name = strings.Repeat("a", 129) },
 		"bad waf mode":        func(r *routes.CreateRouteRequest) { r.WAF.EngineMode = "Maybe" },
-		"duplicate target":    func(r *routes.CreateRouteRequest) { r.Targets = append(r.Targets, r.Targets[0]) },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -775,5 +903,154 @@ func TestLatestRevision_UnknownLBHasNone(t *testing.T) {
 	}
 	if svc.CurrentRevision("lb-unknown") != nil {
 		t.Fatalf("an unknown load balancer must not be kept in memory")
+	}
+}
+
+func redirectTo(url string) routes.Action {
+	return routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: url}}
+}
+
+func fixed(status int, body string) routes.Action {
+	return routes.Action{Type: routes.ActionFixedResponse, FixedResponse: &routes.FixedResponseConfig{StatusCode: status, Body: body}}
+}
+
+func pathRule(priority int, path, group string) routes.Rule {
+	return routes.Rule{Priority: priority, Match: routes.Match{Paths: []string{path}}, Action: routes.Action{Type: routes.ActionForward, TargetGroupID: group}}
+}
+
+// Rules are stored sorted by priority, with their actions; the compiled config tries them in
+// that order and ends with the default action.
+func TestCreateRoute_RulesByPriority(t *testing.T) {
+	svc, repo, _ := newService()
+	req := validRequest("shop", "shop.example.com")
+	req.Rules = []routes.Rule{
+		{Priority: 20, Match: routes.Match{Paths: []string{"/old"}, Methods: []string{"get"}}, Action: redirectTo("https://new.example.com")},
+		pathRule(10, "/api/*", "tg-api"),
+	}
+	route, err := svc.CreateRoute(context.Background(), lbA, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(route.Rules) != 2 || route.Rules[0].Priority != 10 || route.Rules[1].Match.Methods[0] != "GET" || route.Rules[1].Action.Redirect.StatusCode != 302 {
+		t.Fatalf("expected rules sorted, normalized and defaulted, got %+v", route.Rules)
+	}
+	cfg := svc.CurrentRevision(lbA).CompiledJSON
+	api, old, def := strings.Index(cfg, "10.0.0.21:8080"), strings.Index(cfg, "https://new.example.com"), strings.Index(cfg, "10.0.0.15:8080")
+	if api < 0 || old < api || def < old {
+		t.Fatalf("expected rule 10, rule 20, then the default in the config:\n%s", cfg)
+	}
+	if !slices.Contains(repo.shared, "target-group/tg-api") || !slices.Contains(repo.shared, "target-group/tg-web") {
+		t.Fatalf("expected the change to hold the shared lock of each group it compiles with, got %v", repo.shared)
+	}
+}
+
+// A route can only forward to target groups of its load balancer's project.
+func TestCreateRoute_TargetGroupOfAnotherProject(t *testing.T) {
+	svc, repo, _ := newService()
+	for _, id := range []string{"tg-other", "tg-missing"} {
+		req := validRequest("x", "x.example.com")
+		req.DefaultAction.TargetGroupID = id
+		if _, err := svc.CreateRoute(context.Background(), lbA, req); !apperror.HasCode(err, apperror.CodeValidation) {
+			t.Fatalf("%s: expected VALIDATION_ERROR, got %v", id, err)
+		}
+	}
+	if len(repo.routes) != 0 || len(repo.revisions) != 0 {
+		t.Fatal("a refused route must leave nothing behind")
+	}
+}
+
+// A route saved before :80/:443 became the only served ports keeps its port on update.
+func TestUpdateRoute_KeepsOldCustomPort(t *testing.T) {
+	svc, repo, _ := newService()
+	route, err := svc.CreateRoute(context.Background(), lbA, validRequest("old", "old.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := repo.routes[route.ID]
+	r.ListenPorts = []string{":8080"}
+	repo.routes[route.ID] = r
+
+	if _, err := svc.PatchRoute(context.Background(), lbA, route.ID, routes.PatchRouteRequest{Name: strPtr("still-old")}); err != nil {
+		t.Fatalf("expected the saved custom port to stay allowed, got %v", err)
+	}
+	if _, err := svc.PatchRoute(context.Background(), lbA, route.ID, routes.PatchRouteRequest{ListenPorts: &[]string{":8080", ":9090"}}); !apperror.HasCode(err, apperror.CodeValidation) {
+		t.Fatalf("expected a new custom port to be refused, got %v", err)
+	}
+	if _, err := svc.PatchRoute(context.Background(), lbA, route.ID, routes.PatchRouteRequest{ListenPorts: &[]string{":0080"}}); err != nil {
+		t.Fatalf("expected :0080 to count as :80, got %v", err)
+	}
+	if got := repo.routes[route.ID].ListenPorts; len(got) != 1 || got[0] != ":80" {
+		t.Fatalf("expected the port stored as :80, got %v", got)
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+// A wildcard created earlier takes an exact domain's traffic: the later route is warned.
+func TestCreateRoute_WarnsWhenAWildcardShadowsADomain(t *testing.T) {
+	svc, _, _ := newService()
+	if _, err := svc.CreateRoute(context.Background(), lbA, validRequest("all", "*.example.com")); err != nil {
+		t.Fatal(err)
+	}
+	route, err := svc.CreateRoute(context.Background(), lbA, validRequest("api", "api.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(route.Warnings) != 2 || !strings.Contains(route.Warnings[0], `never to route "api"`) {
+		t.Fatalf("expected a warning per port, got %v", route.Warnings)
+	}
+	other, err := svc.CreateRoute(context.Background(), lbA, validRequest("deep", "a.b.example.com"))
+	if err != nil || len(other.Warnings) != 0 {
+		t.Fatalf("* covers one label only: expected no warning, got %v %v", other, err)
+	}
+}
+
+// Changing a target group publishes to every load balancer that uses it, in one go; a
+// rejected config on any of them changes nothing anywhere.
+func TestApplyTargetGroup_AllOrNothing(t *testing.T) {
+	svc, repo := newTwoLBService(t)
+	for _, lb := range []string{lbA, lbB} {
+		if _, err := svc.CreateRoute(context.Background(), lb, validRequest("web", "web.example.com")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := validRequest("api", "api.example.com")
+	other.DefaultAction.TargetGroupID = "tg-api"
+	if _, err := svc.CreateRoute(context.Background(), lbA, other); err != nil {
+		t.Fatal(err)
+	}
+	before := map[string]int{lbA: len(repo.revisionsOf(lbA)), lbB: len(repo.revisionsOf(lbB))}
+
+	change := func(ip string) func(ctx context.Context) error {
+		return func(ctx context.Context) error {
+			repo.mu.Lock()
+			defer repo.mu.Unlock()
+			old := repo.groups["tg-web"].Targets
+			onRollback(ctx, func() { repo.groups["tg-web"].Targets = old })
+			repo.groups["tg-web"].Targets = []targetgroups.Target{{IP: ip, Weight: 1}}
+			return nil
+		}
+	}
+	if err := svc.ApplyTargetGroup(context.Background(), "tg-web", change("10.0.0.99")); err != nil {
+		t.Fatal(err)
+	}
+	for _, lb := range []string{lbA, lbB} {
+		revs := repo.revisionsOf(lb)
+		last := revs[len(revs)-1]
+		if len(revs) != before[lb]+1 || last.Trigger != routes.TriggerTargetGroup || !strings.Contains(last.CompiledJSON, "10.0.0.99:8080") {
+			t.Fatalf("%s: expected one new target-group revision with the new target, got %d revisions", lb, len(revs)-before[lb])
+		}
+	}
+
+	svc2, _, v := routes.NewService(repo, caddy.NewCompiler(settings), &fakeValidator{reject: errors.New("bad")}), 0, 0
+	_ = v
+	if err := svc2.ApplyTargetGroup(context.Background(), "tg-web", change("10.0.0.100")); !apperror.HasCode(err, routes.CodeConfigRejected) {
+		t.Fatalf("expected CONFIG_REJECTED, got %v", err)
+	}
+	if ip := repo.groups["tg-web"].Targets[0].IP; ip != "10.0.0.99" {
+		t.Fatalf("a rejected config must undo the group change, got %s", ip)
+	}
+	if got := len(repo.revisionsOf(lbA)) + len(repo.revisionsOf(lbB)); got != before[lbA]+before[lbB]+2 {
+		t.Fatalf("a rejected change must publish nothing, got %d revisions", got)
 	}
 }

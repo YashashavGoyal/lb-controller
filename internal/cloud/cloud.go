@@ -59,6 +59,14 @@ type Network struct {
 	Subnets []string `json:"subnets"`
 }
 
+// Server is one of the project's VMs, as a target group can use it: its address on one network.
+type Server struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	IP     string `json:"ip"`     // its fixed IP on the network asked for
+	Status string `json:"status"` // e.g. ACTIVE, SHUTOFF
+}
+
 // SecurityGroup is a Neutron security group of the project.
 type SecurityGroup struct {
 	ID          string              `json:"id"`
@@ -163,6 +171,9 @@ type Provider interface {
 	Networks(ctx context.Context, projectID, regionID string) ([]Network, error)
 	// CheckNetwork returns a *UserError unless networkID is one of Networks.
 	CheckNetwork(ctx context.Context, projectID, regionID, networkID string) error
+	// Servers lists the project's VMs with an address on networkID, for target groups. Load
+	// balancer VMs made by lb-controller are left out.
+	Servers(ctx context.Context, projectID, regionID, networkID string) ([]Server, error)
 	// SecurityGroups lists the project's own security groups.
 	SecurityGroups(ctx context.Context, projectID, regionID string) ([]SecurityGroup, error)
 	// SecurityGroup returns the project's group id, or nil if there is no such group in the

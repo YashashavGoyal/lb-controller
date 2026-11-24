@@ -1,6 +1,6 @@
 # Enterprise L7 Load Balancer & Coraza WAF Control Plane (`lb-controller`)
 
-An industrial-grade, production-ready Control Plane for orchestrating Layer 7 Load Balancing, Upstream Pools, and Real-Time **Coraza WAF (OWASP Core Rule Set + SecLang)** on a bare-metal Rocky Linux 10 VM running Caddy on K3s.
+An industrial-grade, production-ready Control Plane for orchestrating Layer 7 Load Balancing, Target Groups, Routing Rules, and Real-Time **Coraza WAF (OWASP Core Rule Set + SecLang)** on a bare-metal Rocky Linux 10 VM running Caddy on K3s.
 
 ---
 
@@ -13,7 +13,8 @@ Each tenant gets its own LB VM (Rocky 10, K3s, 2 Caddy + Coraza pods) that pulls
 ### Production Guarantees
 - **Validated Before Publishing**: Every change is compiled and checked with the same Caddy + Coraza code the pods run. An invalid SecLang rule returns 422 and nothing is saved.
 - **Atomic Revisions**: The change and its new config revision are saved in one database transaction. Pods only ever fetch committed, valid revisions.
-- **Ports**: Use `:80` and `:443` only for now. The API accepts other ports, but the LB VM exposes only 80 and 443, so routes on other ports get no traffic (roadmap H3).
+- **Two-Layer Routing**: Target groups hold backends (protocol, port, network, algorithm and health check set once; VMs picked from the project). Routes forward to them by rules on path, method, header and query, in priority order, with a default action; rules can also redirect or answer with a fixed response. See [docs/target-groups.md](docs/target-groups.md).
+- **Ports**: Routes may only add `:80` and `:443`, the ports the LB VM serves (roadmap H3); routes saved earlier with another port keep it.
 - **Clear Answer for Unknown Hosts**: On each port, routes with domains match first, then the port's catch-all route (a route without domains) if there is one. A hostname that nothing serves gets `404 No route for this host` instead of an empty 200, so a domain pointed at the LB without a route is obvious.
 - **Pull-Based Rollout**: Pods fetch the newest revision every `DATAPLANE_POLL_INTERVAL` (default 5s). New and restarted pods configure themselves; Caddy reloads in memory without dropping connections, and skips the reload when nothing changed.
 - **Survives Controller Outages**: Each pod saves its last good config and starts from it (`caddy run --resume`), so traffic keeps flowing while the controller or database is down.
@@ -38,7 +39,7 @@ Every `/api/v1/lbs` endpoint needs `?project_id=<OpenStack project ID>&region_id
 | `PUT` | `/api/v1/lbs/{lb_id}/security-groups` | Replace the groups on the LB's VM port (1 to 10; only while `ACTIVE`). Idempotent; applies at once |
 | `POST` | `/api/v1/lbs/{lb_id}/security-groups/{sg_id}` | Attach a group. Idempotent (already attached: `changed=false`) |
 | `DELETE` | `/api/v1/lbs/{lb_id}/security-groups/{sg_id}` | Remove a group (not deleted). Idempotent; never the last one |
-| `POST` | `/api/v1/lbs/{lb_id}/routes` | Create a route + upstream pool + Coraza WAF policy |
+| `POST` | `/api/v1/lbs/{lb_id}/routes` | Create a route: domains, ports, rules, default action and Coraza WAF policy |
 | `GET` | `/api/v1/lbs/{lb_id}/routes` | List the load balancer's active routes |
 | `GET` | `/api/v1/lbs/{lb_id}/routes/{id}` | Get a route |
 | `PUT` | `/api/v1/lbs/{lb_id}/routes/{id}` | Replace a route |
@@ -47,6 +48,12 @@ Every `/api/v1/lbs` endpoint needs `?project_id=<OpenStack project ID>&region_id
 | `GET` | `/api/v1/lbs/{lb_id}/preview` | The config the load balancer's pods should be running (newest revision) |
 | `GET` | `/api/v1/lbs/{lb_id}/revisions` | Recent published config revisions of the load balancer |
 | `GET` | `/api/v1/lbs/{lb_id}/pods` | Which revision each pod of the load balancer runs, and stale pods |
+| `GET` | `/api/v1/target-groups` | The project's target groups, with targets and the routes using them |
+| `POST` | `/api/v1/target-groups` | Create a target group (protocol, port, network, algorithm, health check, targets) |
+| `GET` | `/api/v1/target-groups/{tg_id}` | One target group |
+| `PUT` | `/api/v1/target-groups/{tg_id}` | Replace it; publishes to every load balancer using it, all or nothing |
+| `DELETE` | `/api/v1/target-groups/{tg_id}` | Delete it (409 while a route uses it) |
+| `GET` | `/api/v1/servers?network_id=…` | The project's VMs on a network, to pick targets from |
 | `GET` | `/api/v1/security-groups` | The project's security groups with all their rules (in and out) |
 | `POST` | `/api/v1/security-groups` | Create a security group with rules in the project, to pass in `security_group_ids` |
 | `GET` | `/api/v1/security-groups/{sg_id}` | One group with its rules and the ports that use it |
@@ -94,7 +101,8 @@ internal/tenant/      → project_id / region_id scope of each request, checked 
 internal/handlers/    → health probes, API docs
 pkg/logger/           → JSON logging
 src/modules/lbs/      → load balancers per project (models, repository, service, handler, routes)
-src/modules/routes/   → routes + config revisions of one load balancer
+src/modules/routes/   → routes (rules, actions) + config revisions of one load balancer
+src/modules/targetgroups/ → target groups of a project (backends routes forward to)
 src/modules/dataplane → config delivery to pods + rollout tracking
 ```
 
@@ -126,18 +134,30 @@ lb-controller runs behind the platform's main server, which handles user auth (J
 curl -X POST "http://localhost:8080/api/v1/lbs?project_id=$PROJECT_ID&region_id=1" \
   -H "Content-Type: application/json" -d '{"name": "customer-portal"}'
 
-# 2. Add a route to it
+# 2. Create a target group with the backend servers (save the returned id as TG_ID)
+curl -X POST "http://localhost:8080/api/v1/target-groups?project_id=$PROJECT_ID&region_id=1" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "portal-servers",
+    "protocol": "HTTP",
+    "port": 8080,
+    "network_id": "'$NETWORK_ID'",
+    "algorithm": "least_conn",
+    "health_check": { "path": "/healthz" },
+    "targets": [ { "server_id": "'$VM1_ID'" }, { "ip": "10.0.0.16" } ]
+  }'
+
+# 3. Add a route to the load balancer: /api/* to the group, everything else a 404
 curl -X POST "http://localhost:8080/api/v1/lbs/$LB_ID/routes?project_id=$PROJECT_ID&region_id=1" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "customer-portal",
     "domains": ["app.mycompany.internal"],
     "listen_ports": [":80", ":443"],
-    "selection_policy": "least_conn",
-    "targets": [
-      { "dial": "10.0.0.15:8080", "weight": 100 },
-      { "dial": "10.0.0.16:8080", "weight": 100 }
+    "rules": [
+      { "priority": 10, "match": { "paths": ["/api/*"] }, "action": { "type": "forward", "target_group_id": "'$TG_ID'" } }
     ],
+    "default_action": { "type": "fixed_response", "fixed_response": { "status_code": 404, "body": "Not here" } },
     "waf": {
       "engine_mode": "On",
       "enable_crs": true,

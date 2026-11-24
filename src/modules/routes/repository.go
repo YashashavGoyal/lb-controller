@@ -7,8 +7,10 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/lb/control-plane/internal/database"
+	"github.com/lb/control-plane/src/modules/targetgroups"
 )
 
 var _ Store = (*Repository)(nil)
@@ -16,11 +18,12 @@ var _ Store = (*Repository)(nil)
 // Repository is the PostgreSQL implementation of Store. It holds SQL only; business rules
 // live in Service.
 type Repository struct {
-	db *database.DB
+	db  *database.DB
+	tgs *targetgroups.Repository
 }
 
 func NewRepository(db *database.DB) *Repository {
-	return &Repository{db: db}
+	return &Repository{db: db, tgs: targetgroups.NewRepository(db)}
 }
 
 func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
@@ -29,6 +32,12 @@ func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) er
 
 func (r *Repository) LockChanges(ctx context.Context, lbID string) error {
 	return r.db.LockChanges(ctx, lbID)
+}
+
+// LockShared takes key's change lock in shared mode until the transaction ends: many route
+// changes may hold a target group's lock at once, while a change to the group waits for them.
+func (r *Repository) LockShared(ctx context.Context, key string) error {
+	return r.db.LockShared(ctx, key)
 }
 
 // ListLBIDs returns the ID of every load balancer.
@@ -40,7 +49,63 @@ func (r *Repository) ListLBIDs(ctx context.Context) ([]string, error) {
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// SaveRoute saves a route, pool, targets, and WAF policy atomically.
+// TargetGroupIDsOfLB returns the target groups lbID's routes forward to.
+func (r *Repository) TargetGroupIDsOfLB(ctx context.Context, lbID string) ([]string, error) {
+	rows, err := r.db.Conn(ctx).Query(ctx, `
+		SELECT default_target_group_id FROM caddy_routes WHERE lb_id = $1 AND default_target_group_id IS NOT NULL
+		UNION
+		SELECT rr.target_group_id FROM route_rules rr JOIN caddy_routes c ON c.id = rr.route_id
+		WHERE c.lb_id = $1 AND rr.target_group_id IS NOT NULL
+		ORDER BY 1`, lbID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// LBsUsingTargetGroup returns the load balancers with a route that forwards to group id.
+func (r *Repository) LBsUsingTargetGroup(ctx context.Context, id string) ([]string, error) {
+	return r.tgs.LBsUsing(ctx, id)
+}
+
+// actionColumns returns how an action is stored: its type, target group (NULL unless forward)
+// and the redirect or fixed-response settings as JSON.
+func actionColumns(a Action) (string, *string, []byte, error) {
+	var tg *string
+	var cfg any = map[string]any{}
+	switch a.Type {
+	case ActionForward:
+		id := a.TargetGroupID
+		tg = &id
+	case ActionRedirect:
+		cfg = a.Redirect
+	case ActionFixedResponse:
+		cfg = a.FixedResponse
+	}
+	b, err := json.Marshal(cfg)
+	return a.Type, tg, b, err
+}
+
+// parseAction rebuilds a stored action.
+func parseAction(typ string, tg *string, cfg []byte) (Action, error) {
+	a := Action{Type: typ}
+	var err error
+	switch typ {
+	case ActionForward:
+		if tg != nil {
+			a.TargetGroupID = *tg
+		}
+	case ActionRedirect:
+		a.Redirect = &RedirectConfig{}
+		err = json.Unmarshal(cfg, a.Redirect)
+	case ActionFixedResponse:
+		a.FixedResponse = &FixedResponseConfig{}
+		err = json.Unmarshal(cfg, a.FixedResponse)
+	}
+	return a, err
+}
+
+// SaveRoute saves a route, its rules and WAF policy atomically.
 func (r *Repository) SaveRoute(ctx context.Context, route *CaddyRoute) error {
 	tx, err := r.db.Conn(ctx).Begin(ctx)
 	if err != nil {
@@ -56,42 +121,47 @@ func (r *Repository) SaveRoute(ctx context.Context, route *CaddyRoute) error {
 	if err != nil {
 		return err
 	}
+	actType, actTG, actCfg, err := actionColumns(route.DefaultAction)
+	if err != nil {
+		return err
+	}
 
 	routeQuery := `
-		INSERT INTO caddy_routes (id, lb_id, name, domains, listen_ports, is_active, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO caddy_routes (id, lb_id, name, domains, listen_ports, is_active, created_at, updated_at,
+			default_action, default_target_group_id, default_action_config)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (id) DO UPDATE SET
 			name = EXCLUDED.name,
 			domains = EXCLUDED.domains,
 			listen_ports = EXCLUDED.listen_ports,
 			is_active = EXCLUDED.is_active,
-			updated_at = EXCLUDED.updated_at
+			updated_at = EXCLUDED.updated_at,
+			default_action = EXCLUDED.default_action,
+			default_target_group_id = EXCLUDED.default_target_group_id,
+			default_action_config = EXCLUDED.default_action_config
 		WHERE caddy_routes.lb_id = EXCLUDED.lb_id;
 	`
-	if _, err := tx.Exec(ctx, routeQuery, route.ID, route.LBID, route.Name, domainsJSON, portsJSON, route.IsActive, route.CreatedAt, route.UpdatedAt); err != nil {
-		return fmt.Errorf("failed to save route: %w", err)
+	if _, err := tx.Exec(ctx, routeQuery, route.ID, route.LBID, route.Name, domainsJSON, portsJSON, route.IsActive, route.CreatedAt, route.UpdatedAt,
+		actType, actTG, actCfg); err != nil {
+		return mapFKErr(err, "failed to save route")
 	}
 
-	poolQuery := `
-		INSERT INTO upstream_pools (id, route_id, name, selection_policy, health_check_path, health_check_interval)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (id) DO UPDATE SET
-			name = EXCLUDED.name,
-			selection_policy = EXCLUDED.selection_policy,
-			health_check_path = EXCLUDED.health_check_path,
-			health_check_interval = EXCLUDED.health_check_interval;
-	`
-	if _, err := tx.Exec(ctx, poolQuery, route.Pool.ID, route.ID, route.Pool.Name, route.Pool.SelectionPolicy, route.Pool.HealthCheckPath, route.Pool.HealthCheckInterval); err != nil {
-		return fmt.Errorf("failed to save upstream pool: %w", err)
-	}
-
-	// Replace targets, keeping the caller's order (it matters for the "first" policy).
-	if _, err := tx.Exec(ctx, `DELETE FROM upstream_targets WHERE pool_id = $1`, route.Pool.ID); err != nil {
+	// Replace the rules.
+	if _, err := tx.Exec(ctx, `DELETE FROM route_rules WHERE route_id = $1`, route.ID); err != nil {
 		return err
 	}
-	for i, t := range route.Pool.Targets {
-		if _, err := tx.Exec(ctx, `INSERT INTO upstream_targets (id, pool_id, dial, weight, position) VALUES ($1, $2, $3, $4, $5)`, t.ID, route.Pool.ID, t.Dial, t.Weight, i); err != nil {
-			return fmt.Errorf("failed to insert target %s: %w", t.Dial, err)
+	for _, rule := range route.Rules {
+		matchJSON, err := json.Marshal(rule.Match)
+		if err != nil {
+			return err
+		}
+		typ, tg, cfg, err := actionColumns(rule.Action)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO route_rules (id, route_id, priority, match, action, target_group_id, action_config) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			rule.ID, route.ID, rule.Priority, matchJSON, typ, tg, cfg); err != nil {
+			return mapFKErr(err, fmt.Sprintf("failed to save rule %d", rule.Priority))
 		}
 	}
 
@@ -111,23 +181,32 @@ func (r *Repository) SaveRoute(ctx context.Context, route *CaddyRoute) error {
 	return tx.Commit(ctx)
 }
 
+// mapFKErr reports a missing target group (foreign key violation) as invalid input.
+func mapFKErr(err error, what string) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23503" {
+		return errInvalidRoute(errors.New("target group not found in this project"))
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
 const selectRoutes = `
 	SELECT r.id, r.lb_id, r.name, r.domains, r.listen_ports, r.is_active, r.created_at, r.updated_at,
-	       COALESCE(p.id, ''), COALESCE(p.name, ''), COALESCE(p.selection_policy, 'round_robin'), COALESCE(p.health_check_path, ''), COALESCE(p.health_check_interval, ''),
+	       r.default_action, r.default_target_group_id, r.default_action_config,
 	       COALESCE(w.id, ''), COALESCE(w.engine_mode, 'On'), COALESCE(w.enable_crs, true), COALESCE(w.custom_directives, ''), COALESCE(w.created_at, r.created_at), COALESCE(w.updated_at, r.updated_at)
 	FROM caddy_routes r
-	LEFT JOIN upstream_pools p ON r.id = p.route_id
 	LEFT JOIN waf_policies w ON r.id = w.route_id
 `
 
 func scanRoute(row pgx.Row) (CaddyRoute, error) {
 	var rt CaddyRoute
-	var domainsJSON, portsJSON []byte
-	var engineMode string
+	var domainsJSON, portsJSON, actCfg []byte
+	var engineMode, actType string
+	var actTG *string
 
 	err := row.Scan(
 		&rt.ID, &rt.LBID, &rt.Name, &domainsJSON, &portsJSON, &rt.IsActive, &rt.CreatedAt, &rt.UpdatedAt,
-		&rt.Pool.ID, &rt.Pool.Name, &rt.Pool.SelectionPolicy, &rt.Pool.HealthCheckPath, &rt.Pool.HealthCheckInterval,
+		&actType, &actTG, &actCfg,
 		&rt.WAF.ID, &engineMode, &rt.WAF.EnableCRS, &rt.WAF.CustomDirectives, &rt.WAF.CreatedAt, &rt.WAF.UpdatedAt,
 	)
 	if err != nil {
@@ -139,46 +218,75 @@ func scanRoute(row pgx.Row) (CaddyRoute, error) {
 	if err := json.Unmarshal(portsJSON, &rt.ListenPorts); err != nil {
 		return rt, fmt.Errorf("route %s has corrupt listen ports: %w", rt.ID, err)
 	}
-	rt.Pool.RouteID = rt.ID
+	if rt.DefaultAction, err = parseAction(actType, actTG, actCfg); err != nil {
+		return rt, fmt.Errorf("route %s has a corrupt default action: %w", rt.ID, err)
+	}
 	rt.WAF.RouteID = rt.ID
 	rt.WAF.EngineMode = WAFEngineMode(engineMode)
 	return rt, nil
 }
 
-// loadTargets fills in targets for all given routes with one query.
-func (r *Repository) loadTargets(ctx context.Context, routes []CaddyRoute) error {
-	byPool := make(map[string]*CaddyRoute, len(routes))
-	poolIDs := make([]string, 0, len(routes))
+// loadDetails fills in the rules of the given routes and the target groups their forward
+// actions use. A group outside the load balancer's project stays nil (the service rejects it).
+func (r *Repository) loadDetails(ctx context.Context, lbID string, routes []CaddyRoute) error {
+	byID := make(map[string]*CaddyRoute, len(routes))
+	ids := make([]string, 0, len(routes))
 	for i := range routes {
-		routes[i].Pool.Targets = []UpstreamTarget{}
-		if routes[i].Pool.ID != "" {
-			byPool[routes[i].Pool.ID] = &routes[i]
-			poolIDs = append(poolIDs, routes[i].Pool.ID)
-		}
+		routes[i].Rules = []Rule{}
+		byID[routes[i].ID] = &routes[i]
+		ids = append(ids, routes[i].ID)
 	}
-	if len(poolIDs) == 0 {
+	if len(ids) == 0 {
 		return nil
 	}
 
-	rows, err := r.db.Conn(ctx).Query(ctx, `SELECT id, pool_id, dial, weight FROM upstream_targets WHERE pool_id = ANY($1) ORDER BY pool_id, position, id`, poolIDs)
+	rows, err := r.db.Conn(ctx).Query(ctx, `SELECT id, route_id, priority, match, action, target_group_id, action_config
+		FROM route_rules WHERE route_id = ANY($1) ORDER BY route_id, priority`, ids)
 	if err != nil {
-		return fmt.Errorf("failed to load upstream targets: %w", err)
+		return fmt.Errorf("failed to load route rules: %w", err)
 	}
 	defer rows.Close()
-
 	for rows.Next() {
-		var tgt UpstreamTarget
-		if err := rows.Scan(&tgt.ID, &tgt.PoolID, &tgt.Dial, &tgt.Weight); err != nil {
-			return fmt.Errorf("failed to scan upstream target: %w", err)
+		var rule Rule
+		var routeID, typ string
+		var matchJSON, cfg []byte
+		var tg *string
+		if err := rows.Scan(&rule.ID, &routeID, &rule.Priority, &matchJSON, &typ, &tg, &cfg); err != nil {
+			return fmt.Errorf("failed to scan route rule: %w", err)
 		}
-		if rt := byPool[tgt.PoolID]; rt != nil {
-			rt.Pool.Targets = append(rt.Pool.Targets, tgt)
+		if err := json.Unmarshal(matchJSON, &rule.Match); err != nil {
+			return fmt.Errorf("rule %s has a corrupt match: %w", rule.ID, err)
+		}
+		if rule.Action, err = parseAction(typ, tg, cfg); err != nil {
+			return fmt.Errorf("rule %s has a corrupt action: %w", rule.ID, err)
+		}
+		byID[routeID].Rules = append(byID[routeID].Rules, rule)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+
+	var tgIDs []string
+	for i := range routes {
+		tgIDs = append(tgIDs, routes[i].TargetGroupIDs()...)
+	}
+	groups, err := r.tgs.ForLB(ctx, lbID, tgIDs)
+	if err != nil {
+		return fmt.Errorf("failed to load target groups: %w", err)
+	}
+	for i := range routes {
+		rt := &routes[i]
+		rt.DefaultAction.TargetGroup = groups[rt.DefaultAction.TargetGroupID]
+		for j := range rt.Rules {
+			rt.Rules[j].Action.TargetGroup = groups[rt.Rules[j].Action.TargetGroupID]
 		}
 	}
-	return rows.Err()
+	return nil
 }
 
-// ListActiveRoutes returns all routes currently configured to compile into Caddy JSON.
+// ListActiveRoutes returns all routes currently configured to compile into Caddy JSON, with
+// their rules and target groups.
 func (r *Repository) ListActiveRoutes(ctx context.Context, lbID string) ([]CaddyRoute, error) {
 	rows, err := r.db.Conn(ctx).Query(ctx, selectRoutes+` WHERE r.lb_id = $1 AND r.is_active = TRUE ORDER BY r.created_at ASC, r.id ASC`, lbID)
 	if err != nil {
@@ -199,13 +307,13 @@ func (r *Repository) ListActiveRoutes(ctx context.Context, lbID string) ([]Caddy
 	}
 	rows.Close()
 
-	if err := r.loadTargets(ctx, routes); err != nil {
+	if err := r.loadDetails(ctx, lbID, routes); err != nil {
 		return nil, err
 	}
 	return routes, nil
 }
 
-// GetRouteByID fetches a single route with its pool and WAF policy.
+// GetRouteByID fetches a single route with its rules and WAF policy.
 func (r *Repository) GetRouteByID(ctx context.Context, lbID, id string) (*CaddyRoute, error) {
 	rt, err := scanRoute(r.db.Conn(ctx).QueryRow(ctx, selectRoutes+` WHERE r.lb_id = $1 AND r.id = $2`, lbID, id))
 	if err != nil {
@@ -216,13 +324,13 @@ func (r *Repository) GetRouteByID(ctx context.Context, lbID, id string) (*CaddyR
 	}
 
 	routes := []CaddyRoute{rt}
-	if err := r.loadTargets(ctx, routes); err != nil {
+	if err := r.loadDetails(ctx, lbID, routes); err != nil {
 		return nil, err
 	}
 	return &routes[0], nil
 }
 
-// DeleteRoute removes a route; its pool, targets and WAF policy cascade.
+// DeleteRoute removes a route; its rules and WAF policy cascade.
 func (r *Repository) DeleteRoute(ctx context.Context, lbID, id string) error {
 	tag, err := r.db.Conn(ctx).Exec(ctx, `DELETE FROM caddy_routes WHERE lb_id = $1 AND id = $2`, lbID, id)
 	if err != nil {

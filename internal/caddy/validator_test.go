@@ -11,17 +11,41 @@ import (
 
 func validatorRoute(directives string) []routes.CaddyRoute {
 	return []routes.CaddyRoute{{
-		ID:          "route-1",
-		Name:        "api",
-		Domains:     []string{"api.example.com"},
-		ListenPorts: []string{":80"},
-		IsActive:    true,
-		Pool: routes.UpstreamPool{
-			SelectionPolicy: "round_robin",
-			Targets:         []routes.UpstreamTarget{{Dial: "10.0.0.15:8080", Weight: 100}},
-		},
-		WAF: routes.WAFPolicy{EngineMode: routes.WAFModeOn, EnableCRS: true, CustomDirectives: directives},
+		ID:            "route-1",
+		Name:          "api",
+		Domains:       []string{"api.example.com"},
+		ListenPorts:   []string{":80"},
+		IsActive:      true,
+		DefaultAction: fwd("round_robin", 8080, "10.0.0.15"),
+		WAF:           routes.WAFPolicy{EngineMode: routes.WAFModeOn, EnableCRS: true, CustomDirectives: directives},
 	}}
+}
+
+// Everything the new routing can produce loads in real Caddy: rules with every matcher,
+// redirects, fixed responses, health checks, HTTPS targets, IPv6 targets, empty groups.
+func TestValidator_RulesAndTargetGroups(t *testing.T) {
+	https := fwd("weighted_round_robin", 8443, "10.0.0.7", "fd00::7")
+	https.TargetGroup.Protocol = "HTTPS"
+	empty := fwd("round_robin", 80)
+	noChecks := fwd("least_conn", 80, "10.0.0.8")
+	noChecks.TargetGroup.HealthCheck.Path = ""
+	route := routes.CaddyRoute{ID: "r1", Name: "shop", IsActive: true, Domains: []string{"shop.example.com"}, ListenPorts: []string{":80", ":443"},
+		WAF:           routes.WAFPolicy{EngineMode: routes.WAFModeDetectionOnly, EnableCRS: true},
+		DefaultAction: noChecks,
+		Rules: []routes.Rule{
+			{Priority: 1, Match: routes.Match{Paths: []string{"/api/*", "*.json"}, Methods: []string{"GET", "POST"}}, Action: https},
+			{Priority: 2, Match: routes.Match{Headers: map[string][]string{"X-Beta": {"1", "yes*"}}, Query: map[string][]string{"v": {"2"}}}, Action: empty},
+			{Priority: 3, Match: routes.Match{Paths: []string{"/old/*"}}, Action: routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: "https://new.example.com", StatusCode: 308, KeepPath: true}}},
+			{Priority: 4, Match: routes.Match{Paths: []string{"/maintenance"}}, Action: routes.Action{Type: routes.ActionFixedResponse, FixedResponse: &routes.FixedResponseConfig{StatusCode: 503, ContentType: "text/html", Body: "<h1>Back soon</h1>"}}},
+		},
+	}
+	cfg, err := caddy.NewCompiler(testSettings).CompileJSON("lb-test", []routes.CaddyRoute{route}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := caddy.NewValidator().Validate(cfg); err != nil {
+		t.Fatalf("expected the config to load in Caddy, got %v\n%s", err, cfg)
+	}
 }
 
 // The validator runs real Caddy + Coraza provisioning, so it catches what a pod would reject.

@@ -32,7 +32,7 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 | 9 | LB VM with 2 Caddy + Coraza pods | 🟡 | `setup.sh` installs K3s and 2 pods; becomes the golden image in #16 |
 | 10 | Multi-tenancy: each project sees and changes only its own LBs | ✅ | `project_id` and `region_id` query parameters (like the platform's cloud APIs); `lbs` table; routes, revisions and pods belong to an `lb_id` |
 | 11 | Signed ticket per VM for config polls | 🟡 | Today every pod shares one `DATAPLANE_TOKEN` |
-| 12 | Active health checks on backends | 🟡 | Health check path and interval are stored but not yet sent to Caddy |
+| 12 | Active health checks on backends | ✅ | Per target group: path, interval, timeout, healthy and unhealthy thresholds, compiled into Caddy ([target-groups.md](target-groups.md)) |
 | 13 | Backend health in the console | ❌ | Pods report it on each poll; needs #12 |
 | 14 | Vector on the LB VM ships logs to ClickHouse, with a log view in the console | ❌ | |
 | 15 | Watchdog detects a down LB VM | ❌ | Polls stop and `/healthz` on the floating IP fails |
@@ -53,14 +53,14 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 | --- | --- | --- | --- |
 | 21 | Host / domain routing | ✅ | |
 | 22 | Algorithms: round robin, weighted, least connections, IP hash | ✅ | |
-| 23 | Path-based routing | ❌ | |
-| 24 | Header, method and query routing | ❌ | |
-| 25 | Passive health checks | ❌ | Active checks are #12 |
-| 26 | Redirects and URL rewrites | 🟡 | HTTP to HTTPS redirect works; custom redirects and rewrites do not |
-| 27 | Fixed custom responses (e.g. maintenance page) | ❌ | |
+| 23 | Path-based routing | ✅ | Route rules by priority, forwarding to target groups ([target-groups.md](target-groups.md)) |
+| 24 | Header, method and query routing | ✅ | Same rules: all conditions must match |
+| 25 | Passive health checks | ✅ | Always on: a target failing the unhealthy threshold of requests within 30 s is left out for 30 s |
+| 26 | Redirects and URL rewrites | 🟡 | HTTP to HTTPS and rule redirects (301/302/303/307/308, keep path) work; rewrites do not |
+| 27 | Fixed custom responses (e.g. maintenance page) | ✅ | Rule or default action `fixed_response` |
 | 28 | Sticky sessions | ❌ | |
 | 29 | Connection draining | ❌ | Also used when pods restart or a VM is replaced |
-| 30 | Client IP headers (X-Forwarded-For, X-Real-IP) | 🟡 | X-Forwarded-For is sent; X-Real-IP is not |
+| 30 | Client IP headers (X-Forwarded-For, X-Real-IP) | ✅ | Both sent to targets |
 | 31 | Compression (gzip, zstd) | ❌ | |
 | 32 | HTTP/2, HTTP/3, WebSocket and gRPC | 🟡 | HTTP/2 and WebSocket work; HTTP/3 needs UDP 443 in the LB's security group (the LB's own group has it); gRPC needs a backend setting |
 
@@ -100,13 +100,13 @@ Found in code review on Nov 12, 2026. Parked so the features come first; each ha
 
 | # | Item | Status | Agreed fix |
 | --- | --- | --- | --- |
-| H1 | Backend targets can point at sensitive addresses (pod admin API, cloud metadata, K3s networks) | ❌ | Reject loopback, link-local, `0.0.0.0`/`::` and `10.42/10.43` targets; IP targets only until hostnames have a safe check |
+| H1 | Backend targets can point at sensitive addresses (pod admin API, cloud metadata, K3s networks) | ✅ | Reject loopback, link-local, `0.0.0.0`/`::` and `10.42/10.43` targets; IP targets only until hostnames have a safe check |
 | H2 | Caddy admin API on TCP `localhost:2019` | ❌ | Move it to a Unix socket in the pod. Change `lb-node.sh` (bootstrap, liveness check `test -S`, socket volume) **before** the controller, then re-run `lb-node.sh configure` on existing VMs |
-| H3 | Routes on ports other than 80/443 publish but get no traffic: the VM's K3s Service exposes only 80 and 443 | ❌ | Allow only `:80` and `:443` on create/update (saved routes untouched). Later: expose other ports on the VM |
+| H3 | Routes on ports other than 80/443 publish but get no traffic: the VM's K3s Service exposes only 80 and 443 | ✅ | Allow only `:80` and `:443` on create/update (saved routes untouched). Later: expose other ports on the VM |
 | H4 | Port `:2019` is not reserved | ✅ for now | Not reachable while H3 limits ports to 80/443. Re-check when other ports return (H2 also removes it) |
-| H5 | A wildcard domain (`*.customer.com`) created before an exact one (`api.customer.com`) on the same port takes its traffic | ❌ | Keep the order as created, but warn in the API response when a domain is shadowed |
-| H6 | Ports like `:0080` and `:80` count as different | ❌ | Store ports in canonical form (`:80`) |
-| H7 | Unknown hosts on `:80` get redirected to HTTPS (then a TLS error) when no route uses `:80` | ❌ | Always create the `:80` server with the 404 when any route uses `:443` |
+| H5 | A wildcard domain (`*.customer.com`) created before an exact one (`api.customer.com`) on the same port takes its traffic | ✅ | Keep the order as created, but warn in the API response when a domain is shadowed |
+| H6 | Ports like `:0080` and `:80` count as different | ✅ | Store ports in canonical form (`:80`) |
+| H7 | Unknown hosts on `:80` get redirected to HTTPS (then a TLS error) when no route uses `:80` | ✅ | Always create the `:80` server with the 404 when any route uses `:443` |
 | H8 | Requests that crash (panic) get no request log line | ❌ | Log the request even when it panics, with status 500 and the request ID |
 
 ### Later
@@ -114,7 +114,7 @@ Found in code review on Nov 12, 2026. Parked so the features come first; each ha
 | # | Feature | Status |
 | --- | --- | --- |
 | 48 | Roll back to an earlier config | ❌ |
-| 49 | Edit the LB's firewall rules | ✅ | Groups chosen at create, or a new group of the LB's own; rules added and deleted on the console's Security groups page, groups attached and detached on the LB's Security tab (and through the API); the own group is deleted with the LB unless kept |
+| 49 | Edit the LB's firewall rules | ✅ | Groups chosen at create, else a default group `lb-<name>` is made; rules added and deleted on the console's Security groups page, groups attached and detached on the LB's Security tab (and through the API). On delete the tenant ticks which of the LB's groups to delete too (none by default; a group something else uses can't be deleted). See [security-groups.md](security-groups.md) |
 | 50 | Canary and blue-green deployments | ❌ |
 | 51 | Failover to a backup target group | ❌ |
 | 52 | Rate limiting | ❌ |

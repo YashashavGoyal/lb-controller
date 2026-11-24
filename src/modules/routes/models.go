@@ -1,7 +1,11 @@
 // Package routes manages load-balancer routes and the config revisions published from them.
 package routes
 
-import "time"
+import (
+	"time"
+
+	"github.com/lb/control-plane/src/modules/targetgroups"
+)
 
 type WAFEngineMode string
 
@@ -17,23 +21,22 @@ const HTTPSPort = ":443"
 // HealthPort is reserved for the data-plane readiness check and cannot be used by routes.
 const HealthPort = ":9180"
 
+const maxNameLength = 128
+
+// Action types: what a rule or a route's default does with a request.
 const (
-	maxNameLength = 128
-	minWeight     = 1
-	maxWeight     = 1000
-	defaultWeight = 100
+	ActionForward       = "forward"        // proxy to a target group
+	ActionRedirect      = "redirect"       // answer with a redirect to another URL
+	ActionFixedResponse = "fixed_response" // answer with a fixed status and body
 )
 
-// SelectionPolicies lists the Caddy load-balancing policies the control plane accepts.
-var SelectionPolicies = []string{
-	"round_robin",
-	"weighted_round_robin",
-	"least_conn",
-	"ip_hash",
-	"uri_hash",
-	"random",
-	"first",
-}
+// Limits on rules.
+const (
+	maxRules     = 50
+	minPriority  = 1
+	maxPriority  = 50000
+	maxBodyBytes = 4096
+)
 
 // WAFPolicy defines Coraza WAF inspection parameters.
 type WAFPolicy struct {
@@ -46,37 +49,75 @@ type WAFPolicy struct {
 	UpdatedAt        time.Time     `json:"updated_at"`
 }
 
-// UpstreamTarget represents an individual backend IP:Port.
-type UpstreamTarget struct {
-	ID     string `json:"id"`
-	PoolID string `json:"pool_id"`
-	Dial   string `json:"dial" example:"10.0.0.15:8080" validate:"required"` // Backend host:port
-	Weight int    `json:"weight" minimum:"1" maximum:"1000" default:"100"`   // Used by weighted_round_robin
+// RedirectConfig is the setting of a redirect action.
+type RedirectConfig struct {
+	// Where to send the client, e.g. https://www.example.com
+	URL string `json:"url" example:"https://www.example.com"`
+	// 301, 302, 303, 307 or 308. Default 302.
+	StatusCode int `json:"status_code,omitempty" enums:"301,302,303,307,308" default:"302"`
+	// Append the request's path and query to url (https://www.example.com + /a?b=1).
+	KeepPath bool `json:"keep_path,omitempty"`
 }
 
-// UpstreamPool holds backend workloads and load balancing policies.
-type UpstreamPool struct {
-	ID                  string           `json:"id"`
-	RouteID             string           `json:"route_id"`
-	Name                string           `json:"name"`
-	SelectionPolicy     string           `json:"selection_policy" enums:"round_robin,weighted_round_robin,least_conn,ip_hash,uri_hash,random,first"`
-	HealthCheckPath     string           `json:"health_check_path,omitempty"`
-	HealthCheckInterval string           `json:"health_check_interval,omitempty"`
-	Targets             []UpstreamTarget `json:"targets"`
+// FixedResponseConfig is the setting of a fixed_response action.
+type FixedResponseConfig struct {
+	StatusCode  int    `json:"status_code" minimum:"200" maximum:"599" example:"503"`
+	ContentType string `json:"content_type,omitempty" example:"text/plain"`
+	Body        string `json:"body,omitempty" maxLength:"4096" example:"Down for maintenance"`
 }
 
-// CaddyRoute defines an ingress domain, ports, upstream pool, and WAF policy.
+// Action is what a rule, or a route's default, does with a request.
+type Action struct {
+	Type string `json:"type" enums:"forward,redirect,fixed_response" example:"forward"`
+	// forward: the target group (of the load balancer's project) to proxy to.
+	TargetGroupID string               `json:"target_group_id,omitempty"`
+	Redirect      *RedirectConfig      `json:"redirect,omitempty"`
+	FixedResponse *FixedResponseConfig `json:"fixed_response,omitempty"`
+
+	// TargetGroup is the loaded group of a forward action, for compiling. Not stored.
+	TargetGroup *targetgroups.TargetGroup `json:"-"`
+}
+
+// Match says which requests a rule takes. Every condition given must hold (AND); within one
+// condition, any of the values may match (OR).
+type Match struct {
+	// Path patterns: exact ("/login") or with * ("/api/*", "*.png").
+	Paths []string `json:"paths,omitempty" example:"/api/*"`
+	// HTTP methods, e.g. GET, POST.
+	Methods []string `json:"methods,omitempty" example:"GET"`
+	// Header name -> accepted values (* wildcards allowed).
+	Headers map[string][]string `json:"headers,omitempty"`
+	// Query parameter name -> accepted values.
+	Query map[string][]string `json:"query,omitempty"`
+}
+
+// Rule sends the requests it matches to its action. Rules run by priority, lowest first; the
+// first match wins. Requests no rule matches get the route's default action.
+type Rule struct {
+	ID       string `json:"id"`
+	Priority int    `json:"priority" minimum:"1" maximum:"50000" example:"10"`
+	Match    Match  `json:"match"`
+	Action   Action `json:"action"`
+}
+
+// CaddyRoute is the second layer of routing: a domain and ports, WAF, rules and a default
+// action. Forward actions point at target groups (the first layer).
 type CaddyRoute struct {
-	ID          string       `json:"id"`
-	LBID        string       `json:"lb_id"`
-	Name        string       `json:"name"`
-	Domains     []string     `json:"domains"`      // e.g. ["api.corp.internal"]
-	ListenPorts []string     `json:"listen_ports"` // e.g. [":80", ":443"]
-	IsActive    bool         `json:"is_active"`
-	Pool        UpstreamPool `json:"pool"`
-	WAF         WAFPolicy    `json:"waf"`
-	CreatedAt   time.Time    `json:"created_at"`
-	UpdatedAt   time.Time    `json:"updated_at"`
+	ID          string   `json:"id"`
+	LBID        string   `json:"lb_id"`
+	Name        string   `json:"name"`
+	Domains     []string `json:"domains"`      // e.g. ["api.corp.internal"]
+	ListenPorts []string `json:"listen_ports"` // e.g. [":80", ":443"]
+	IsActive    bool     `json:"is_active"`
+	// What a request no rule matches gets.
+	DefaultAction Action    `json:"default_action"`
+	Rules         []Rule    `json:"rules"`
+	WAF           WAFPolicy `json:"waf"`
+	// Things that work but may not be what was meant (e.g. a domain another route's wildcard
+	// takes first). Not stored; set on create and update.
+	Warnings  []string  `json:"warnings,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // RevisionPublished marks a validated config that data-plane pods may fetch.
@@ -101,12 +142,14 @@ type CreateRouteRequest struct {
 	// answers on the VM's IP; a catch-all drops :443 because there is no hostname to get a
 	// certificate for.
 	Domains []string `json:"domains" example:"api.example.com"`
-	// Defaults to [":80", ":443"]. :443 terminates TLS with automatic certificates; :80 and
-	// custom ports are plain HTTP. Requests on :80 for a host that only listens on :443 are redirected.
-	ListenPorts     []string         `json:"listen_ports,omitempty" example:":80,:443"`
-	SelectionPolicy string           `json:"selection_policy" enums:"round_robin,weighted_round_robin,least_conn,ip_hash,uri_hash,random,first" default:"round_robin"`
-	Targets         []UpstreamTarget `json:"targets" minLength:"1" validate:"required"`
-	WAF             WAFConfigRequest `json:"waf"`
+	// Defaults to [":80", ":443"], the only ports the VM serves for now. :443 terminates TLS
+	// with automatic certificates; requests on :80 for a host that only listens on :443 are redirected.
+	ListenPorts []string `json:"listen_ports,omitempty" example:":80,:443"`
+	// What requests no rule matches get. Required.
+	DefaultAction Action `json:"default_action" validate:"required"`
+	// Optional rules, by priority (lowest first, unique within the route).
+	Rules []Rule           `json:"rules,omitempty"`
+	WAF   WAFConfigRequest `json:"waf"`
 }
 
 type WAFConfigRequest struct {
@@ -116,14 +159,14 @@ type WAFConfigRequest struct {
 }
 
 // PatchRouteRequest changes only the fields that are present. An empty "domains" list
-// turns the route into a catch-all.
+// turns the route into a catch-all; "rules": [] removes every rule.
 type PatchRouteRequest struct {
-	Name            *string           `json:"name,omitempty"`
-	Domains         *[]string         `json:"domains,omitempty"`
-	ListenPorts     *[]string         `json:"listen_ports,omitempty"`
-	SelectionPolicy *string           `json:"selection_policy,omitempty" enums:"round_robin,weighted_round_robin,least_conn,ip_hash,uri_hash,random,first"`
-	Targets         *[]UpstreamTarget `json:"targets,omitempty"`
-	WAF             *WAFPatchRequest  `json:"waf,omitempty"`
+	Name          *string          `json:"name,omitempty"`
+	Domains       *[]string        `json:"domains,omitempty"`
+	ListenPorts   *[]string        `json:"listen_ports,omitempty"`
+	DefaultAction *Action          `json:"default_action,omitempty"`
+	Rules         *[]Rule          `json:"rules,omitempty"`
+	WAF           *WAFPatchRequest `json:"waf,omitempty"`
 }
 
 type WAFPatchRequest struct {

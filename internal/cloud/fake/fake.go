@@ -63,6 +63,21 @@ func (p *Provider) CheckNetwork(_ context.Context, _, _, networkID string) error
 	return nil
 }
 
+// Servers returns made-up VMs of the project on any network: web-1, web-2, api-1 (ACTIVE) and
+// old-box (SHUTOFF), with addresses from 10.0.0.0/24.
+func (p *Provider) Servers(_ context.Context, projectID, _, networkID string) ([]cloud.Server, error) {
+	if networkID == ForeignNetwork {
+		return []cloud.Server{}, nil
+	}
+	pre := "fake-vm-" + short(projectID) + "-"
+	return []cloud.Server{
+		{ID: pre + "api-1", Name: "api-1", IP: "10.0.0.21", Status: "ACTIVE"},
+		{ID: pre + "off", Name: "old-box", IP: "10.0.0.99", Status: "SHUTOFF"},
+		{ID: pre + "web-1", Name: "web-1", IP: "10.0.0.11", Status: "ACTIVE"},
+		{ID: pre + "web-2", Name: "web-2", IP: "10.0.0.12", Status: "ACTIVE"},
+	}, nil
+}
+
 func short(s string) string {
 	if len(s) > 8 {
 		return s[:8]
