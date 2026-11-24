@@ -503,40 +503,19 @@ func TestProvider_RejectsSecurityGroupsOutsideTheProject(t *testing.T) {
 	}
 }
 
-// Delete removes the own group by its recorded ID, or by its description when the ID was never
-// recorded (deleted in the first second, or a crash); never by name; and not once released.
-func TestProvider_DeleteOwnGroup(t *testing.T) {
+// Delete removes the groups the tenant chose, after the port; never others. A group another
+// port still uses is kept; one already gone is not an error.
+func TestProvider_DeleteChosenGroups(t *testing.T) {
 	p, f := testProvider(t)
 	ctx := context.Background()
-	group := func(id, name, desc string) {
-		f.secGroups[id] = map[string]any{"id": id, "name": name, "description": desc, "project_id": "p1", "security_group_rules": []any{}}
+	for _, id := range []string{"sg-x", "sg-y", "sg-keep"} {
+		f.secGroups[id] = map[string]any{"id": id, "name": id, "project_id": "p1", "security_group_rules": []any{}}
 	}
-	group("sg-recorded", "lb-a", "")
-	group("sg-unrecorded", "lb-b", ownGroupDescription(cloud.LBSpec{LBID: "lb-b"}))
-	group("sg-same-name", "lb-c", "a tenant's group")
-	group("sg-kept", "lb-d", ownGroupDescription(cloud.LBSpec{LBID: "lb-d"}))
-	// Kept: released, so its tag is gone (and its ID was forgotten).
-	if id, err := p.ReleaseOwnGroup(ctx, cloud.LBSpec{LBID: "lb-d", Name: "d", ProjectID: "p1", RegionID: "1"}, ""); err != nil || id != "sg-kept" {
-		t.Fatalf("expected sg-kept released, got %q, %v", id, err)
+	spec := cloud.LBSpec{LBID: "lb-d", ProjectID: "p1", RegionID: "1", DeleteSecurityGroupIDs: []string{"sg-x", "sg-y", "sg-gone"}}
+	if err := p.Delete(ctx, spec, cloud.Resources{}); err != nil {
+		t.Fatal(err)
 	}
-	if id, err := p.ReleaseOwnGroup(ctx, cloud.LBSpec{LBID: "lb-d", Name: "d", ProjectID: "p1", RegionID: "1"}, ""); err != nil || id != "" {
-		t.Fatalf("releasing again finds nothing to release, got %q, %v", id, err)
-	}
-
-	for _, tc := range []struct {
-		spec cloud.LBSpec
-		res  cloud.Resources
-	}{
-		{cloud.LBSpec{LBID: "lb-a", ProjectID: "p1", RegionID: "1"}, cloud.Resources{SecurityGroupID: "sg-recorded"}},
-		{cloud.LBSpec{LBID: "lb-b", ProjectID: "p1", RegionID: "1"}, cloud.Resources{}},
-		{cloud.LBSpec{LBID: "lb-c", ProjectID: "p1", RegionID: "1"}, cloud.Resources{}},
-		{cloud.LBSpec{LBID: "lb-d", ProjectID: "p1", RegionID: "1"}, cloud.Resources{}},
-	} {
-		if err := p.Delete(ctx, tc.spec, tc.res); err != nil {
-			t.Fatalf("%s: %v", tc.spec.LBID, err)
-		}
-	}
-	for id, want := range map[string]bool{"sg-recorded": false, "sg-unrecorded": false, "sg-same-name": true, "sg-kept": true} {
+	for id, want := range map[string]bool{"sg-x": false, "sg-y": false, "sg-keep": true} {
 		if _, ok := f.secGroups[id]; ok != want {
 			t.Errorf("%s: expected exists=%v", id, want)
 		}
@@ -568,11 +547,12 @@ func TestProvider_OwnGroup(t *testing.T) {
 	if sgs, _ := f.ports[res.PortID]["security_groups"].([]any); len(sgs) != 1 || sgs[0] != res.SecurityGroupID {
 		t.Fatalf("expected the port to get the own group, got %+v", f.ports[res.PortID]["security_groups"])
 	}
+	spec.DeleteSecurityGroupIDs = []string{res.SecurityGroupID}
 	if err := p.Delete(context.Background(), spec, res); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := f.secGroups[res.SecurityGroupID]; ok {
-		t.Fatal("expected the own group deleted with the load balancer")
+		t.Fatal("expected the default group deleted when chosen")
 	}
 }
 

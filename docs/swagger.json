@@ -116,7 +116,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Saves the load balancer as PENDING_CREATE, publishes its first config (no routes: every\nhost gets 404 until routes are added) and starts building its VM in the project. Poll\nGET /api/v1/lbs/{lb_id} until the state is ACTIVE (floating_ip set) or ERROR (error set).\nThe VM gets the security_group_ids given or, with none, a new group of its own, lb-\u003cname\u003e\n(HTTP, HTTPS and HTTP/3 in from anywhere; own_security_group_id once made). warnings in\nthe response say if the chosen groups leave TCP 80 or 443 closed.",
+                "description": "Saves the load balancer as PENDING_CREATE, publishes its first config (no routes: every\nhost gets 404 until routes are added) and starts building its VM in the project. Poll\nGET /api/v1/lbs/{lb_id} until the state is ACTIVE (floating_ip set) or ERROR (error set).\nThe VM gets the security_group_ids given or, with none, a default group made for it,\nlb-\u003cname\u003e (HTTP, HTTPS and HTTP/3 in from anywhere). warnings in the response say if\nthe chosen groups leave TCP 80 or 443 closed.",
                 "consumes": [
                     "application/json"
                 ],
@@ -262,7 +262,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Marks the load balancer PENDING_DELETE. Its VM, port, floating IP and own security group\n(unless delete_security_group=false) are deleted in the background, then the load\nbalancer with its routes, revisions and pod status. Other groups on it are never deleted.",
+                "description": "Marks the load balancer PENDING_DELETE. Its VM, port and floating IP are deleted in the\nbackground, then the security groups listed in delete_security_group_ids (none by default),\nthen the load balancer with its routes, revisions and pod status. Each listed group must be\non the load balancer and used by nothing else; otherwise nothing is deleted (422 / 409).",
                 "produces": [
                     "application/json"
                 ],
@@ -293,9 +293,9 @@
                         "required": true
                     },
                     {
-                        "type": "boolean",
-                        "description": "Also delete the load balancer's own security group (default true)",
-                        "name": "delete_security_group",
+                        "type": "string",
+                        "description": "Comma-separated IDs of the load balancer's security groups to delete with it",
+                        "name": "delete_security_group_ids",
                         "in": "query"
                     }
                 ],
@@ -2129,10 +2129,6 @@
                     "description": "user network the VM gets its port on",
                     "type": "string"
                 },
-                "own_security_group_id": {
-                    "description": "The group made for this load balancer because none was chosen at create. Deleting the\nload balancer deletes it too, unless the tenant asks to keep it.",
-                    "type": "string"
-                },
                 "private_ip": {
                     "description": "VM address on NetworkID",
                     "type": "string"
@@ -2146,7 +2142,7 @@
                     "example": "1"
                 },
                 "security_group_ids": {
-                    "description": "Security groups on the VM's port: the ones chosen or attached, and the own one.",
+                    "description": "Security groups on the VM's port: the ones chosen or attached, or the default group made\nwhen none was chosen. While PENDING_DELETE: the groups to delete with the load balancer.",
                     "type": "array",
                     "items": {
                         "type": "string"
@@ -2198,10 +2194,6 @@
                 "changed": {
                     "description": "Whether this call changed the port. False when it already had the asked-for groups.",
                     "type": "boolean"
-                },
-                "own_security_group_id": {
-                    "description": "The group made for this load balancer; deleted with it unless kept.",
-                    "type": "string"
                 },
                 "security_group_ids": {
                     "type": "array",

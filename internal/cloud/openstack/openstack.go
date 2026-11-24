@@ -556,32 +556,6 @@ func (p *Provider) SecurityGroupPorts(ctx context.Context, projectID, regionID, 
 	return out, nil
 }
 
-// releasedDescription replaces the own group's tag when the tenant keeps the group.
-func releasedDescription(spec cloud.LBSpec) string {
-	return "Kept when load balancer " + spec.Name + " was deleted. An ordinary security group now: edit or delete it freely."
-}
-
-func (p *Provider) ReleaseOwnGroup(ctx context.Context, spec cloud.LBSpec, groupID string) (string, error) {
-	c, err := p.clientsFor(ctx, spec.ProjectID, spec.RegionID)
-	if err != nil {
-		return "", err
-	}
-	if groupID == "" {
-		if groupID, err = p.findOwnGroup(ctx, c, spec); err != nil || groupID == "" {
-			return "", err
-		}
-	}
-	desc := releasedDescription(spec)
-	_, err = groups.Update(ctx, c.network, groupID, groups.UpdateOpts{Description: &desc}).Extract()
-	if gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
-		return "", nil // already gone: nothing to keep
-	}
-	if err != nil {
-		return "", userFacing(err)
-	}
-	return groupID, nil
-}
-
 func (p *Provider) PortSecurityGroups(ctx context.Context, projectID, regionID, portID string) ([]string, error) {
 	c, err := p.clientsFor(ctx, projectID, regionID)
 	if err != nil {
@@ -1038,10 +1012,9 @@ func (p *Provider) externalNetwork(ctx context.Context, c *clientSet) (string, e
 
 // --- Delete ---
 
-// Delete removes the floating IP, server and port, in that order, then the load balancer's own
-// security group. Groups the tenant chose are never deleted, nor an own group the tenant kept
-// (ReleaseOwnGroup took it off). Objects not recorded in res (a crash, or a delete before they
-// were saved) are found: the port and server by name, the own group by its description.
+// Delete removes the floating IP, server and port, in that order, then the security groups in
+// spec.DeleteSecurityGroupIDs, all at once. A group can only go once no port uses it, so they
+// come last. Objects not recorded in res (a crash before they were saved) are found by name.
 func (p *Provider) Delete(ctx context.Context, spec cloud.LBSpec, res cloud.Resources) error {
 	c, err := p.clientsFor(ctx, spec.ProjectID, spec.RegionID)
 	if err != nil {
@@ -1097,35 +1070,40 @@ func (p *Provider) Delete(ctx context.Context, spec cloud.LBSpec, res cloud.Reso
 		}
 	}
 
-	// The load balancer's own group, unless the tenant keeps it. Found by its description
-	// (never by name, so a tenant's group can never be taken for it) when its ID was never
-	// recorded. Neutron may still see it in use for a moment after the port is gone; if it
-	// stays in use (the tenant attached it to another VM), it is kept.
-	if res.SecurityGroupID == "" {
-		if res.SecurityGroupID, err = p.findOwnGroup(ctx, c, spec); err != nil {
+	// The groups the tenant ticked, in parallel.
+	errs := make([]error, len(spec.DeleteSecurityGroupIDs))
+	var wg sync.WaitGroup
+	for i, id := range spec.DeleteSecurityGroupIDs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = p.deleteGroup(ctx, c, spec.LBID, id)
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// deleteGroup deletes one group. Neutron may still see it in use for a moment after the port
+// is gone; if it stays in use (another server uses it, which the delete request checked
+// against but which can change), it is kept. Already gone is not an error.
+func (p *Provider) deleteGroup(ctx context.Context, c *clientSet, lbID, id string) error {
+	for attempt := 0; ; attempt++ {
+		err := ignoreNotFound(groups.Delete(ctx, c.network, id).ExtractErr())
+		if err == nil {
+			return nil
+		}
+		if gophercloud.ResponseCodeIs(err, http.StatusConflict) && attempt >= 5 {
+			logrus.WithFields(logrus.Fields{"lb_id": lbID, "security_group_id": id}).Warn("Security group still in use by another port; keeping it")
+			return nil
+		}
+		if !gophercloud.ResponseCodeIs(err, http.StatusConflict) {
+			return fmt.Errorf("delete security group %s: %w", id, err)
+		}
+		if err := sleep(ctx, 2*time.Second); err != nil {
 			return err
 		}
 	}
-	if res.SecurityGroupID != "" {
-		for attempt := 0; ; attempt++ {
-			err := ignoreNotFound(groups.Delete(ctx, c.network, res.SecurityGroupID).ExtractErr())
-			if err == nil {
-				break
-			}
-			if gophercloud.ResponseCodeIs(err, http.StatusConflict) && attempt >= 5 {
-				logrus.WithFields(logrus.Fields{"lb_id": spec.LBID, "security_group_id": res.SecurityGroupID}).
-					Warn("Security group still in use by another port; keeping it")
-				break
-			}
-			if !gophercloud.ResponseCodeIs(err, http.StatusConflict) {
-				return fmt.Errorf("delete security group: %w", err)
-			}
-			if err := sleep(ctx, 2*time.Second); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func (p *Provider) waitGone(ctx context.Context, c *clientSet, id string) error {

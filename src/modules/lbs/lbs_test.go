@@ -91,17 +91,14 @@ func (f *fakeStore) List(_ context.Context, s tenant.Scope) ([]lbs.LoadBalancer,
 	return out, nil
 }
 
-func (f *fakeStore) MarkDeleting(_ context.Context, s tenant.Scope, id string, keepGroup bool) error {
+func (f *fakeStore) MarkDeleting(_ context.Context, s tenant.Scope, id string, deleteGroups []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	lb, ok := f.lbs[id]
 	if !ok || !inScope(lb, s) {
 		return lbs.ErrNotFound
 	}
-	lb.State = lbs.StatePendingDelete
-	if keepGroup {
-		lb.SecurityGroupID = ""
-	}
+	lb.State, lb.SecurityGroupIDs = lbs.StatePendingDelete, deleteGroups
 	f.lbs[id] = lb
 	return nil
 }
@@ -375,7 +372,7 @@ func decodeLB(t *testing.T, rec *httptest.ResponseRecorder) lbs.LoadBalancer {
 func TestCreate_NoSecurityGroupMakesNoneYet(t *testing.T) {
 	h, _, _, provider := newServerWithCloud()
 	a := createLB(t, h, projectA, "web")
-	if len(a.SecurityGroupIDs) != 0 || a.SecurityGroupID != "" || len(a.Warnings) != 0 {
+	if len(a.SecurityGroupIDs) != 0 || len(a.Warnings) != 0 {
 		t.Fatalf("expected no groups yet and no warnings, got %+v", a)
 	}
 	if groups, _ := provider.SecurityGroups(context.Background(), "aaaa1111", "1"); len(groups) != 0 {
@@ -383,16 +380,12 @@ func TestCreate_NoSecurityGroupMakesNoneYet(t *testing.T) {
 	}
 }
 
-// activate makes a stored load balancer ACTIVE with a port, as the worker would; its first
-// group is its own.
+// activate makes a stored load balancer ACTIVE with a port and groups, as the worker would.
 func activate(store *fakeStore, provider *fake.Provider, id, port string, groups ...string) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	lb := store.lbs[id]
 	lb.State, lb.PortID, lb.SecurityGroupIDs = lbs.StateActive, port, groups
-	if len(groups) > 0 {
-		lb.SecurityGroupID = groups[0]
-	}
 	store.lbs[id] = lb
 	provider.SetPortGroupsDirectly(port, groups)
 }
@@ -442,8 +435,8 @@ func TestSecurityGroups_AttachAndDetachAreIdempotent(t *testing.T) {
 		rec := call(h, http.MethodDelete, base+"/sg-own"+projectA, "")
 		b := decodeGroups(t, rec)
 		if rec.Code != http.StatusOK || b.Data.Changed != want || strings.Join(b.Data.SecurityGroupIDs, ",") != "sg-ssh" ||
-			len(b.Data.Warnings) != 2 || b.Data.OwnSecurityGroupID != "sg-own" {
-			t.Fatalf("remove #%d: expected changed=%v, only sg-ssh, 2 warnings, own still recorded; got %d %+v", i+1, want, rec.Code, b)
+			len(b.Data.Warnings) != 2 {
+			t.Fatalf("remove #%d: expected changed=%v, only sg-ssh and 2 warnings; got %d %+v", i+1, want, rec.Code, b)
 		}
 	}
 	if g, _ := provider.SecurityGroup(context.Background(), "aaaa1111", "1", "sg-own"); g == nil {
@@ -544,32 +537,45 @@ func TestSecurityGroups_FailedRecordUndoesThePort(t *testing.T) {
 }
 
 // "Keep" releases the own group in the delete request itself: its description no longer names
-// the load balancer and its ID is forgotten, so the delete worker cannot find it.
-func TestDelete_KeepSecurityGroup(t *testing.T) {
+// Deleting saves the groups the tenant ticked (none by default), after checking each is on the
+// load balancer and used by nothing else. One bad group: nothing is deleted.
+func TestDelete_ChosenSecurityGroups(t *testing.T) {
 	h, store, _, provider := newServerWithCloud()
 	a := createLB(t, h, projectA, "web")
 	b := createLB(t, h, projectA, "api")
-	for _, x := range []struct{ id, sg string }{{a.ID, "sg-a"}, {b.ID, "sg-b"}} {
-		provider.AddSecurityGroup("aaaa1111", cloud.SecurityGroup{ID: x.sg, Name: "lb-x", Description: "Security group of load balancer " + x.id})
-		activate(store, provider, x.id, "port-"+x.sg, x.sg)
+	for _, sg := range []string{"sg-a", "sg-shared", "sg-other"} {
+		provider.AddSecurityGroup("aaaa1111", cloud.SecurityGroup{ID: sg, Name: sg})
+	}
+	activate(store, provider, a.ID, "port-a", "sg-a", "sg-shared")
+	activate(store, provider, b.ID, "port-b", "sg-shared")
+	del := func(id, ids string) int {
+		q := projectA
+		if ids != "" {
+			q += "&delete_security_group_ids=" + ids
+		}
+		return call(h, http.MethodDelete, "/api/v1/lbs/"+id+q, "").Code
 	}
 
-	if rec := call(h, http.MethodDelete, "/api/v1/lbs/"+b.ID+projectA+"&delete_security_group=maybe", ""); rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 for a bad flag, got %d", rec.Code)
+	for ids, code := range map[string]int{
+		"sg-shared":     http.StatusConflict,            // also on b's port
+		"sg-a,sg-other": http.StatusUnprocessableEntity, // not on a
+		"bad/id":        http.StatusUnprocessableEntity,
+	} {
+		if got := del(a.ID, ids); got != code {
+			t.Fatalf("%s: expected %d, got %d", ids, code, got)
+		}
 	}
-	if rec := call(h, http.MethodDelete, "/api/v1/lbs/"+a.ID+projectA+"&delete_security_group=false", ""); rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d %s", rec.Code, rec.Body.String())
+	if store.lbs[a.ID].State != lbs.StateActive {
+		t.Fatal("a refused delete must change nothing")
 	}
-	if rec := call(h, http.MethodDelete, "/api/v1/lbs/"+b.ID+projectA, ""); rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d %s", rec.Code, rec.Body.String())
+	if got := del(a.ID, "sg-a,sg-a"); got != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", got)
 	}
-	if store.lbs[a.ID].SecurityGroupID != "" || store.lbs[b.ID].SecurityGroupID != "sg-b" {
-		t.Fatalf("expected a's group forgotten and b's still recorded, got %q / %q", store.lbs[a.ID].SecurityGroupID, store.lbs[b.ID].SecurityGroupID)
+	if got := strings.Join(store.lbs[a.ID].SecurityGroupIDs, ","); got != "sg-a" {
+		t.Fatalf("expected sg-a saved once to delete, got %v", got)
 	}
-	ga, _ := provider.SecurityGroup(context.Background(), "aaaa1111", "1", "sg-a")
-	gb, _ := provider.SecurityGroup(context.Background(), "aaaa1111", "1", "sg-b")
-	if strings.Contains(ga.Description, a.ID) || !strings.Contains(gb.Description, b.ID) {
-		t.Fatalf("expected only a's group released, got %q / %q", ga.Description, gb.Description)
+	if got := del(b.ID, ""); got != http.StatusAccepted || len(store.lbs[b.ID].SecurityGroupIDs) != 0 {
+		t.Fatalf("expected b deleted with no group, got %d %v", got, store.lbs[b.ID].SecurityGroupIDs)
 	}
 }
 

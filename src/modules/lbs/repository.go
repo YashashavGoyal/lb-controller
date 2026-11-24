@@ -32,14 +32,14 @@ func NewRepository(db *database.DB) *Repository {
 
 const selectLB = `
 	SELECT id, project_id, region_id, name, state, network_id, server_id, private_ip, floating_ip, error,
-	       security_group_id, port_id, floating_ip_id, security_group_ids, created_at, updated_at
+	       port_id, floating_ip_id, security_group_ids, created_at, updated_at
 	FROM lbs
 `
 
 func scanLB(row pgx.Row) (*LoadBalancer, error) {
 	var lb LoadBalancer
 	err := row.Scan(&lb.ID, &lb.ProjectID, &lb.RegionID, &lb.Name, &lb.State, &lb.NetworkID, &lb.ServerID, &lb.PrivateIP,
-		&lb.FloatingIP, &lb.Error, &lb.SecurityGroupID, &lb.PortID, &lb.FloatingIPID, &lb.SecurityGroupIDs,
+		&lb.FloatingIP, &lb.Error, &lb.PortID, &lb.FloatingIPID, &lb.SecurityGroupIDs,
 		&lb.CreatedAt, &lb.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -107,15 +107,13 @@ func (r *Repository) List(ctx context.Context, scope tenant.Scope) ([]LoadBalanc
 	return out, rows.Err()
 }
 
-// MarkDeleting moves load balancer id of scope to PENDING_DELETE, whatever its state. With
-// keepGroup (the own group was released in OpenStack first), it also forgets the own group's
-// ID, so the delete cannot remove it.
-func (r *Repository) MarkDeleting(ctx context.Context, scope tenant.Scope, id string, keepGroup bool) error {
+// MarkDeleting moves load balancer id of scope to PENDING_DELETE, whatever its state, and saves
+// the groups to delete with it in security_group_ids (the port's list is no longer needed).
+func (r *Repository) MarkDeleting(ctx context.Context, scope tenant.Scope, id string, deleteGroups []string) error {
 	tag, err := r.db.Conn(ctx).Exec(ctx, `
-		UPDATE lbs SET state = $4, error = '', updated_at = NOW(),
-		               security_group_id = CASE WHEN $5 THEN '' ELSE security_group_id END
+		UPDATE lbs SET state = $4, error = '', updated_at = NOW(), security_group_ids = $5
 		WHERE project_id = $1 AND region_id = $2 AND id = $3
-	`, scope.ProjectID, scope.RegionID, id, StatePendingDelete, keepGroup)
+	`, scope.ProjectID, scope.RegionID, id, StatePendingDelete, nonNil(deleteGroups))
 	if err != nil {
 		return err
 	}
@@ -203,21 +201,15 @@ func (r *Repository) Renew(ctx context.Context, id, owner string, lease time.Dur
 }
 
 // SaveResources stores the OpenStack objects of id and returns its current state, so a
-// create learns that a delete was asked for meanwhile. The own security group is recorded, and
-// joins the attached groups, only while creating; once cleared (a failed create removed it) it
-// leaves them. After a delete was asked for, the ID is left as the delete request set it: a
-// kept group must not be recorded again. Not recording is safe: the delete finds an own group
-// by its description. (On the right-hand side, security_group_id is the old value.)
+// create learns that a delete was asked for meanwhile. The default group a create made joins
+// the port's groups, only while creating: once a delete was asked for, security_group_ids
+// holds the groups the tenant chose to delete, which must not change.
 func (r *Repository) SaveResources(ctx context.Context, id, owner string, res cloud.Resources) (string, error) {
 	var state string
 	err := r.db.Conn(ctx).QueryRow(ctx, `
-		UPDATE lbs SET security_group_id = CASE WHEN state = $9 THEN $3::text ELSE security_group_id END,
-		               security_group_ids = CASE
-		                   WHEN state <> $9 THEN security_group_ids
-		                   WHEN $3::text <> '' AND NOT ($3::text = ANY(security_group_ids))
+		UPDATE lbs SET security_group_ids = CASE
+		                   WHEN state = $9 AND $3::text <> '' AND NOT ($3::text = ANY(security_group_ids))
 		                       THEN array_append(security_group_ids, $3::text)
-		                   WHEN $3::text = '' AND security_group_id <> ''
-		                       THEN array_remove(security_group_ids, security_group_id::text)
 		                   ELSE security_group_ids END,
 		               port_id = $4, private_ip = $5, server_id = $6,
 		               floating_ip_id = $7, floating_ip = $8, updated_at = NOW()
@@ -239,6 +231,14 @@ func (r *Repository) Finish(ctx context.Context, id, owner, from, to, msg string
 		               claimed_by = '', claimed_until = NULL, updated_at = NOW()
 		WHERE id = $1 AND claimed_by = $2
 	`, id, owner, from, to, msg))
+}
+
+// ForgetSecurityGroup takes groupID out of id's groups: a failed create deleted the default
+// group it made.
+func (r *Repository) ForgetSecurityGroup(ctx context.Context, id, owner, groupID string) error {
+	return leaseKept(r.db.Conn(ctx).Exec(ctx, `
+		UPDATE lbs SET security_group_ids = array_remove(security_group_ids, $3::text) WHERE id = $1 AND claimed_by = $2
+	`, id, owner, groupID))
 }
 
 // RetryLater keeps the lease for after (so no replica picks id up before then), records msg

@@ -43,6 +43,9 @@ const securityGroupPicker = (() => {
   const deleteRule = (query, groupId, ruleId) => request('DELETE', query, null, `/api/v1/security-groups/${enc(groupId)}/rules/${enc(ruleId)}`);
   // A load balancer's groups as its port has them, and attach / remove one (idempotent).
   const lbGroups = (query, lbId) => request('GET', query, null, `/api/v1/lbs/${enc(lbId)}/security-groups`);
+  // madeFor says whether g is the default group made for load balancer lbId: its description
+  // names the load balancer (the tag the create step uses). Only for showing; nothing depends on it.
+  const madeFor = (g, lbId) => Boolean(g && lbId && (g.description || '').includes(lbId));
   const attachLB = (query, lbId, sgId) => send('POST', query, null, `/api/v1/lbs/${enc(lbId)}/security-groups/${enc(sgId)}`);
   const detachLB = (query, lbId, sgId) => send('DELETE', query, null, `/api/v1/lbs/${enc(lbId)}/security-groups/${enc(sgId)}`);
 
@@ -260,7 +263,6 @@ const securityGroupPicker = (() => {
   async function mountLBGroups(el, query, lb) {
     let groups = [];
     let ids = [];
-    let own = lb.own_security_group_id || '';
     let source = 'record';
     const canAttach = lb.state === 'ACTIVE';
 
@@ -279,7 +281,7 @@ const securityGroupPicker = (() => {
         if (!g) return `<tr><td class="mono">${esc(id)}</td><td class="bad-text">Not found in the project: it may have been deleted.</td><td class="num">${detach(id)}</td></tr>`;
         return `<tr>
           <td><a class="cell-main" href="#/security-groups/${enc(g.id)}">${esc(g.name || g.id)}</a>
-            ${g.id === own ? '<span class="badge accent">Made for this load balancer</span>' : ''}
+            ${madeFor(g, lb.id) ? '<span class="badge accent">Made for this load balancer</span>' : ''}
             <div class="cell-sub mono">${esc(g.id)}</div></td>
           <td>${esc(summary(g))}</td>
           <td class="num sg-row-actions"><a class="btn btn-ghost btn-sm" href="#/security-groups/${enc(g.id)}">Edit rules</a>${detach(id)}</td>
@@ -304,7 +306,6 @@ const securityGroupPicker = (() => {
 
     function show(view) {
       ids = [...view.security_group_ids];
-      own = view.own_security_group_id || own;
       source = view.source;
     }
 
@@ -355,15 +356,21 @@ const securityGroupPicker = (() => {
     }
   }
 
-  // ownGroupForDelete tells the delete dialog about lb's own group: its name, and the other
-  // ports that use it (then the delete keeps it). null if it cannot be read.
-  async function ownGroupForDelete(query, lbId, groupId) {
-    try {
-      const g = await getGroup(query, groupId);
-      return { name: g.name || g.id, others: (g.ports || []).filter(p => p.name !== lbId) };
-    } catch (e) {
-      return null;
-    }
+  // groupsForDelete lists lb's groups for the delete dialog: each with its name, whether it was
+  // made for lb, and what else uses it (then it can't be deleted). A load balancer's port is
+  // named after its ID, so other load balancers are shown by name.
+  async function groupsForDelete(query, lbId) {
+    const [view, lbs] = await Promise.all([lbGroups(query, lbId), data.listLBs().catch(() => [])]);
+    const names = new Map(lbs.map(lb => [lb.id, `load balancer ${lb.name}`]));
+    return Promise.all(view.security_group_ids.map(async id => {
+      try {
+        const g = await getGroup(query, id);
+        const others = (g.ports || []).filter(p => p.name !== lbId).map(p => names.get(p.name) || p.name || p.id);
+        return { id, name: g.name || id, made: madeFor(g, lbId), others };
+      } catch (e) {
+        return { id, name: id, made: false, others: [], gone: true };
+      }
+    }));
   }
 
   // usersOf maps group ID -> the load balancers whose port has it.
@@ -394,7 +401,7 @@ const securityGroupPicker = (() => {
         `<a class="btn btn-primary" href="#/security-groups/new">${icon.plus}Create security group</a>`)}</div>`);
     }
     const users = usersOf(lbs);
-    const ownOf = new Map(lbs.filter(lb => lb.own_security_group_id).map(lb => [lb.own_security_group_id, lb]));
+    const ownOf = new Map(groups.map(g => [g.id, lbs.find(lb => madeFor(g, lb.id))]));
     const rows = groups.map(g => {
       const used = users.get(g.id) || [];
       const ownLB = ownOf.get(g.id);
@@ -551,7 +558,7 @@ const securityGroupPicker = (() => {
     const ports = detail ? detail.ports : null;
     const used = ports ? ports.map(p => lbById.get(p.name)).filter(Boolean) : (usersOf(lbs).get(g.id) || []);
     const otherPorts = ports ? ports.filter(p => !lbById.has(p.name)) : [];
-    const ownLB = lbs.find(lb => lb.own_security_group_id === g.id);
+    const ownLB = lbs.find(lb => madeFor(g, lb.id));
     // Warn per load balancer, over all its groups: another group of it may open 80 and 443.
     const closedLBs = used.map(lb => ({ lb, closed: closedPorts((lb.security_group_ids || []).map(x => byId.get(x)).filter(Boolean)) }))
       .filter(x => x.closed.length);
@@ -573,7 +580,7 @@ const securityGroupPicker = (() => {
             ${closedLBs.map(x => `<div class="notice-sub">${lbLinks([x.lb])} gets no traffic on TCP ${x.closed.join(' or ')}: none of its security groups allows it in.</div>`).join('')}</div>`
         : '<div class="notice">Not used by a load balancer. Attach it from a load balancer\'s Security tab.</div>'}
       ${otherPorts.length ? `<p class="field-hint">Also used by ${otherPorts.length} other ${otherPorts.length === 1 ? 'port' : 'ports'} in your project (servers that are not load balancers): ${otherPorts.map(p => `<span class="mono">${esc(p.name || p.id)}</span>`).join(', ')}.</p>` : ''}
-      ${ownLB ? `<p class="field-hint">Made for load balancer ${lbLinks([ownLB])}; it is deleted with it unless you keep it${otherPorts.length ? ', or while other ports use it' : ''}.</p>` : ''}
+      ${ownLB ? `<p class="field-hint">Made for load balancer ${lbLinks([ownLB])} when it was created.</p>` : ''}
       <div class="card card-flush" style="margin-top:16px">
         <div class="card-head"><span class="card-title">Rules</span></div>
         <div id="sg-error" class="form-error" style="margin:12px 20px 0" hidden></div>
@@ -617,5 +624,5 @@ const securityGroupPicker = (() => {
     });
   }
 
-  return { mount, mountLBGroups, ownGroupForDelete, renderList, renderCreate, renderDetail };
+  return { mount, mountLBGroups, groupsForDelete, renderList, renderCreate, renderDetail };
 })();

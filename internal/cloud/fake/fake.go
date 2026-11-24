@@ -189,22 +189,6 @@ func (p *Provider) findOwnLocked(spec cloud.LBSpec) string {
 	return ""
 }
 
-func (p *Provider) ReleaseOwnGroup(_ context.Context, spec cloud.LBSpec, groupID string) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if groupID == "" {
-		groupID = p.findOwnLocked(spec)
-	}
-	g, ok := p.groups[spec.ProjectID][groupID]
-	if !ok {
-		return "", nil
-	}
-	g.Description = "Kept when load balancer " + spec.Name + " was deleted"
-	p.groups[spec.ProjectID][groupID] = g
-	delete(p.objects, groupID) // the tenant's now, not the load balancer's
-	return groupID, nil
-}
-
 func (p *Provider) PortSecurityGroups(_ context.Context, _, _, portID string) ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -297,11 +281,17 @@ func (p *Provider) Create(ctx context.Context, spec cloud.LBSpec, res cloud.Reso
 		return save(ctx, res)
 	}
 	if res.SecurityGroupID == "" && spec.OwnGroup {
-		res.SecurityGroupID = p.add("secgroup")
+		// Like OpenStack: a resumed create finds the group it made by its tag.
 		p.mu.Lock()
-		p.newGroupLocked(spec.ProjectID, res.SecurityGroupID, cloud.SecurityGroupSpec{
-			Name: "lb-" + spec.Name, Description: ownDescription(spec.LBID), Rules: cloud.LBGroupRules})
+		res.SecurityGroupID = p.findOwnLocked(spec)
 		p.mu.Unlock()
+		if res.SecurityGroupID == "" {
+			res.SecurityGroupID = p.add("secgroup")
+			p.mu.Lock()
+			p.newGroupLocked(spec.ProjectID, res.SecurityGroupID, cloud.SecurityGroupSpec{
+				Name: "lb-" + spec.Name, Description: ownDescription(spec.LBID), Rules: cloud.LBGroupRules})
+			p.mu.Unlock()
+		}
 		if err := save(ctx, res); err != nil {
 			return res, err
 		}
@@ -357,12 +347,17 @@ func (p *Provider) Create(ctx context.Context, spec cloud.LBSpec, res cloud.Reso
 func (p *Provider) Delete(_ context.Context, spec cloud.LBSpec, res cloud.Resources) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if res.SecurityGroupID == "" { // never recorded: found by its description
-		res.SecurityGroupID = p.findOwnLocked(spec)
+	for _, id := range spec.DeleteSecurityGroupIDs {
+		inUse := false
+		for port, groups := range p.ports {
+			inUse = inUse || (port != res.PortID && slices.Contains(groups, id))
+		}
+		if !inUse { // like Neutron: a group another port uses stays
+			delete(p.groups[spec.ProjectID], id)
+			delete(p.objects, id)
+		}
 	}
-	if res.SecurityGroupID != "" {
-		delete(p.groups[spec.ProjectID], res.SecurityGroupID)
-	}
+	res.SecurityGroupID = "" // the default group is one of the port's groups: deleted above if ticked
 	delete(p.ports, res.PortID)
 	for _, id := range []string{res.FloatingIPID, res.ServerID, res.PortID, res.SecurityGroupID} {
 		delete(p.objects, id)

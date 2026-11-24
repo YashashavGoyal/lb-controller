@@ -95,7 +95,7 @@ const data = {
   listLBs: () => api('/api/v1/lbs' + q()).then(b => b.data || []),
   getLB: id => api(lbAPI(id)).then(b => b.data),
   createLB: body => api('/api/v1/lbs' + q(), { method: 'POST', body: JSON.stringify(body) }).then(b => b.data),
-  deleteLB: (id, deleteGroup = true) => api(lbAPI(id) + (deleteGroup ? '' : '&delete_security_group=false'), { method: 'DELETE' }),
+  deleteLB: (id, groupIds = []) => api(lbAPI(id) + (groupIds.length ? '&delete_security_group_ids=' + groupIds.map(enc).join(',') : ''), { method: 'DELETE' }),
   routes: id => api(lbAPI(id, '/routes')).then(b => b.data || []),
   route: (id, rid) => api(lbAPI(id, '/routes/' + enc(rid))).then(b => b.data),
   saveRoute: (id, rid, body) => api(lbAPI(id, rid ? '/routes/' + enc(rid) : '/routes'), { method: rid ? 'PUT' : 'POST', body: JSON.stringify(body) }).then(b => b.data),
@@ -579,7 +579,7 @@ async function renderLBDetail(id, tab, seq) {
     `<span class="title-row">${esc(lb.name)} ${stateBadge(lb.state)}</span>`,
     `<span class="mono">${esc(lb.id)}</span> · region ${esc(lb.region_id)} · created ${ago(lb.created_at)}${lb.floating_ip ? ` · public <span class="mono">${esc(lb.floating_ip)}</span>` : ''}${lb.private_ip ? ` · private <span class="mono">${esc(lb.private_ip)}</span>` : ''}`,
     lb.state === 'PENDING_DELETE' ? '' : `${lb.state === 'ERROR' ? '' : `<a class="btn btn-primary" href="#/lbs/${enc(id)}/routes/new">${icon.plus}Add route</a>`}
-     <button class="btn btn-danger" onclick="removeLB('${esc(lb.id)}', ${esc(JSON.stringify(lb.name))}, '${esc(lb.own_security_group_id || '')}')">${icon.trash}Delete</button>`);
+     <button class="btn btn-danger" onclick="removeLB('${esc(lb.id)}', ${esc(JSON.stringify(lb.name))})">${icon.trash}Delete</button>`);
 
   const kpis = `<div class="grid grid-kpi">
     ${kpi('Routes', `${b.routes.length}`, `${plural(new Set(b.routes.flatMap(r => r.domains || [])).size, 'domain')}`)}
@@ -718,26 +718,28 @@ async function setWafMode(lbId, rid, mode) {
 
 // removeLB asks before deleting a load balancer. If it has its own security group (made because
 // none was chosen), a ticked-by-default box deletes that group too; other groups always stay.
-async function removeLB(id, name, ownGroupId) {
-  // Says up front if the own group stays because another server uses it (rule 9: no silent outcomes).
-  const own = ownGroupId ? await securityGroupPicker.ownGroupForDelete(q(), id, ownGroupId) : null;
-  if (own && own.others.length) {
-    // A load balancer's port is named after its ID: show its name instead.
-    const names = new Map((await data.listLBs().catch(() => [])).map(lb => [lb.id, `load balancer ${lb.name}`]));
-    own.others = own.others.map(p => ({ ...p, name: names.get(p.name) || p.name }));
-  }
-  const groupName = own ? own.name : ownGroupId;
-  const inUse = own && own.others.length > 0;
+// removeLB asks before deleting a load balancer, and which of its security groups to delete with
+// it: none is ticked; a group something else uses can't be ticked, and says what uses it.
+async function removeLB(id, name) {
+  let groups = [];
+  try {
+    groups = await securityGroupPicker.groupsForDelete(q(), id); // ui/securitygroups.js
+  } catch (e) { /* the load balancer can still be deleted; no group is */ }
+  const row = g => {
+    const blocked = g.others.length > 0 || g.gone;
+    const why = g.gone ? 'Not found: already deleted' : blocked ? `Used by ${g.others.map(esc).join(', ')}: can't delete` : '';
+    return `<label class="checkbox sg-del-row ${blocked ? 'faint' : ''}"><input type="checkbox" name="delete_group" value="${esc(g.id)}" ${blocked ? 'disabled' : ''} />
+      <span><strong>${esc(g.name)}</strong>${g.made ? ' <span class="badge accent">Made for this load balancer</span>' : ''}
+        ${why ? `<span class="field-hint ${g.gone ? '' : 'warn-text'}" style="display:block">${why}</span>` : ''}</span></label>`;
+  };
   const dlg = document.createElement('dialog');
   dlg.className = 'dialog';
   dlg.innerHTML = `<form method="dialog" class="dialog-body">
       <h2 class="dialog-title">Delete load balancer</h2>
       <p>Delete <strong>${esc(name)}</strong> and all its routes? Its VM and public IP are removed. This cannot be undone.</p>
-      ${ownGroupId ? `<label class="checkbox" style="align-items:flex-start"><input type="checkbox" name="delete_group" ${inUse ? 'disabled' : 'checked'} />
-          <span>Also delete security group <strong>${esc(groupName)}</strong>, made for this load balancer</span></label>
-        <p class="field-hint ${inUse ? 'warn-text' : ''}" style="margin-top:-8px">${inUse
-          ? `It is kept: ${own.others.length === 1 ? 'something else uses' : `${own.others.length} other servers use`} it (${own.others.map(p => esc(p.name || p.id)).join(', ')}).`
-          : 'Other security groups on it are kept.'}</p>` : ''}
+      ${groups.length ? `<div class="field"><span class="field-label">Also delete these security groups?</span>
+          <span class="field-hint" style="margin-top:-2px">Ticked groups are deleted once the VM is gone. Unticked ones stay in your project.</span>
+          <div class="sg-del-list">${groups.map(row).join('')}</div></div>` : ''}
       <div class="dialog-actions">
         <button class="btn" value="cancel">Cancel</button>
         <button class="btn btn-danger" value="delete">${icon.trash}Delete</button>
@@ -746,12 +748,12 @@ async function removeLB(id, name, ownGroupId) {
   document.body.appendChild(dlg);
   dlg.addEventListener('close', async () => {
     const confirmed = dlg.returnValue === 'delete';
-    const deleteGroup = !ownGroupId || (!inUse && dlg.querySelector('[name=delete_group]').checked);
+    const ticked = [...dlg.querySelectorAll('[name=delete_group]:checked')].map(i => i.value);
     dlg.remove();
     if (!confirmed) return;
     try {
-      await data.deleteLB(id, deleteGroup);
-      toast('good', `Deleting load balancer "${name}"`);
+      await data.deleteLB(id, ticked);
+      toast('good', `Deleting load balancer "${name}"${ticked.length ? ` and ${ticked.length} security group${ticked.length === 1 ? '' : 's'}` : ''}`);
       location.hash = '#/lbs';
     } catch (e) { toast('bad', 'Delete failed: ' + e.message); }
   });

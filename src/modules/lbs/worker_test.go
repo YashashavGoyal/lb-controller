@@ -81,8 +81,9 @@ func TestWorker_CreateAndDelete(t *testing.T) {
 		t.Fatalf("expected the 4 objects of the good load balancer only (own group, port, server, IP), got %d", n)
 	}
 
-	for _, id := range []string{ok.ID, bad.ID} {
-		if err := svc.Delete(ctx, scope, id, false); err != nil {
+	// The good one is deleted with its default group ticked; the failed one has no group left.
+	for id, groups := range map[string][]string{ok.ID: lb.SecurityGroupIDs, bad.ID: nil} {
+		if err := svc.Delete(ctx, scope, id, groups); err != nil {
 			t.Fatal(err)
 		}
 		wait(id, "")

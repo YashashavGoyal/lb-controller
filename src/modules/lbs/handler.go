@@ -3,6 +3,7 @@ package lbs
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -18,7 +19,7 @@ type LBService interface {
 	Create(ctx context.Context, scope tenant.Scope, req CreateRequest) (*LoadBalancer, error)
 	Get(ctx context.Context, scope tenant.Scope, id string) (*LoadBalancer, error)
 	List(ctx context.Context, scope tenant.Scope) ([]LoadBalancer, error)
-	Delete(ctx context.Context, scope tenant.Scope, id string, keepGroup bool) error
+	Delete(ctx context.Context, scope tenant.Scope, id string, deleteGroups []string) error
 	SecurityGroups(ctx context.Context, scope tenant.Scope, id string) (*SecurityGroupsView, error)
 	SetSecurityGroups(ctx context.Context, scope tenant.Scope, id string, req SecurityGroupsRequest) (*SecurityGroupsView, error)
 	AttachSecurityGroup(ctx context.Context, scope tenant.Scope, id, sgID string) (*SecurityGroupsView, error)
@@ -78,9 +79,9 @@ func (h *Handler) RequireLB(next http.Handler) http.Handler {
 //	@Description	Saves the load balancer as PENDING_CREATE, publishes its first config (no routes: every
 //	@Description	host gets 404 until routes are added) and starts building its VM in the project. Poll
 //	@Description	GET /api/v1/lbs/{lb_id} until the state is ACTIVE (floating_ip set) or ERROR (error set).
-//	@Description	The VM gets the security_group_ids given or, with none, a new group of its own, lb-<name>
-//	@Description	(HTTP, HTTPS and HTTP/3 in from anywhere; own_security_group_id once made). warnings in
-//	@Description	the response say if the chosen groups leave TCP 80 or 443 closed.
+//	@Description	The VM gets the security_group_ids given or, with none, a default group made for it,
+//	@Description	lb-<name> (HTTP, HTTPS and HTTP/3 in from anywhere). warnings in the response say if
+//	@Description	the chosen groups leave TCP 80 or 443 closed.
 //	@Tags			loadbalancers
 //	@Accept			json
 //	@Produce		json
@@ -163,15 +164,16 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 // Delete godoc
 //
 //	@Summary		Delete a load balancer
-//	@Description	Marks the load balancer PENDING_DELETE. Its VM, port, floating IP and own security group
-//	@Description	(unless delete_security_group=false) are deleted in the background, then the load
-//	@Description	balancer with its routes, revisions and pod status. Other groups on it are never deleted.
+//	@Description	Marks the load balancer PENDING_DELETE. Its VM, port and floating IP are deleted in the
+//	@Description	background, then the security groups listed in delete_security_group_ids (none by default),
+//	@Description	then the load balancer with its routes, revisions and pod status. Each listed group must be
+//	@Description	on the load balancer and used by nothing else; otherwise nothing is deleted (422 / 409).
 //	@Tags			loadbalancers
 //	@Produce		json
 //	@Param			project_id				query		string					true	"OpenStack project ID"
 //	@Param			region_id				query		string					true	"Region ID"
 //	@Param			lb_id					path		string					true	"Load balancer ID"
-//	@Param			delete_security_group	query		bool					false	"Also delete the load balancer's own security group (default true)"
+//	@Param			delete_security_group_ids	query		string					false	"Comma-separated IDs of the load balancer's security groups to delete with it"
 //	@Success		202			{object}	response.SuccessBody	"Load balancer being deleted"
 //	@Failure		404			{object}	response.ErrorBody		"Not found in this project and region (NOT_FOUND)"
 //	@Security		BearerAuth
@@ -181,16 +183,18 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	keepGroup := false
-	switch r.URL.Query().Get("delete_security_group") {
-	case "", "true":
-	case "false":
-		keepGroup = true
-	default:
-		writeErr(w, r, apperror.Validation("invalid input data: delete_security_group must be true or false"))
-		return
+	var deleteGroups []string
+	for _, id := range strings.Split(r.URL.Query().Get("delete_security_group_ids"), ",") {
+		if id = strings.TrimSpace(id); id == "" {
+			continue
+		}
+		if !tenant.ValidID(id) {
+			writeErr(w, r, apperror.Validation("invalid input data: delete_security_group_ids must be security group IDs separated by commas"))
+			return
+		}
+		deleteGroups = append(deleteGroups, id)
 	}
-	if err := h.svc.Delete(r.Context(), scope, chi.URLParam(r, "lb_id"), keepGroup); err != nil {
+	if err := h.svc.Delete(r.Context(), scope, chi.URLParam(r, "lb_id"), deleteGroups); err != nil {
 		writeErr(w, r, err)
 		return
 	}

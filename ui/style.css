@@ -732,6 +732,8 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .sg-row-actions > * + * { margin-left: 6px; }
 .sg-attach { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; }
 .sg-dialog { width: min(820px, calc(100vw - 32px)); max-height: calc(100vh - 48px); }
+.sg-del-list { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.sg-del-row { align-items: flex-start; }
 .sg-dialog-form { max-width: none; }
 .sg-add { display: flex; flex-direction: column; gap: 8px; padding: 16px 20px 20px; border-top: 1px solid var(--border); }
 @media (max-width: 760px) {

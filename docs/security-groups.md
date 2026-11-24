@@ -1,13 +1,24 @@
 # Security groups: how changes stay safe
 
-Nov 23, 2026. How lb-controller changes security groups so that every change either fully happens or does not happen at all, and running it twice is the same as running it once. OpenStack has no transactions, so these are the rules the code follows to get there.
+Nov 23, 2026, updated Nov 24. How lb-controller changes security groups so that every change either fully happens or does not happen at all, and running it twice is the same as running it once. OpenStack has no transactions, so these are the rules the code follows to get there.
 
 ## The model
 
 - A load balancer's VM has one port. The **port's security groups** are the load balancer's firewall.
-- With no group chosen at create, the load balancer gets **its own group**, `lb-<name>` (HTTP, HTTPS and HTTP/3 in, everything out). Its description names the load balancer ID.
+- With no group chosen at create, the load balancer gets a **default group**, `lb-<name>` (HTTP, HTTPS and HTTP/3 in, everything out), because it needs at least one to work. After that it is just one of the port's groups, like any other.
 - Groups live in the tenant's project. The tenant edits rules on the group's page and attaches or removes groups on the load balancer's Security tab.
-- Deleting a load balancer deletes its own group too, unless the tenant keeps it. Other groups are never deleted.
+- Deleting a load balancer asks which of its groups to delete too. **None is ticked**; the tenant ticks the ones to delete, or none. A group something else uses can't be ticked.
+
+## The data
+
+One column, `lbs.security_group_ids` (`TEXT[]`):
+
+| Load balancer state | `security_group_ids` holds |
+| --- | --- |
+| `PENDING_CREATE`, `ACTIVE`, `ERROR` | The groups on the VM's port: the chosen ones, or the default group once made. A copy: the port in OpenStack is the truth (rule 8). |
+| `PENDING_DELETE` | The groups the tenant ticked to delete. The port's list is no longer needed, so the same column carries the choice to the worker. |
+
+Nothing else is stored: there is no "own group" column (dropped in migration 000008).
 
 ## The rules
 
@@ -24,7 +35,7 @@ Nov 23, 2026. How lb-controller changes security groups so that every change eit
 3. After every operation:
    - every load balancer's port has at least one security group;
    - every group on a port belongs to the load balancer's project;
-   - a load balancer that wants its own group either has it recorded, or the group does not exist yet.
+   - a group is only deleted with a load balancer if the tenant ticked it, and nothing else used it at that moment.
 
 ### Isolated: one change at a time
 
@@ -32,12 +43,12 @@ Nov 23, 2026. How lb-controller changes security groups so that every change eit
 
 ### Durable: crashes do not lose work
 
-5. **The own group carries its owner's name, so nothing extra has to be saved.** Its description names the load balancer ID (`Security group of load balancer lb-…, made by lb-controller…`). That tag is unique to the load balancer, so it answers "which group is this load balancer's own?" without any extra column:
-   - **Create:** with no group chosen, the worker looks for a group with the tag and makes one only if there is none. A crash between making the group and saving its ID never makes a second one.
-   - **Delete:** the worker removes the own group by its saved ID or, if the ID was never saved (deleted within the first second, or a crash), by the tag. A load balancer that only has chosen groups has no tagged group, so nothing is deleted. No timing can leave the group behind.
-   - **Keep:** when the tenant deletes the load balancer and keeps the group, the delete request **releases** it first, before anything else: the tag is replaced (`Kept when load balancer … was deleted`) and the saved ID is cleared. The group is now an ordinary group of the project; the worker can no longer find it, so it stays. If releasing fails, the request fails and nothing changes.
+5. **The choice is saved before anything is deleted.**
+   - **Delete:** the delete request checks every ticked group (on this load balancer's port, used by no other port) and saves them in `security_group_ids` with the state `PENDING_DELETE`. Only then does the worker run: it deletes the VM, port and floating IP, then the ticked groups, in parallel. Groups come last because OpenStack refuses to delete a group a port still uses. A crash in between resumes from the saved list; deleting a group that is already gone is not an error.
+   - **Create:** the default group's description names the load balancer ID (`Security group of load balancer lb-…`). This tag is used **only while creating**: a create resumed after a crash finds the group it made instead of making a second one. Nothing reads it after that, so the tenant may change the description freely (at worst, an edit in the first minute plus a crash at that moment makes one extra unused group).
+   - **Failed create:** the default group it made is deleted with the rest; nothing ever used it.
 
-   **Edge case: keep while the load balancer is still being created.** The worker makes the own group as its first step, within a second or two of the create. If the tenant deletes with "keep" before that step ran, there is no group yet, so there is nothing to release. The create then either stops before making it, or makes it and stops at its next step (it sees the delete); in that second case the group carries the tag and the delete removes it with the rest. So "keep" only keeps a group that existed when the tenant clicked Delete. That is fine: a group made in those seconds was never edited by the tenant and never protected any traffic, so there is nothing to keep. In the console this cannot happen through the dialog anyway: the "Also delete security group" box only appears once the own group exists.
+   **Edge case: delete while the load balancer is still being created.** The dialog lists the groups the load balancer has at that moment. If the default group is not made yet (the first second or two), it is not listed, so it is not deleted: it stays in the project as an ordinary group the tenant can delete. Nothing is lost or broken; at most one unused group is left.
 
 ### Idempotent: twice is the same as once
 
@@ -47,7 +58,7 @@ Nov 23, 2026. How lb-controller changes security groups so that every change eit
    - **Add a rule** that the group already has: success, reported as "already there".
    - **Delete a rule** that is already gone: success.
    - **Replace** the groups (`PUT`) with the list the port already has: success, nothing changes.
-7. Everything lb-controller makes is **tagged with the load balancer ID** (the own group's description), so a retry finds it instead of making a copy.
+7. The default group is **tagged with the load balancer ID** (its description), so a retried create finds it instead of making a copy.
 
 ### One source of truth
 
@@ -55,7 +66,7 @@ Nov 23, 2026. How lb-controller changes security groups so that every change eit
 
 ### No silent outcomes
 
-9. Every call says what really happened: which rules were added and which were already there; whether a group was attached or already attached. Before deleting a load balancer, the dialog says if its own group is also used by another server: then it is kept, and the tenant knows it up front.
+9. Every call says what really happened: which rules were added and which were already there; whether a group was attached or already attached. The delete dialog shows a group that something else uses as "Used by …: can't delete" (its box can't be ticked), and the API refuses such a delete (409) instead of silently keeping the group.
 
 ## Known limits
 
@@ -66,11 +77,11 @@ Nov 23, 2026. How lb-controller changes security groups so that every change eit
 
 | Call | Idempotent | Atomic |
 | --- | --- | --- |
-| `POST /api/v1/lbs` (no groups) | The own group is found by its tag on retry | A failed create removes everything it made |
+| `POST /api/v1/lbs` (no groups) | The default group is found by its tag on retry | A failed create removes everything it made |
 | `GET /api/v1/lbs/{id}/security-groups` | Read only; refreshes the database copy | – |
 | `PUT /api/v1/lbs/{id}/security-groups` | Same list: no change | Port reverted if recording fails |
 | `POST /api/v1/lbs/{id}/security-groups/{sg_id}` | Already attached: no change | One port update |
 | `DELETE /api/v1/lbs/{id}/security-groups/{sg_id}` | Not attached: no change | Refused up front if it is the last group |
 | `POST /api/v1/security-groups/{sg_id}/rules` | Existing rules reported, not errors | Rules this call added are removed on failure |
 | `DELETE /api/v1/security-groups/{sg_id}/rules/{rule_id}` | Already gone: success | One call |
-| `DELETE /api/v1/lbs/{id}?delete_security_group=false` | Releasing twice releases nothing more | The group is released before the load balancer is marked for deletion; if that fails, nothing changes |
+| `DELETE /api/v1/lbs/{id}?delete_security_group_ids=a,b` | Groups already gone are not errors | Every group checked first (on this load balancer, used by nothing else): one fails, nothing is deleted |

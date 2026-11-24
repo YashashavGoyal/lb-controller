@@ -28,17 +28,15 @@ type LoadBalancer struct {
 	Name      string `json:"name" example:"customer-portal"`
 	State     string `json:"state" enums:"PENDING_CREATE,ACTIVE,PENDING_DELETE,ERROR"`
 	NetworkID string `json:"network_id,omitempty"` // user network the VM gets its port on
-	// Security groups on the VM's port: the ones chosen or attached, and the own one.
-	SecurityGroupIDs []string `json:"security_group_ids"`
-	// The group made for this load balancer because none was chosen at create. Deleting the
-	// load balancer deletes it too, unless the tenant asks to keep it.
-	SecurityGroupID string    `json:"own_security_group_id,omitempty"`
-	ServerID        string    `json:"server_id,omitempty"`   // the VM, in the tenant's project
-	PrivateIP       string    `json:"private_ip,omitempty"`  // VM address on NetworkID
-	FloatingIP      string    `json:"floating_ip,omitempty"` // public address, once the VM is up
-	Error           string    `json:"error,omitempty"`       // why the last create or delete step failed
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	// Security groups on the VM's port: the ones chosen or attached, or the default group made
+	// when none was chosen. While PENDING_DELETE: the groups to delete with the load balancer.
+	SecurityGroupIDs []string  `json:"security_group_ids"`
+	ServerID         string    `json:"server_id,omitempty"`   // the VM, in the tenant's project
+	PrivateIP        string    `json:"private_ip,omitempty"`  // VM address on NetworkID
+	FloatingIP       string    `json:"floating_ip,omitempty"` // public address, once the VM is up
+	Error            string    `json:"error,omitempty"`       // why the last create or delete step failed
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 	// Warnings about the create request (e.g. no security group opens HTTPS). Only in the
 	// create response; not stored.
 	Warnings []string `json:"warnings,omitempty"`
@@ -51,12 +49,11 @@ type LoadBalancer struct {
 // resources returns the OpenStack objects of lb.
 func (lb *LoadBalancer) resources() cloud.Resources {
 	return cloud.Resources{
-		SecurityGroupID: lb.SecurityGroupID,
-		PortID:          lb.PortID,
-		PrivateIP:       lb.PrivateIP,
-		ServerID:        lb.ServerID,
-		FloatingIPID:    lb.FloatingIPID,
-		FloatingIP:      lb.FloatingIP,
+		PortID:       lb.PortID,
+		PrivateIP:    lb.PrivateIP,
+		ServerID:     lb.ServerID,
+		FloatingIPID: lb.FloatingIPID,
+		FloatingIP:   lb.FloatingIP,
 	}
 }
 

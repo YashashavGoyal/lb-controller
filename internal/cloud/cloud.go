@@ -15,12 +15,14 @@ type LBSpec struct {
 	ProjectID string
 	RegionID  string
 	NetworkID string // user network the VM gets its port on
-	// SecurityGroupIDs are the project's groups the tenant chose for the VM's port.
+	// SecurityGroupIDs are the groups for the VM's port (Create).
 	SecurityGroupIDs []string
-	// OwnGroup: no group was chosen, so Create makes the load balancer's own group
-	// (Resources.SecurityGroupID) if it is missing. Delete does not need it: it always removes
-	// the own group, by its recorded ID or, if none was recorded, by its description.
+	// OwnGroup: no group was chosen, so Create makes the load balancer's default group
+	// (Resources.SecurityGroupID) if it is missing.
 	OwnGroup bool
+	// DeleteSecurityGroupIDs are the groups Delete removes once the port is gone: the ones the
+	// tenant ticked when deleting the load balancer, or the default group a failed create made.
+	DeleteSecurityGroupIDs []string
 	// UserData is the cloud-init script the VM runs on first boot.
 	UserData []byte
 }
@@ -28,8 +30,9 @@ type LBSpec struct {
 // Resources are the OpenStack objects a load balancer is made of. An empty ID means that
 // object does not exist (yet).
 type Resources struct {
-	// SecurityGroupID is the load balancer's own group, once made. Its description names the
-	// load balancer ID: that tag is how Delete finds it when the ID was never recorded.
+	// SecurityGroupID is the default group Create made (OwnGroup). Its description names the
+	// load balancer ID, so a create resumed after a crash finds it instead of making another.
+	// Not kept after the create: the group is then just one of the port's groups.
 	SecurityGroupID string
 	PortID          string
 	PrivateIP       string
@@ -177,11 +180,6 @@ type Provider interface {
 	// DeleteSecurityGroupRule removes rule ruleID of the project's group groupID. A rule that is
 	// already gone is not an error; a rule of another group is a *UserError.
 	DeleteSecurityGroupRule(ctx context.Context, projectID, regionID, groupID, ruleID string) error
-	// ReleaseOwnGroup makes the load balancer's own group (groupID, or found by its description
-	// if "") an ordinary group of the project: its description no longer names the load
-	// balancer, so Delete cannot find or remove it. Returns the group's ID, or "" if there is
-	// none yet. Idempotent.
-	ReleaseOwnGroup(ctx context.Context, spec LBSpec, groupID string) (string, error)
 	// PortSecurityGroups returns the groups on a port as OpenStack has them: the truth the
 	// database copy is refreshed from.
 	PortSecurityGroups(ctx context.Context, projectID, regionID, portID string) ([]string, error)
@@ -192,7 +190,8 @@ type Provider interface {
 	// (if spec.OwnGroup), port (with the chosen groups and the own one), server, floating IP.
 	// It waits until the server is ACTIVE. res holds the progress so far.
 	Create(ctx context.Context, spec LBSpec, res Resources, save SaveFunc) (Resources, error)
-	// Delete removes every object in res. Objects already gone are not an error.
+	// Delete removes every object in res, then the groups in spec.DeleteSecurityGroupIDs.
+	// Objects already gone are not an error; a group still used elsewhere is kept.
 	Delete(ctx context.Context, spec LBSpec, res Resources) error
 }
 

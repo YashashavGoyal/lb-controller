@@ -26,8 +26,6 @@ import (
 // SecurityGroupsView is a load balancer's groups as its port has them.
 type SecurityGroupsView struct {
 	SecurityGroupIDs []string `json:"security_group_ids"`
-	// The group made for this load balancer; deleted with it unless kept.
-	OwnSecurityGroupID string `json:"own_security_group_id,omitempty"`
 	// "port": read from the VM's port in OpenStack. "record": the saved copy, because the
 	// load balancer has no port yet (being created) or it could not be read.
 	Source string `json:"source" enums:"port,record"`
@@ -49,7 +47,7 @@ func (s *Service) SecurityGroups(ctx context.Context, scope tenant.Scope, id str
 	if err != nil {
 		return nil, err
 	}
-	view := &SecurityGroupsView{SecurityGroupIDs: nonNilIDs(lb.SecurityGroupIDs), OwnSecurityGroupID: lb.SecurityGroupID, Source: "record"}
+	view := &SecurityGroupsView{SecurityGroupIDs: nonNilIDs(lb.SecurityGroupIDs), Source: "record"}
 	if lb.State != StateActive || lb.PortID == "" {
 		return view, nil
 	}
@@ -138,7 +136,7 @@ func (s *Service) changeGroups(ctx context.Context, scope tenant.Scope, id strin
 		if err != nil {
 			return err
 		}
-		view = &SecurityGroupsView{SecurityGroupIDs: ids, OwnSecurityGroupID: lb.SecurityGroupID, Source: "port", Warnings: warnings}
+		view = &SecurityGroupsView{SecurityGroupIDs: ids, Source: "port", Warnings: warnings}
 		if !slices.Equal(ids, before) {
 			if err := s.provider.SetPortSecurityGroups(ctx, scope.ProjectID, scope.RegionID, lb.PortID, ids); err != nil {
 				return cloud.AppError(err, "Could not change the security groups in OpenStack")

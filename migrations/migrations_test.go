@@ -10,8 +10,8 @@ func TestLatestMatchesNewestFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if latest != 7 {
-		t.Fatalf("expected latest version 7, got %d", latest)
+	if latest != 8 {
+		t.Fatalf("expected latest version 8, got %d", latest)
 	}
 }
 
