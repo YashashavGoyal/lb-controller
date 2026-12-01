@@ -161,6 +161,7 @@ curl -X POST "http://localhost:8080/api/v1/lbs/$LB_ID/routes?project_id=$PROJECT
     "waf": {
       "engine_mode": "On",
       "enable_crs": true,
+      "allow_api_methods": true,
       "custom_directives": "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""
     }
   }'

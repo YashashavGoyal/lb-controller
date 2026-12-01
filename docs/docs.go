@@ -2781,7 +2781,7 @@ const docTemplate = `{
                     "$ref": "#/definitions/routes.WAFPolicy"
                 },
                 "warnings": {
-                    "description": "Things that work but may not be what was meant (e.g. a domain another route's wildcard\ntakes first). Not stored; set on create and update.",
+                    "description": "Things that work but may not be what was meant (e.g. a domain another route's wildcard\ntakes first, or a rule an earlier rule takes). Not stored; set on create, update and get.",
                     "type": "array",
                     "items": {
                         "type": "string"
@@ -3082,6 +3082,10 @@ const docTemplate = `{
         "routes.WAFConfigRequest": {
             "type": "object",
             "properties": {
+                "allow_api_methods": {
+                    "description": "Allow PUT, PATCH and DELETE through the Core Rule Set (blocked by default). For REST APIs.",
+                    "type": "boolean"
+                },
                 "custom_directives": {
                     "description": "Raw SecLang rules",
                     "type": "string",
@@ -3123,6 +3127,9 @@ const docTemplate = `{
         "routes.WAFPatchRequest": {
             "type": "object",
             "properties": {
+                "allow_api_methods": {
+                    "type": "boolean"
+                },
                 "custom_directives": {
                     "type": "string"
                 },
@@ -3146,6 +3153,10 @@ const docTemplate = `{
         "routes.WAFPolicy": {
             "type": "object",
             "properties": {
+                "allow_api_methods": {
+                    "description": "Let the Core Rule Set allow PUT, PATCH and DELETE too (it allows only GET, HEAD, POST\nand OPTIONS by default), for REST APIs.",
+                    "type": "boolean"
+                },
                 "created_at": {
                     "type": "string"
                 },

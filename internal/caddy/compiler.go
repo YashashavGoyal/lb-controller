@@ -196,6 +196,10 @@ func compileWAF(w routes.WAFPolicy) *WAFHandler {
 	sb.WriteString("Include @coraza.conf-recommended\n")
 	if w.EnableCRS {
 		sb.WriteString("Include @crs-setup.conf.example\n")
+		if w.AllowAPIMethods {
+			// CRS's own setting (900200), before its rules: method check 911100 then also lets these through.
+			sb.WriteString(`SecAction "id:900200,phase:1,pass,t:none,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'"` + "\n")
+		}
 		sb.WriteString("Include @owasp_crs/*.conf\n")
 	}
 	sb.WriteString(fmt.Sprintf("SecRuleEngine %s\n", w.EngineMode))

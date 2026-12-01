@@ -77,7 +77,7 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 37 | OWASP Core Rule Set protection | ✅ | On by default |
+| 37 | OWASP Core Rule Set protection | ✅ | On by default. CRS allows only GET, HEAD, POST and OPTIONS; `allow_api_methods` (the console's "Allow PUT, PATCH and DELETE") adds those three for REST APIs (CRS setting 900200, off by default) |
 | 38 | Block and detection-only modes | ✅ | |
 | 39 | Custom rules | ✅ | Raw SecLang |
 | 40 | IP allow and block lists | ❌ | |

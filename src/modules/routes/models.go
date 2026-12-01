@@ -40,13 +40,16 @@ const (
 
 // WAFPolicy defines Coraza WAF inspection parameters.
 type WAFPolicy struct {
-	ID               string        `json:"id"`
-	RouteID          string        `json:"route_id"`
-	EngineMode       WAFEngineMode `json:"engine_mode" enums:"On,DetectionOnly,Off"`
-	EnableCRS        bool          `json:"enable_crs"`        // OWASP Core Rule Set toggle
-	CustomDirectives string        `json:"custom_directives"` // Custom SecLang rules
-	CreatedAt        time.Time     `json:"created_at"`
-	UpdatedAt        time.Time     `json:"updated_at"`
+	ID         string        `json:"id"`
+	RouteID    string        `json:"route_id"`
+	EngineMode WAFEngineMode `json:"engine_mode" enums:"On,DetectionOnly,Off"`
+	EnableCRS  bool          `json:"enable_crs"` // OWASP Core Rule Set toggle
+	// Let the Core Rule Set allow PUT, PATCH and DELETE too (it allows only GET, HEAD, POST
+	// and OPTIONS by default), for REST APIs.
+	AllowAPIMethods  bool      `json:"allow_api_methods"`
+	CustomDirectives string    `json:"custom_directives"` // Custom SecLang rules
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // RedirectConfig is the setting of a redirect action.
@@ -171,9 +174,11 @@ type CreateRouteRequest struct {
 }
 
 type WAFConfigRequest struct {
-	EngineMode       WAFEngineMode `json:"engine_mode" enums:"On,DetectionOnly,Off" default:"On"`
-	EnableCRS        *bool         `json:"enable_crs,omitempty" default:"true"`                                                               // Load the OWASP Core Rule Set
-	CustomDirectives string        `json:"custom_directives" example:"SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""` // Raw SecLang rules
+	EngineMode WAFEngineMode `json:"engine_mode" enums:"On,DetectionOnly,Off" default:"On"`
+	EnableCRS  *bool         `json:"enable_crs,omitempty" default:"true"` // Load the OWASP Core Rule Set
+	// Allow PUT, PATCH and DELETE through the Core Rule Set (blocked by default). For REST APIs.
+	AllowAPIMethods  bool   `json:"allow_api_methods,omitempty"`
+	CustomDirectives string `json:"custom_directives" example:"SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""` // Raw SecLang rules
 }
 
 // PatchRouteRequest changes only the fields that are present. An empty "domains" list
@@ -190,5 +195,6 @@ type PatchRouteRequest struct {
 type WAFPatchRequest struct {
 	EngineMode       *WAFEngineMode `json:"engine_mode,omitempty" enums:"On,DetectionOnly,Off"`
 	EnableCRS        *bool          `json:"enable_crs,omitempty"`
+	AllowAPIMethods  *bool          `json:"allow_api_methods,omitempty"`
 	CustomDirectives *string        `json:"custom_directives,omitempty"`
 }

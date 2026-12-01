@@ -845,6 +845,7 @@ async function renderRouteDetail(id, rid, seq) {
         <dl class="dl">
           <dt>WAF mode</dt><dd>${wafBadge(r.waf?.engine_mode)}</dd>
           <dt>OWASP Core Rule Set</dt><dd>${r.waf?.enable_crs ? 'On' : 'Off'}</dd>
+          ${r.waf?.enable_crs && r.waf?.engine_mode !== 'Off' ? `<dt>PUT, PATCH, DELETE</dt><dd>${r.waf.allow_api_methods ? 'Allowed' : 'Blocked (403)'}</dd>` : ''}
           <dt>Custom rules</dt><dd>${(r.waf?.custom_directives || '').trim() ? `<pre class="code" style="max-height:160px">${esc(r.waf.custom_directives)}</pre>` : '<span class="faint">None</span>'}</dd>
         </dl>
       </div>
@@ -1094,6 +1095,8 @@ async function renderRouteForm(id, rid, seq) {
               `<label class="choice"><input type="radio" name="waf" value="${v}" ${r.waf?.engine_mode === v ? 'checked' : ''} /><span>${l}</span></label>`).join('')}
           </div>
           <label class="checkbox"><input type="checkbox" name="crs" ${r.waf?.enable_crs ? 'checked' : ''} /> Use the OWASP Core Rule Set (recommended)</label>
+          <label class="checkbox"><input type="checkbox" name="apiMethods" ${r.waf?.allow_api_methods ? 'checked' : ''} /> Allow PUT, PATCH and DELETE</label>
+          <span class="field-hint">The Core Rule Set allows only GET, HEAD, POST and OPTIONS and answers other methods with 403. Tick this for a REST API that uses PUT, PATCH or DELETE.</span>
           <label class="field"><span class="field-label">Custom rules <span class="faint">(optional, SecLang)</span></span>
             <textarea class="textarea" name="directives" placeholder='SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"'>${esc(r.waf?.custom_directives || '')}</textarea></label>
         </div>
@@ -1196,7 +1199,7 @@ async function renderRouteForm(id, rid, seq) {
         listen_ports: listenPorts,
         rules,
         default_action: readAction(document.querySelector('#default-action .action-edit'), 'Default action'),
-        waf: { engine_mode: form.waf.value, enable_crs: form.crs.checked, custom_directives: form.directives.value },
+        waf: { engine_mode: form.waf.value, enable_crs: form.crs.checked, allow_api_methods: form.apiMethods.checked, custom_directives: form.directives.value },
       };
     } catch (err) { return fail(err.message); }
 

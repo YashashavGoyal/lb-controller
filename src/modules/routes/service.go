@@ -172,6 +172,7 @@ func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest 
 		WAF: WAFConfigRequest{
 			EngineMode:       existing.WAF.EngineMode,
 			EnableCRS:        &enableCRS,
+			AllowAPIMethods:  existing.WAF.AllowAPIMethods,
 			CustomDirectives: existing.WAF.CustomDirectives,
 		},
 	}
@@ -197,6 +198,9 @@ func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest 
 		}
 		if req.WAF.EnableCRS != nil {
 			merged.WAF.EnableCRS = req.WAF.EnableCRS
+		}
+		if req.WAF.AllowAPIMethods != nil {
+			merged.WAF.AllowAPIMethods = *req.WAF.AllowAPIMethods
 		}
 		if req.WAF.CustomDirectives != nil {
 			merged.WAF.CustomDirectives = *req.WAF.CustomDirectives
@@ -645,6 +649,7 @@ func buildRoute(lbID, id string, req CreateRouteRequest, existing *CaddyRoute) (
 			RouteID:          id,
 			EngineMode:       req.WAF.EngineMode,
 			EnableCRS:        req.WAF.EnableCRS == nil || *req.WAF.EnableCRS,
+			AllowAPIMethods:  req.WAF.AllowAPIMethods,
 			CustomDirectives: req.WAF.CustomDirectives,
 			CreatedAt:        now,
 			UpdatedAt:        now,

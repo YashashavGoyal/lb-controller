@@ -166,15 +166,16 @@ func (r *Repository) SaveRoute(ctx context.Context, route *CaddyRoute) error {
 	}
 
 	wafQuery := `
-		INSERT INTO waf_policies (id, route_id, engine_mode, enable_crs, custom_directives, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO waf_policies (id, route_id, engine_mode, enable_crs, custom_directives, created_at, updated_at, allow_api_methods)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (id) DO UPDATE SET
 			engine_mode = EXCLUDED.engine_mode,
 			enable_crs = EXCLUDED.enable_crs,
+			allow_api_methods = EXCLUDED.allow_api_methods,
 			custom_directives = EXCLUDED.custom_directives,
 			updated_at = EXCLUDED.updated_at;
 	`
-	if _, err := tx.Exec(ctx, wafQuery, route.WAF.ID, route.ID, string(route.WAF.EngineMode), route.WAF.EnableCRS, route.WAF.CustomDirectives, route.WAF.CreatedAt, route.WAF.UpdatedAt); err != nil {
+	if _, err := tx.Exec(ctx, wafQuery, route.WAF.ID, route.ID, string(route.WAF.EngineMode), route.WAF.EnableCRS, route.WAF.CustomDirectives, route.WAF.CreatedAt, route.WAF.UpdatedAt, route.WAF.AllowAPIMethods); err != nil {
 		return fmt.Errorf("failed to save waf policy: %w", err)
 	}
 
@@ -193,7 +194,8 @@ func mapFKErr(err error, what string) error {
 const selectRoutes = `
 	SELECT r.id, r.lb_id, r.name, r.domains, r.listen_ports, r.is_active, r.created_at, r.updated_at,
 	       r.default_action, r.default_target_group_id, r.default_action_config,
-	       COALESCE(w.id, ''), COALESCE(w.engine_mode, 'On'), COALESCE(w.enable_crs, true), COALESCE(w.custom_directives, ''), COALESCE(w.created_at, r.created_at), COALESCE(w.updated_at, r.updated_at)
+	       COALESCE(w.id, ''), COALESCE(w.engine_mode, 'On'), COALESCE(w.enable_crs, true), COALESCE(w.custom_directives, ''), COALESCE(w.created_at, r.created_at), COALESCE(w.updated_at, r.updated_at),
+	       COALESCE(w.allow_api_methods, false)
 	FROM caddy_routes r
 	LEFT JOIN waf_policies w ON r.id = w.route_id
 `
@@ -208,6 +210,7 @@ func scanRoute(row pgx.Row) (CaddyRoute, error) {
 		&rt.ID, &rt.LBID, &rt.Name, &domainsJSON, &portsJSON, &rt.IsActive, &rt.CreatedAt, &rt.UpdatedAt,
 		&actType, &actTG, &actCfg,
 		&rt.WAF.ID, &engineMode, &rt.WAF.EnableCRS, &rt.WAF.CustomDirectives, &rt.WAF.CreatedAt, &rt.WAF.UpdatedAt,
+		&rt.WAF.AllowAPIMethods,
 	)
 	if err != nil {
 		return rt, err
