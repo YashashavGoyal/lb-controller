@@ -59,7 +59,7 @@ A rule's **conditions** are a list: add only the ones you need. A request must m
 
 Limits: at least 1 condition and at most **10 values per rule in total**. `path` and `method` may appear once, `header` and `query` once per name (put more values in the same condition instead); `X-Env` and `x-env` are the same header, so both is refused: `Duplicate header 'x-env' (case-insensitive)`. Empty values are refused. Each value is one item: a comma inside a value (`text/html,application/json`) is part of it, never a separator.
 
-Create and update answer with `warnings` when an earlier rule that matches on path only takes an exact path of a later rule, for example rule 10 `/api/*` before rule 20 `/api` (`/api/*` also matches `/api`). The rules are kept as given.
+Create and update answer with `warnings` when an earlier rule that matches on path only takes everything a path of a later rule can match, for example rule 10 `/api/*` before rule 20 `/api`, `/api/users` or `/api/v2/*` (`/api/*` also matches `/api`). The rules are kept as given.
 
 An **action** is one of:
 

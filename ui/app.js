@@ -1153,12 +1153,14 @@ async function renderRouteForm(id, rid, seq) {
     }
   });
 
-  // Enter in a value box adds another OR value instead of submitting the form. It never splits text.
+  // Enter in a filled value box adds another OR value instead of submitting the form; in an
+  // empty one it does nothing. It never splits text.
   form.addEventListener('keydown', e => {
     if (e.key !== 'Enter' || !e.target.matches('.cond [data-k=value], .cond [data-k=name]')) return;
     e.preventDefault();
     const cond = e.target.closest('.cond');
     if (e.target.matches('[data-k=name]')) return cond.querySelector('[data-k=value]').focus();
+    if (!e.target.value.trim()) return; // fill this box before adding another
     if (addConditionValue(cond, e.target.closest('.cond-value'))) refreshConditions(cond.closest('.rule-edit'));
   });
 

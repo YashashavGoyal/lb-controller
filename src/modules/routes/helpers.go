@@ -142,6 +142,17 @@ func normalizeCondition(c *Condition) {
 	}
 }
 
+// PrefixBase returns X for a path pattern X/*, which the data plane also matches against the
+// exact path X (Caddy's /api/* alone takes /api/ and /api/x but not /api). ok is false when X
+// is empty, holds a *, or ends in / (//* must not also take the site root /).
+func PrefixBase(pattern string) (base string, ok bool) {
+	base, ok = strings.CutSuffix(pattern, "/*")
+	if !ok || base == "" || strings.Contains(base, "*") || strings.HasSuffix(base, "/") {
+		return "", false
+	}
+	return base, true
+}
+
 // CompiledMatch folds a rule's conditions into one matcher of each kind for the data plane.
 func (r Rule) CompiledMatch() Match {
 	var m Match

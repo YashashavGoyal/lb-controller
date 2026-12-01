@@ -248,7 +248,7 @@ func expandPaths(paths []string) []string {
 	}
 	for _, p := range paths {
 		add(p)
-		if base, ok := strings.CutSuffix(p, "/*"); ok && base != "" && !strings.Contains(base, "*") {
+		if base, ok := routes.PrefixBase(p); ok {
 			add(base)
 		}
 	}

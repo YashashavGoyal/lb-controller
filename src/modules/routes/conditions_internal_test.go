@@ -90,7 +90,11 @@ func TestRuleShadowWarnings(t *testing.T) {
 		"exact first is fine":           {[]Rule{rule(20, pathCond("/api/*")), rule(10, pathCond("/api"))}, 0},
 		"earlier has another condition": {[]Rule{rule(10, pathCond("/api/*"), get), rule(20, pathCond("/api"))}, 0},
 		"other prefix":                  {[]Rule{rule(10, pathCond("/api/*")), rule(20, pathCond("/apix"))}, 0},
-		"later wildcard not checked":    {[]Rule{rule(10, pathCond("/api/*")), rule(20, pathCond("/api/v2/*"))}, 0},
+		"later wildcard under it":       {[]Rule{rule(10, pathCond("/api/*")), rule(20, pathCond("/api/v2/*"))}, 1},
+		"later *.png under it":          {[]Rule{rule(10, pathCond("/api/*")), rule(20, pathCond("/api/v2/*.png"))}, 1},
+		"later /api* reaches /apix":     {[]Rule{rule(10, pathCond("/api/*")), rule(20, pathCond("/api*"))}, 0},
+		"later suffix pattern":          {[]Rule{rule(10, pathCond("/api/*")), rule(20, pathCond("*.png"))}, 0},
+		"//* does not take /":           {[]Rule{rule(10, pathCond("//*")), rule(20, pathCond("/"))}, 0},
 	}
 	for name, c := range cases {
 		got := ruleShadowWarnings(c.rules)
@@ -99,7 +103,7 @@ func TestRuleShadowWarnings(t *testing.T) {
 		}
 	}
 	got := ruleShadowWarnings([]Rule{rule(10, pathCond("/api/*")), rule(20, pathCond("/api"))})
-	if got[0] != "rule 20 never gets path /api: rule 10 comes first and its /api/* also matches /api" {
+	if got[0] != "rule 20 never gets path /api: rule 10 comes first and its /api/* also takes /api" {
 		t.Fatalf("unexpected text: %q", got[0])
 	}
 }

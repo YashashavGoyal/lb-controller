@@ -706,24 +706,21 @@ func shadowWarnings(routes []CaddyRoute, routeID string) []string {
 	return out
 }
 
-// ruleShadowWarnings says when an exact path of a rule never reaches it because an earlier rule
-// (lower priority number) that matches on path only has a X/* pattern covering it; X/* also
-// matches X itself. The rules stay as given; this only warns.
+// ruleShadowWarnings says when a path of a rule never reaches it because an earlier rule (lower
+// priority number) that matches on path only has a X/* pattern taking everything that path can
+// match. The rules stay as given; this only warns.
 func ruleShadowWarnings(rules []Rule) []string {
 	sorted := slices.Clone(rules)
 	slices.SortStableFunc(sorted, func(a, b Rule) int { return a.Priority - b.Priority })
 	var out []string
 	for j, later := range sorted {
 		for _, p := range pathValues(later) {
-			if strings.Contains(p, "*") {
-				continue
-			}
 			for _, earlier := range sorted[:j] {
 				if len(earlier.Conditions) != 1 {
 					continue // other conditions may not hold, so the earlier rule may let it through
 				}
 				if w := coveringPrefix(p, pathValues(earlier)); w != "" {
-					out = append(out, fmt.Sprintf("rule %d never gets path %s: rule %d comes first and its %s also matches %s", later.Priority, p, earlier.Priority, w, p))
+					out = append(out, fmt.Sprintf("rule %d never gets path %s: rule %d comes first and its %s also takes %s", later.Priority, p, earlier.Priority, w, p))
 					break
 				}
 			}
@@ -741,16 +738,23 @@ func pathValues(r Rule) []string {
 	return nil
 }
 
-// coveringPrefix returns the X/* pattern among patterns that matches path, Caddy's way
-// (case-insensitive, X/* also matching X), or "".
+// coveringPrefix returns the X/* pattern among patterns that takes everything path (exact or
+// with *) can match, or "". Everything a pattern matches starts with its text before the first
+// *, so X/* covers it when that text starts with X/; it also covers X itself when X/* is
+// expanded to match X (see PrefixBase). Matching is case-insensitive, like Caddy's.
 func coveringPrefix(path string, patterns []string) string {
 	p := strings.ToLower(path)
+	fixed, _, wild := strings.Cut(p, "*")
 	for _, w := range patterns {
-		base, ok := strings.CutSuffix(strings.ToLower(w), "/*")
+		lw := strings.ToLower(w)
+		base, ok := strings.CutSuffix(lw, "/*")
 		if !ok || strings.Contains(base, "*") {
 			continue
 		}
-		if p == base || strings.HasPrefix(p, base+"/") {
+		if strings.HasPrefix(fixed, base+"/") {
+			return w
+		}
+		if exp, ok := PrefixBase(lw); ok && !wild && p == exp {
 			return w
 		}
 	}
