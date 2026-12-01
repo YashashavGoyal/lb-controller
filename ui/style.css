@@ -819,3 +819,106 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
   .tg-vm { grid-template-columns: auto 1fr 80px; }
   .action-narrow { max-width: none; }
 }
+
+/* ===== SECTIONAL FORM (ui/sectionform.js) ===== */
+.sf { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 20px; align-items: start; max-width: 1040px; }
+.sf-nav { position: sticky; top: 16px; }
+.sf-nav ol { list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.sf-step {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.sf-step:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+.sf-step:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
+.sf-step:disabled { cursor: default; color: var(--text-3); opacity: 0.7; }
+.sf-num {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 11px;
+  font-weight: 600;
+}
+.sf-step.current { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--shadow-card); outline: 1px solid var(--border); }
+.sf-step.current .sf-num { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.sf-step.done .sf-num { background: var(--good-soft); border-color: var(--good); color: var(--good); }
+.sf-step.error { color: var(--bad); }
+.sf-step.error .sf-num { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+.sf-main { padding: 0; }
+.sf-panel { padding: 22px 24px 22px; }
+.sf-head { margin-bottom: 18px; }
+.sf-kicker { font-size: 12px; font-weight: 500; color: var(--text-3); margin-bottom: 2px; }
+.sf-title { font-size: 17px; font-weight: 600; color: var(--text); outline: none; }
+.sf-sub { margin-top: 4px; color: var(--text-3); font-size: 13px; max-width: 640px; }
+.sf-error { margin-bottom: 16px; }
+.sf-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 24px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-hover);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+.sf-actions-left, .sf-actions-right { display: flex; gap: 8px; }
+.sf-review { display: flex; flex-direction: column; gap: 12px; }
+.sf-review-item { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; }
+.sf-review-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.sf-review-title { font-weight: 600; font-size: 13px; }
+
+/* Option cards: radio choices with an explanation each. */
+.option-cards { display: flex; flex-direction: column; gap: 8px; }
+.option-card { position: relative; display: block; cursor: pointer; }
+.option-card input { position: absolute; opacity: 0; pointer-events: none; }
+.option-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px 12px 40px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  position: relative;
+}
+.option-card-body::before {
+  content: '';
+  position: absolute;
+  left: 14px;
+  top: 15px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+}
+.option-card-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.option-card-text { font-size: 12.5px; color: var(--text-3); }
+.option-card input:checked + .option-card-body { border-color: var(--primary); background: var(--surface-2); }
+.option-card input:checked + .option-card-body::before { border: 4.5px solid var(--primary); }
+.option-card input:focus-visible + .option-card-body { box-shadow: 0 0 0 3px var(--accent-soft); }
+
+@media (max-width: 760px) {
+  .sf { grid-template-columns: 1fr; gap: 12px; }
+  .sf-nav { position: static; margin: 0 -16px; padding: 0 16px; overflow-x: auto; scrollbar-width: none; }
+  .sf-nav::-webkit-scrollbar { display: none; }
+  .sf-nav ol { flex-direction: row; gap: 4px; }
+  .sf-step { white-space: nowrap; padding: 6px 10px; }
+  .sf-panel { padding: 18px 16px 4px; }
+  .sf-actions { padding: 12px 16px; flex-wrap: wrap; }
+}

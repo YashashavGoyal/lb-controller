@@ -888,7 +888,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Only fields present in the body change, including inside waf. For example\n{\"waf\":{\"engine_mode\":\"DetectionOnly\"}} keeps enable_crs and custom_directives.\nSending \"domains\": [] turns the route into a catch-all.",
+                "description": "Only fields present in the body change. For example {\"waf_policy_id\":\"waf-…\"}\nchanges only the WAF policy, and {\"waf_policy_id\":\"\"} removes the WAF.\nSending \"domains\": [] turns the route into a catch-all.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2163,6 +2163,345 @@ const docTemplate = `{
                 }
             }
         },
+        "/api/v1/waf-policies": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Each with the routes (of any load balancer in the project) that use it.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "waf-policies"
+                ],
+                "summary": "List the project's WAF policies",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/wafpolicies.ListResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Missing project_id or region_id",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Routes of any load balancer in the project can use it (a route without one has no WAF).\nThe rules are loaded the way a data-plane pod would load them before the policy is saved.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "waf-policies"
+                ],
+                "summary": "Create a WAF policy",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "description": "WAF policy",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/wafpolicies.Request"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "WAF policy created",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/wafpolicies.Policy"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Missing project_id or region_id, or malformed JSON",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "Name already used in the project (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "Invalid input or rules that do not load (VALIDATION_ERROR)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/waf-policies/{waf_id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "waf-policies"
+                ],
+                "summary": "Get a WAF policy",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "WAF policy ID",
+                        "name": "waf_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "WAF policy fetched",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/wafpolicies.Policy"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "404": {
+                        "description": "Not found in the project (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Publishes a new config to every load balancer that uses the policy, in one\ntransaction: if any config is rejected, nothing changes.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "waf-policies"
+                ],
+                "summary": "Replace a WAF policy's settings",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "WAF policy ID",
+                        "name": "waf_id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "WAF policy",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/wafpolicies.Request"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "WAF policy updated",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/wafpolicies.Policy"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "404": {
+                        "description": "Not found in the project (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "Name already used in the project (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "Invalid input (VALIDATION_ERROR) or a config would not load (CONFIG_REJECTED)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Refused (409, with used_by in details) while a route uses it.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "waf-policies"
+                ],
+                "summary": "Delete a WAF policy",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "WAF policy ID",
+                        "name": "waf_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "WAF policy deleted",
+                        "schema": {
+                            "$ref": "#/definitions/response.SuccessBody"
+                        }
+                    },
+                    "404": {
+                        "description": "Not found in the project (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "A route still uses it (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
         "/healthz": {
             "get": {
                 "produces": [
@@ -2777,8 +3116,9 @@ const docTemplate = `{
                 "updated_at": {
                     "type": "string"
                 },
-                "waf": {
-                    "$ref": "#/definitions/routes.WAFPolicy"
+                "waf_policy_id": {
+                    "description": "The WAF policy the route uses; empty means no WAF.",
+                    "type": "string"
                 },
                 "warnings": {
                     "description": "Things that work but may not be what was meant (e.g. a domain another route's wildcard\ntakes first, or a rule an earlier rule takes). Not stored; set on create, update and get.",
@@ -2904,8 +3244,10 @@ const docTemplate = `{
                         "$ref": "#/definitions/routes.Rule"
                     }
                 },
-                "waf": {
-                    "$ref": "#/definitions/routes.WAFConfigRequest"
+                "waf_policy_id": {
+                    "description": "A WAF policy of the load balancer's project. Leave out (or null, or \"\") for no WAF.",
+                    "type": "string",
+                    "example": "waf-1a2b3c4d5e6f"
                 }
             }
         },
@@ -2964,8 +3306,8 @@ const docTemplate = `{
                         "$ref": "#/definitions/routes.Rule"
                     }
                 },
-                "waf": {
-                    "$ref": "#/definitions/routes.WAFPatchRequest"
+                "waf_policy_id": {
+                    "type": "string"
                 }
             }
         },
@@ -3076,118 +3418,6 @@ const docTemplate = `{
                     "maximum": 50000,
                     "minimum": 1,
                     "example": 10
-                }
-            }
-        },
-        "routes.WAFConfigRequest": {
-            "type": "object",
-            "properties": {
-                "allow_api_methods": {
-                    "description": "Allow PUT, PATCH and DELETE through the Core Rule Set (blocked by default). For REST APIs.",
-                    "type": "boolean"
-                },
-                "custom_directives": {
-                    "description": "Raw SecLang rules",
-                    "type": "string",
-                    "example": "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""
-                },
-                "enable_crs": {
-                    "description": "Load the OWASP Core Rule Set",
-                    "type": "boolean",
-                    "default": true
-                },
-                "engine_mode": {
-                    "default": "On",
-                    "enum": [
-                        "On",
-                        "DetectionOnly",
-                        "Off"
-                    ],
-                    "allOf": [
-                        {
-                            "$ref": "#/definitions/routes.WAFEngineMode"
-                        }
-                    ]
-                }
-            }
-        },
-        "routes.WAFEngineMode": {
-            "type": "string",
-            "enum": [
-                "On",
-                "DetectionOnly",
-                "Off"
-            ],
-            "x-enum-varnames": [
-                "WAFModeOn",
-                "WAFModeDetectionOnly",
-                "WAFModeOff"
-            ]
-        },
-        "routes.WAFPatchRequest": {
-            "type": "object",
-            "properties": {
-                "allow_api_methods": {
-                    "type": "boolean"
-                },
-                "custom_directives": {
-                    "type": "string"
-                },
-                "enable_crs": {
-                    "type": "boolean"
-                },
-                "engine_mode": {
-                    "enum": [
-                        "On",
-                        "DetectionOnly",
-                        "Off"
-                    ],
-                    "allOf": [
-                        {
-                            "$ref": "#/definitions/routes.WAFEngineMode"
-                        }
-                    ]
-                }
-            }
-        },
-        "routes.WAFPolicy": {
-            "type": "object",
-            "properties": {
-                "allow_api_methods": {
-                    "description": "Let the Core Rule Set allow PUT, PATCH and DELETE too (it allows only GET, HEAD, POST\nand OPTIONS by default), for REST APIs.",
-                    "type": "boolean"
-                },
-                "created_at": {
-                    "type": "string"
-                },
-                "custom_directives": {
-                    "description": "Custom SecLang rules",
-                    "type": "string"
-                },
-                "enable_crs": {
-                    "description": "OWASP Core Rule Set toggle",
-                    "type": "boolean"
-                },
-                "engine_mode": {
-                    "enum": [
-                        "On",
-                        "DetectionOnly",
-                        "Off"
-                    ],
-                    "allOf": [
-                        {
-                            "$ref": "#/definitions/routes.WAFEngineMode"
-                        }
-                    ]
-                },
-                "id": {
-                    "type": "string"
-                },
-                "route_id": {
-                    "type": "string"
-                },
-                "updated_at": {
-                    "type": "string"
                 }
             }
         },
@@ -3601,6 +3831,199 @@ const docTemplate = `{
                 },
                 "where": {
                     "description": "\"default\" (the route's default action) or \"rule \u003cpriority\u003e\".",
+                    "type": "string"
+                }
+            }
+        },
+        "wafpolicies.ListMeta": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                }
+            }
+        },
+        "wafpolicies.ListResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.Policy"
+                    }
+                },
+                "message": {
+                    "type": "string",
+                    "example": "WAF policies fetched"
+                },
+                "meta": {
+                    "$ref": "#/definitions/wafpolicies.ListMeta"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "wafpolicies.ManagedRules": {
+            "type": "object",
+            "properties": {
+                "allowed_methods": {
+                    "description": "Methods the Core Rule Set lets through; any other gets blocked (rule 911100).",
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": [
+                            "GET",
+                            "HEAD",
+                            "POST",
+                            "OPTIONS",
+                            "PUT",
+                            "PATCH",
+                            "DELETE"
+                        ]
+                    },
+                    "example": [
+                        "GET",
+                        "HEAD",
+                        "POST",
+                        "OPTIONS"
+                    ]
+                },
+                "enabled": {
+                    "description": "Load the OWASP Core Rule Set (SQL injection, XSS, path traversal, scanners, ...).",
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "wafpolicies.Mode": {
+            "type": "string",
+            "enum": [
+                "block",
+                "detect",
+                "off"
+            ],
+            "x-enum-comments": {
+                "ModeBlock": "deny it (403)",
+                "ModeDetect": "only log it",
+                "ModeOff": "run no rules"
+            },
+            "x-enum-varnames": [
+                "ModeBlock",
+                "ModeDetect",
+                "ModeOff"
+            ]
+        },
+        "wafpolicies.Policy": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "custom_directives": {
+                    "description": "Raw SecLang rules, added after the managed rules (Advanced).",
+                    "type": "string"
+                },
+                "description": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "managed_rules": {
+                    "$ref": "#/definitions/wafpolicies.ManagedRules"
+                },
+                "mode": {
+                    "description": "block, detect (log only) or off (run no rules, for every route using the policy).",
+                    "enum": [
+                        "block",
+                        "detect",
+                        "off"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.Mode"
+                        }
+                    ]
+                },
+                "name": {
+                    "type": "string"
+                },
+                "project_id": {
+                    "type": "string"
+                },
+                "region_id": {
+                    "type": "string"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "used_by": {
+                    "description": "The routes that use this policy (filled on list and get).",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.Usage"
+                    }
+                }
+            }
+        },
+        "wafpolicies.Request": {
+            "type": "object",
+            "required": [
+                "name"
+            ],
+            "properties": {
+                "custom_directives": {
+                    "description": "Raw SecLang rules (Advanced). Include, file and log directives are refused.",
+                    "type": "string",
+                    "example": "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""
+                },
+                "description": {
+                    "type": "string",
+                    "maxLength": 512
+                },
+                "managed_rules": {
+                    "description": "Leave out for the default: Core Rule Set on, GET HEAD POST OPTIONS allowed.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.ManagedRules"
+                        }
+                    ]
+                },
+                "mode": {
+                    "default": "block",
+                    "enum": [
+                        "block",
+                        "detect",
+                        "off"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.Mode"
+                        }
+                    ]
+                },
+                "name": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "example": "api-strict"
+                }
+            }
+        },
+        "wafpolicies.Usage": {
+            "type": "object",
+            "properties": {
+                "lb_id": {
+                    "type": "string"
+                },
+                "lb_name": {
+                    "type": "string"
+                },
+                "route_id": {
+                    "type": "string"
+                },
+                "route_name": {
                     "type": "string"
                 }
             }

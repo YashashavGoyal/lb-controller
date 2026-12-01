@@ -9,6 +9,7 @@ import (
 	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/src/modules/targetgroups"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 // fwd is a forward action to a loaded target group with the given targets on port.
@@ -57,9 +58,9 @@ func TestCompiler_CorazaWAFAndReverseProxy(t *testing.T) {
 			ListenPorts:   []string{":80", ":443"},
 			IsActive:      true,
 			DefaultAction: fwd("least_conn", 8080, "10.0.0.15", "10.0.0.16"),
-			WAF: routes.WAFPolicy{
-				EngineMode:       routes.WAFModeOn,
-				EnableCRS:        true,
+			WAFPolicy: &wafpolicies.Policy{
+				Mode:             wafpolicies.ModeBlock,
+				ManagedRules:     wafpolicies.DefaultManagedRules(),
 				CustomDirectives: "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\"",
 			},
 		},
@@ -166,9 +167,7 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 			ListenPorts:   []string{":80", ":443"},
 			IsActive:      true,
 			DefaultAction: fwd("round_robin", 8080, "10.0.0.20"),
-			WAF: routes.WAFPolicy{
-				EngineMode: routes.WAFModeOn,
-			},
+			WAFPolicy:     &wafpolicies.Policy{Mode: wafpolicies.ModeBlock},
 		},
 		{
 			ID:            "route-specific-domain",
@@ -177,9 +176,7 @@ func TestCompiler_DefaultDirectIPRoute(t *testing.T) {
 			ListenPorts:   []string{":80", ":443"},
 			IsActive:      true,
 			DefaultAction: fwd("round_robin", 8080, "10.0.0.30"),
-			WAF: routes.WAFPolicy{
-				EngineMode: routes.WAFModeOn,
-			},
+			WAFPolicy:     &wafpolicies.Policy{Mode: wafpolicies.ModeBlock},
 		},
 	}
 
@@ -235,7 +232,6 @@ func TestCompiler_WeightsAndCustomPorts(t *testing.T) {
 			ListenPorts:   []string{":8080"},
 			IsActive:      true,
 			DefaultAction: weighted,
-			WAF:           routes.WAFPolicy{EngineMode: routes.WAFModeOff},
 		},
 		{
 			ID:            "route-inactive",
@@ -287,8 +283,7 @@ func isNoRoute404(r caddy.Route) bool {
 func TestCompiler_UnknownHostFallback(t *testing.T) {
 	compiler := caddy.NewCompiler(caddy.DataPlaneSettings{ConfigURL: "http://lb-controller:8080/api/v1/dataplane/config"})
 	domain := routes.CaddyRoute{ID: "r1", Name: "app", IsActive: true, Domains: []string{"app.example.com"}, ListenPorts: []string{":80"},
-		DefaultAction: fwd("round_robin", 80, "10.0.0.1"),
-		WAF:           routes.WAFPolicy{EngineMode: routes.WAFModeOff}}
+		DefaultAction: fwd("round_robin", 80, "10.0.0.1")}
 	catchAll := domain
 	catchAll.ID, catchAll.Name, catchAll.Domains = "r2", "default", nil
 
@@ -315,7 +310,6 @@ func TestCompiler_UnknownHostFallback(t *testing.T) {
 // fixed responses answer without a proxy.
 func TestCompiler_RulesAndActions(t *testing.T) {
 	route := routes.CaddyRoute{ID: "r1", Name: "shop", IsActive: true, Domains: []string{"shop.example.com"}, ListenPorts: []string{":80"},
-		WAF:           routes.WAFPolicy{EngineMode: routes.WAFModeOff},
 		DefaultAction: routes.Action{Type: routes.ActionFixedResponse, FixedResponse: &routes.FixedResponseConfig{StatusCode: 404, ContentType: "text/plain", Body: "nope"}},
 		Rules: []routes.Rule{
 			{Priority: 10, Conditions: []routes.Condition{{Type: "path", Values: []string{"/api/*"}}, {Type: "method", Values: []string{"GET"}}, {Type: "header", Name: "x-env", Values: []string{"beta"}}}, Action: fwd("round_robin", 8080, "10.0.0.5")},
@@ -355,8 +349,7 @@ func TestCompiler_TargetGroupSettings(t *testing.T) {
 	a := fwd("round_robin", 8443, "10.0.0.7", "fd00::7")
 	a.TargetGroup.Protocol = targetgroups.ProtocolHTTPS
 	a.TargetGroup.HealthCheck = targetgroups.HealthCheck{Path: "/healthz", IntervalSeconds: 15, TimeoutSeconds: 3, HealthyThreshold: 2, UnhealthyThreshold: 4}
-	route := routes.CaddyRoute{ID: "r1", Name: "app", IsActive: true, Domains: []string{"app.example.com"}, ListenPorts: []string{":443"},
-		WAF: routes.WAFPolicy{EngineMode: routes.WAFModeOff}, DefaultAction: a}
+	route := routes.CaddyRoute{ID: "r1", Name: "app", IsActive: true, Domains: []string{"app.example.com"}, ListenPorts: []string{":443"}, DefaultAction: a}
 	cfg, err := caddy.NewCompiler(testSettings).Compile("lb-test", []routes.CaddyRoute{route}, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -392,8 +385,7 @@ func TestCompiler_TargetGroupSettings(t *testing.T) {
 
 func caddyProxy(t *testing.T, a routes.Action) caddy.ReverseProxyHandler {
 	t.Helper()
-	route := routes.CaddyRoute{ID: "r1", Name: "app", IsActive: true, Domains: []string{"app.example.com"}, ListenPorts: []string{":80"},
-		WAF: routes.WAFPolicy{EngineMode: routes.WAFModeOff}, DefaultAction: a}
+	route := routes.CaddyRoute{ID: "r1", Name: "app", IsActive: true, Domains: []string{"app.example.com"}, ListenPorts: []string{":80"}, DefaultAction: a}
 	cfg, err := caddy.NewCompiler(testSettings).Compile("lb-test", []routes.CaddyRoute{route}, 1)
 	if err != nil {
 		t.Fatal(err)

@@ -123,8 +123,8 @@ func (h *Handler) UpdateRoute(w http.ResponseWriter, r *http.Request) {
 // PatchRoute godoc
 //
 //	@Summary		Change some fields of a route and publish a new config revision
-//	@Description	Only fields present in the body change, including inside waf. For example
-//	@Description	{"waf":{"engine_mode":"DetectionOnly"}} keeps enable_crs and custom_directives.
+//	@Description	Only fields present in the body change. For example {"waf_policy_id":"waf-…"}
+//	@Description	changes only the WAF policy, and {"waf_policy_id":""} removes the WAF.
 //	@Description	Sending "domains": [] turns the route into a catch-all.
 //	@Tags			routes
 //	@Accept			json

@@ -11,6 +11,7 @@ import (
 	"github.com/lb/control-plane/internal/tenant"
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/src/modules/targetgroups"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 func TestRepository_Integration(t *testing.T) {
@@ -30,6 +31,7 @@ func TestRepository_Integration(t *testing.T) {
 	defer db.Close()
 	repo := routes.NewRepository(db)
 	tgs := targetgroups.NewRepository(db)
+	wafs := wafpolicies.NewRepository(db)
 
 	// Routes of the "default" load balancer (project "default", region "default"), which
 	// migration 000004 always creates.
@@ -45,6 +47,14 @@ func TestRepository_Integration(t *testing.T) {
 		t.Fatalf("failed to save target group: %v", err)
 	}
 	defer tgs.Delete(context.WithoutCancel(ctx), scope, group.ID)
+	policy := &wafpolicies.Policy{ID: "waf-repo-test", ProjectID: scope.ProjectID, RegionID: scope.RegionID, Name: "repo-test",
+		Mode: wafpolicies.ModeDetect, ManagedRules: wafpolicies.ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "PUT"}},
+		CustomDirectives: "SecRule ARGS:test \"@streq neon\" \"id:9901,deny,status:403\"", CreatedAt: now, UpdatedAt: now}
+	_ = wafs.Delete(ctx, scope, policy.ID)
+	if err := wafs.Insert(ctx, policy); err != nil {
+		t.Fatalf("failed to save WAF policy: %v", err)
+	}
+	defer wafs.Delete(context.WithoutCancel(ctx), scope, policy.ID)
 
 	forward := routes.Action{Type: routes.ActionForward, TargetGroupID: group.ID}
 	testRoute := &routes.CaddyRoute{
@@ -59,17 +69,9 @@ func TestRepository_Integration(t *testing.T) {
 			{ID: "rule-repo-1", Priority: 10, Conditions: []routes.Condition{{Type: "path", Values: []string{"/api/*"}}, {Type: "header", Name: "X-A", Values: []string{"1"}}}, Action: forward},
 			{ID: "rule-repo-2", Priority: 20, Conditions: []routes.Condition{{Type: "method", Values: []string{"GET"}}}, Action: routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: "https://x.example.com", StatusCode: 301}}},
 		},
-		WAF: routes.WAFPolicy{
-			ID:               "test-waf-repo-1",
-			RouteID:          "test-route-repo-1",
-			EngineMode:       routes.WAFModeOn,
-			EnableCRS:        true,
-			CustomDirectives: "SecRule ARGS:test \"@streq neon\" \"id:9901,deny,status:403\"",
-			CreatedAt:        now,
-			UpdatedAt:        now,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
+		WAFPolicyID: policy.ID,
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 
 	if err := repo.SaveRoute(ctx, testRoute); err != nil {
@@ -84,12 +86,38 @@ func TestRepository_Integration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to fetch route: %v", err)
 	}
-	if fetched.Name != "repo-test-api" || fetched.WAF.EngineMode != routes.WAFModeOn || fetched.DefaultAction.FixedResponse.Body != "no" ||
+	if fetched.Name != "repo-test-api" || fetched.WAFPolicyID != policy.ID || fetched.DefaultAction.FixedResponse.Body != "no" ||
 		len(fetched.Rules) != 2 || fetched.Rules[0].Conditions[1].Name != "X-A" || fetched.Rules[0].Conditions[1].Values[0] != "1" || fetched.Rules[1].Action.Redirect.StatusCode != 301 {
 		t.Fatalf("route did not round-trip: %+v", fetched)
 	}
 	if g := fetched.Rules[0].Action.TargetGroup; g == nil || len(g.Targets) != 1 || g.Targets[0].IP != "10.0.0.15" {
 		t.Fatalf("expected the rule's target group loaded, got %+v", g)
+	}
+
+	active, err := repo.ListActiveRoutes(ctx, lb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range active {
+		if r.ID == testRoute.ID {
+			if p := r.WAFPolicy; p == nil || p.Mode != wafpolicies.ModeDetect || len(p.ManagedRules.AllowedMethods) != 2 || p.CustomDirectives != policy.CustomDirectives {
+				t.Fatalf("expected the route's WAF policy loaded, got %+v", p)
+			}
+		}
+	}
+
+	// The policy is in use: the database refuses to delete it, and knows who uses it.
+	if err := wafs.Delete(ctx, scope, policy.ID); err == nil {
+		t.Fatal("expected a WAF policy in use to stay")
+	}
+	if lbs, err := repo.LBsUsingWAFPolicy(ctx, policy.ID); err != nil || len(lbs) != 1 || lbs[0] != lb {
+		t.Fatalf("expected the default load balancer to use the policy, got %v %v", lbs, err)
+	}
+	if ids, err := repo.WAFPolicyIDsOfLB(ctx, lb); err != nil || len(ids) != 1 || ids[0] != policy.ID {
+		t.Fatalf("expected the load balancer to use only the test policy, got %v %v", ids, err)
+	}
+	if p, err := wafs.Get(ctx, scope, policy.ID); err != nil || len(p.UsedBy) != 1 || p.UsedBy[0].RouteName != "repo-test-api" {
+		t.Fatalf("expected usage by the test route, got %+v %v", p, err)
 	}
 
 	// The group is in use: the database refuses to delete it, and knows who uses it.
@@ -111,6 +139,9 @@ func TestRepository_Integration(t *testing.T) {
 	}
 	if err := tgs.Delete(ctx, scope, group.ID); err != nil {
 		t.Fatalf("expected an unused target group to be deleted, got %v", err)
+	}
+	if err := wafs.Delete(ctx, scope, policy.ID); err != nil {
+		t.Fatalf("expected an unused WAF policy to be deleted, got %v", err)
 	}
 	if _, err := repo.LatestRevisionNumber(ctx, lb); err != nil {
 		t.Fatalf("LatestRevisionNumber failed: %v", err)

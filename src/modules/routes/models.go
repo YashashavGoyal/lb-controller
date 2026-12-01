@@ -5,14 +5,7 @@ import (
 	"time"
 
 	"github.com/lb/control-plane/src/modules/targetgroups"
-)
-
-type WAFEngineMode string
-
-const (
-	WAFModeOn            WAFEngineMode = "On"
-	WAFModeDetectionOnly WAFEngineMode = "DetectionOnly"
-	WAFModeOff           WAFEngineMode = "Off"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 // HTTPSPort is the only listener that terminates TLS until listeners get their own TLS settings.
@@ -37,20 +30,6 @@ const (
 	maxPriority  = 50000
 	maxBodyBytes = 4096
 )
-
-// WAFPolicy defines Coraza WAF inspection parameters.
-type WAFPolicy struct {
-	ID         string        `json:"id"`
-	RouteID    string        `json:"route_id"`
-	EngineMode WAFEngineMode `json:"engine_mode" enums:"On,DetectionOnly,Off"`
-	EnableCRS  bool          `json:"enable_crs"` // OWASP Core Rule Set toggle
-	// Let the Core Rule Set allow PUT, PATCH and DELETE too (it allows only GET, HEAD, POST
-	// and OPTIONS by default), for REST APIs.
-	AllowAPIMethods  bool      `json:"allow_api_methods"`
-	CustomDirectives string    `json:"custom_directives"` // Custom SecLang rules
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
-}
 
 // RedirectConfig is the setting of a redirect action.
 type RedirectConfig struct {
@@ -121,8 +100,8 @@ type Rule struct {
 	Action     Action      `json:"action"`
 }
 
-// CaddyRoute is the second layer of routing: a domain and ports, WAF, rules and a default
-// action. Forward actions point at target groups (the first layer).
+// CaddyRoute is the second layer of routing: a domain and ports, rules and a default action,
+// and optionally a WAF policy. Forward actions point at target groups (the first layer).
 type CaddyRoute struct {
 	ID          string   `json:"id"`
 	LBID        string   `json:"lb_id"`
@@ -131,9 +110,12 @@ type CaddyRoute struct {
 	ListenPorts []string `json:"listen_ports"` // e.g. [":80", ":443"]
 	IsActive    bool     `json:"is_active"`
 	// What a request no rule matches gets.
-	DefaultAction Action    `json:"default_action"`
-	Rules         []Rule    `json:"rules"`
-	WAF           WAFPolicy `json:"waf"`
+	DefaultAction Action `json:"default_action"`
+	Rules         []Rule `json:"rules"`
+	// The WAF policy the route uses; empty means no WAF.
+	WAFPolicyID string `json:"waf_policy_id,omitempty"`
+	// WAFPolicy is the loaded policy, for compiling. Not stored.
+	WAFPolicy *wafpolicies.Policy `json:"-"`
 	// Things that work but may not be what was meant (e.g. a domain another route's wildcard
 	// takes first, or a rule an earlier rule takes). Not stored; set on create, update and get.
 	Warnings  []string  `json:"warnings,omitempty"`
@@ -169,32 +151,19 @@ type CreateRouteRequest struct {
 	// What requests no rule matches get. Required.
 	DefaultAction Action `json:"default_action" validate:"required"`
 	// Optional rules, by priority (lowest first, unique within the route).
-	Rules []Rule           `json:"rules,omitempty"`
-	WAF   WAFConfigRequest `json:"waf"`
-}
-
-type WAFConfigRequest struct {
-	EngineMode WAFEngineMode `json:"engine_mode" enums:"On,DetectionOnly,Off" default:"On"`
-	EnableCRS  *bool         `json:"enable_crs,omitempty" default:"true"` // Load the OWASP Core Rule Set
-	// Allow PUT, PATCH and DELETE through the Core Rule Set (blocked by default). For REST APIs.
-	AllowAPIMethods  bool   `json:"allow_api_methods,omitempty"`
-	CustomDirectives string `json:"custom_directives" example:"SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""` // Raw SecLang rules
+	Rules []Rule `json:"rules,omitempty"`
+	// A WAF policy of the load balancer's project. Leave out (or null, or "") for no WAF.
+	WAFPolicyID string `json:"waf_policy_id,omitempty" example:"waf-1a2b3c4d5e6f"`
 }
 
 // PatchRouteRequest changes only the fields that are present. An empty "domains" list
-// turns the route into a catch-all; "rules": [] removes every rule.
+// turns the route into a catch-all; "rules": [] removes every rule; "waf_policy_id": ""
+// removes the WAF.
 type PatchRouteRequest struct {
-	Name          *string          `json:"name,omitempty"`
-	Domains       *[]string        `json:"domains,omitempty"`
-	ListenPorts   *[]string        `json:"listen_ports,omitempty"`
-	DefaultAction *Action          `json:"default_action,omitempty"`
-	Rules         *[]Rule          `json:"rules,omitempty"`
-	WAF           *WAFPatchRequest `json:"waf,omitempty"`
-}
-
-type WAFPatchRequest struct {
-	EngineMode       *WAFEngineMode `json:"engine_mode,omitempty" enums:"On,DetectionOnly,Off"`
-	EnableCRS        *bool          `json:"enable_crs,omitempty"`
-	AllowAPIMethods  *bool          `json:"allow_api_methods,omitempty"`
-	CustomDirectives *string        `json:"custom_directives,omitempty"`
+	Name          *string   `json:"name,omitempty"`
+	Domains       *[]string `json:"domains,omitempty"`
+	ListenPorts   *[]string `json:"listen_ports,omitempty"`
+	DefaultAction *Action   `json:"default_action,omitempty"`
+	Rules         *[]Rule   `json:"rules,omitempty"`
+	WAFPolicyID   *string   `json:"waf_policy_id,omitempty"`
 }

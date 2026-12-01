@@ -363,8 +363,9 @@ definitions:
         type: array
       updated_at:
         type: string
-      waf:
-        $ref: '#/definitions/routes.WAFPolicy'
+      waf_policy_id:
+        description: The WAF policy the route uses; empty means no WAF.
+        type: string
       warnings:
         description: |-
           Things that work but may not be what was meant (e.g. a domain another route's wildcard
@@ -457,8 +458,11 @@ definitions:
         items:
           $ref: '#/definitions/routes.Rule'
         type: array
-      waf:
-        $ref: '#/definitions/routes.WAFConfigRequest'
+      waf_policy_id:
+        description: A WAF policy of the load balancer's project. Leave out (or null,
+          or "") for no WAF.
+        example: waf-1a2b3c4d5e6f
+        type: string
     required:
     - default_action
     - name
@@ -501,8 +505,8 @@ definitions:
         items:
           $ref: '#/definitions/routes.Rule'
         type: array
-      waf:
-        $ref: '#/definitions/routes.WAFPatchRequest'
+      waf_policy_id:
+        type: string
     type: object
   routes.PreviewResponse:
     properties:
@@ -583,84 +587,6 @@ definitions:
         maximum: 50000
         minimum: 1
         type: integer
-    type: object
-  routes.WAFConfigRequest:
-    properties:
-      allow_api_methods:
-        description: Allow PUT, PATCH and DELETE through the Core Rule Set (blocked
-          by default). For REST APIs.
-        type: boolean
-      custom_directives:
-        description: Raw SecLang rules
-        example: SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"
-        type: string
-      enable_crs:
-        default: true
-        description: Load the OWASP Core Rule Set
-        type: boolean
-      engine_mode:
-        allOf:
-        - $ref: '#/definitions/routes.WAFEngineMode'
-        default: "On"
-        enum:
-        - "On"
-        - DetectionOnly
-        - "Off"
-    type: object
-  routes.WAFEngineMode:
-    enum:
-    - "On"
-    - DetectionOnly
-    - "Off"
-    type: string
-    x-enum-varnames:
-    - WAFModeOn
-    - WAFModeDetectionOnly
-    - WAFModeOff
-  routes.WAFPatchRequest:
-    properties:
-      allow_api_methods:
-        type: boolean
-      custom_directives:
-        type: string
-      enable_crs:
-        type: boolean
-      engine_mode:
-        allOf:
-        - $ref: '#/definitions/routes.WAFEngineMode'
-        enum:
-        - "On"
-        - DetectionOnly
-        - "Off"
-    type: object
-  routes.WAFPolicy:
-    properties:
-      allow_api_methods:
-        description: |-
-          Let the Core Rule Set allow PUT, PATCH and DELETE too (it allows only GET, HEAD, POST
-          and OPTIONS by default), for REST APIs.
-        type: boolean
-      created_at:
-        type: string
-      custom_directives:
-        description: Custom SecLang rules
-        type: string
-      enable_crs:
-        description: OWASP Core Rule Set toggle
-        type: boolean
-      engine_mode:
-        allOf:
-        - $ref: '#/definitions/routes.WAFEngineMode'
-        enum:
-        - "On"
-        - DetectionOnly
-        - "Off"
-      id:
-        type: string
-      route_id:
-        type: string
-      updated_at:
-        type: string
     type: object
   securitygroups.AddRulesResult:
     properties:
@@ -966,6 +892,144 @@ definitions:
         type: string
       where:
         description: '"default" (the route''s default action) or "rule <priority>".'
+        type: string
+    type: object
+  wafpolicies.ListMeta:
+    properties:
+      count:
+        type: integer
+    type: object
+  wafpolicies.ListResponse:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/wafpolicies.Policy'
+        type: array
+      message:
+        example: WAF policies fetched
+        type: string
+      meta:
+        $ref: '#/definitions/wafpolicies.ListMeta'
+      success:
+        example: true
+        type: boolean
+    type: object
+  wafpolicies.ManagedRules:
+    properties:
+      allowed_methods:
+        description: Methods the Core Rule Set lets through; any other gets blocked
+          (rule 911100).
+        example:
+        - GET
+        - HEAD
+        - POST
+        - OPTIONS
+        items:
+          enum:
+          - GET
+          - HEAD
+          - POST
+          - OPTIONS
+          - PUT
+          - PATCH
+          - DELETE
+          type: string
+        type: array
+      enabled:
+        description: Load the OWASP Core Rule Set (SQL injection, XSS, path traversal,
+          scanners, ...).
+        example: true
+        type: boolean
+    type: object
+  wafpolicies.Mode:
+    enum:
+    - block
+    - detect
+    - "off"
+    type: string
+    x-enum-comments:
+      ModeBlock: deny it (403)
+      ModeDetect: only log it
+      ModeOff: run no rules
+    x-enum-varnames:
+    - ModeBlock
+    - ModeDetect
+    - ModeOff
+  wafpolicies.Policy:
+    properties:
+      created_at:
+        type: string
+      custom_directives:
+        description: Raw SecLang rules, added after the managed rules (Advanced).
+        type: string
+      description:
+        type: string
+      id:
+        type: string
+      managed_rules:
+        $ref: '#/definitions/wafpolicies.ManagedRules'
+      mode:
+        allOf:
+        - $ref: '#/definitions/wafpolicies.Mode'
+        description: block, detect (log only) or off (run no rules, for every route
+          using the policy).
+        enum:
+        - block
+        - detect
+        - "off"
+      name:
+        type: string
+      project_id:
+        type: string
+      region_id:
+        type: string
+      updated_at:
+        type: string
+      used_by:
+        description: The routes that use this policy (filled on list and get).
+        items:
+          $ref: '#/definitions/wafpolicies.Usage'
+        type: array
+    type: object
+  wafpolicies.Request:
+    properties:
+      custom_directives:
+        description: Raw SecLang rules (Advanced). Include, file and log directives
+          are refused.
+        example: SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"
+        type: string
+      description:
+        maxLength: 512
+        type: string
+      managed_rules:
+        allOf:
+        - $ref: '#/definitions/wafpolicies.ManagedRules'
+        description: 'Leave out for the default: Core Rule Set on, GET HEAD POST OPTIONS
+          allowed.'
+      mode:
+        allOf:
+        - $ref: '#/definitions/wafpolicies.Mode'
+        default: block
+        enum:
+        - block
+        - detect
+        - "off"
+      name:
+        example: api-strict
+        maxLength: 128
+        type: string
+    required:
+    - name
+    type: object
+  wafpolicies.Usage:
+    properties:
+      lb_id:
+        type: string
+      lb_name:
+        type: string
+      route_id:
+        type: string
+      route_name:
         type: string
     type: object
 info:
@@ -1491,8 +1555,8 @@ paths:
       consumes:
       - application/json
       description: |-
-        Only fields present in the body change, including inside waf. For example
-        {"waf":{"engine_mode":"DetectionOnly"}} keeps enable_crs and custom_directives.
+        Only fields present in the body change. For example {"waf_policy_id":"waf-…"}
+        changes only the WAF policy, and {"waf_policy_id":""} removes the WAF.
         Sending "domains": [] turns the route into a catch-all.
       parameters:
       - description: Route ID
@@ -2403,6 +2467,224 @@ paths:
       summary: Replace a target group's settings and targets
       tags:
       - target-groups
+  /api/v1/waf-policies:
+    get:
+      description: Each with the routes (of any load balancer in the project) that
+        use it.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/wafpolicies.ListResponse'
+        "400":
+          description: Missing project_id or region_id
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: List the project's WAF policies
+      tags:
+      - waf-policies
+    post:
+      consumes:
+      - application/json
+      description: |-
+        Routes of any load balancer in the project can use it (a route without one has no WAF).
+        The rules are loaded the way a data-plane pod would load them before the policy is saved.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: WAF policy
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/wafpolicies.Request'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: WAF policy created
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/wafpolicies.Policy'
+              type: object
+        "400":
+          description: Missing project_id or region_id, or malformed JSON
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "409":
+          description: Name already used in the project (CONFLICT)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "422":
+          description: Invalid input or rules that do not load (VALIDATION_ERROR)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Create a WAF policy
+      tags:
+      - waf-policies
+  /api/v1/waf-policies/{waf_id}:
+    delete:
+      description: Refused (409, with used_by in details) while a route uses it.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: WAF policy ID
+        in: path
+        name: waf_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: WAF policy deleted
+          schema:
+            $ref: '#/definitions/response.SuccessBody'
+        "404":
+          description: Not found in the project (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "409":
+          description: A route still uses it (CONFLICT)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Delete a WAF policy
+      tags:
+      - waf-policies
+    get:
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: WAF policy ID
+        in: path
+        name: waf_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: WAF policy fetched
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/wafpolicies.Policy'
+              type: object
+        "404":
+          description: Not found in the project (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Get a WAF policy
+      tags:
+      - waf-policies
+    put:
+      consumes:
+      - application/json
+      description: |-
+        Publishes a new config to every load balancer that uses the policy, in one
+        transaction: if any config is rejected, nothing changes.
+      parameters:
+      - description: OpenStack project ID
+        in: query
+        name: project_id
+        required: true
+        type: string
+      - description: Region ID
+        in: query
+        name: region_id
+        required: true
+        type: string
+      - description: WAF policy ID
+        in: path
+        name: waf_id
+        required: true
+        type: string
+      - description: WAF policy
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/wafpolicies.Request'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: WAF policy updated
+          schema:
+            allOf:
+            - $ref: '#/definitions/response.SuccessBody'
+            - properties:
+                data:
+                  $ref: '#/definitions/wafpolicies.Policy'
+              type: object
+        "404":
+          description: Not found in the project (NOT_FOUND)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "409":
+          description: Name already used in the project (CONFLICT)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+        "422":
+          description: Invalid input (VALIDATION_ERROR) or a config would not load
+            (CONFIG_REJECTED)
+          schema:
+            $ref: '#/definitions/response.ErrorBody'
+      security:
+      - BearerAuth: []
+      summary: Replace a WAF policy's settings
+      tags:
+      - waf-policies
   /healthz:
     get:
       produces:

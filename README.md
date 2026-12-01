@@ -39,11 +39,11 @@ Every `/api/v1/lbs` endpoint needs `?project_id=<OpenStack project ID>&region_id
 | `PUT` | `/api/v1/lbs/{lb_id}/security-groups` | Replace the groups on the LB's VM port (1 to 10; only while `ACTIVE`). Idempotent; applies at once |
 | `POST` | `/api/v1/lbs/{lb_id}/security-groups/{sg_id}` | Attach a group. Idempotent (already attached: `changed=false`) |
 | `DELETE` | `/api/v1/lbs/{lb_id}/security-groups/{sg_id}` | Remove a group (not deleted). Idempotent; never the last one |
-| `POST` | `/api/v1/lbs/{lb_id}/routes` | Create a route: domains, ports, rules, default action and Coraza WAF policy |
+| `POST` | `/api/v1/lbs/{lb_id}/routes` | Create a route: domains, ports, rules, default action and its WAF policy (`waf_policy_id`, none = no WAF) |
 | `GET` | `/api/v1/lbs/{lb_id}/routes` | List the load balancer's active routes |
 | `GET` | `/api/v1/lbs/{lb_id}/routes/{id}` | Get a route |
 | `PUT` | `/api/v1/lbs/{lb_id}/routes/{id}` | Replace a route |
-| `PATCH` | `/api/v1/lbs/{lb_id}/routes/{id}` | Change only the fields sent (e.g. just `waf.engine_mode`) |
+| `PATCH` | `/api/v1/lbs/{lb_id}/routes/{id}` | Change only the fields sent (e.g. just `waf_policy_id`; `""` removes the WAF) |
 | `DELETE`| `/api/v1/lbs/{lb_id}/routes/{id}` | Delete a route and publish a new revision |
 | `GET` | `/api/v1/lbs/{lb_id}/preview` | The config the load balancer's pods should be running (newest revision) |
 | `GET` | `/api/v1/lbs/{lb_id}/revisions` | Recent published config revisions of the load balancer |
@@ -54,6 +54,11 @@ Every `/api/v1/lbs` endpoint needs `?project_id=<OpenStack project ID>&region_id
 | `PUT` | `/api/v1/target-groups/{tg_id}` | Replace it; publishes to every load balancer using it, all or nothing |
 | `DELETE` | `/api/v1/target-groups/{tg_id}` | Delete it (409 while a route uses it) |
 | `GET` | `/api/v1/servers?network_id=…` | The project's VMs on a network, to pick targets from |
+| `GET` | `/api/v1/waf-policies` | The project's WAF policies, with the routes using them ([docs](docs/waf-policies.md)) |
+| `POST` | `/api/v1/waf-policies` | Create a WAF policy (mode, managed rules, custom SecLang); the rules are loaded before saving |
+| `GET` | `/api/v1/waf-policies/{waf_id}` | One WAF policy |
+| `PUT` | `/api/v1/waf-policies/{waf_id}` | Replace it; publishes to every load balancer using it, all or nothing |
+| `DELETE` | `/api/v1/waf-policies/{waf_id}` | Delete it (409 while a route uses it) |
 | `GET` | `/api/v1/security-groups` | The project's security groups with all their rules (in and out) |
 | `POST` | `/api/v1/security-groups` | Create a security group with rules in the project, to pass in `security_group_ids` |
 | `GET` | `/api/v1/security-groups/{sg_id}` | One group with its rules and the ports that use it |
@@ -147,7 +152,17 @@ curl -X POST "http://localhost:8080/api/v1/target-groups?project_id=$PROJECT_ID&
     "targets": [ { "server_id": "'$VM1_ID'" }, { "ip": "10.0.0.16" } ]
   }'
 
-# 3. Add a route to the load balancer: /api/* to the group, everything else a 404
+# 3. Create a WAF policy: block attacks, let a REST API use PUT and DELETE (save the id as WAF_ID)
+curl -X POST "http://localhost:8080/api/v1/waf-policies?project_id=$PROJECT_ID&region_id=1" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "portal-waf",
+    "mode": "block",
+    "managed_rules": { "enabled": true, "allowed_methods": ["GET", "HEAD", "POST", "OPTIONS", "PUT", "DELETE"] },
+    "custom_directives": "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""
+  }'
+
+# 4. Add a route to the load balancer: /api/* to the group, everything else a 404
 curl -X POST "http://localhost:8080/api/v1/lbs/$LB_ID/routes?project_id=$PROJECT_ID&region_id=1" \
   -H "Content-Type: application/json" \
   -d '{
@@ -158,12 +173,7 @@ curl -X POST "http://localhost:8080/api/v1/lbs/$LB_ID/routes?project_id=$PROJECT
       { "priority": 10, "conditions": [ { "type": "path", "values": ["/api/*"] } ], "action": { "type": "forward", "target_group_id": "'$TG_ID'" } }
     ],
     "default_action": { "type": "fixed_response", "fixed_response": { "status_code": 404, "body": "Not here" } },
-    "waf": {
-      "engine_mode": "On",
-      "enable_crs": true,
-      "allow_api_methods": true,
-      "custom_directives": "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""
-    }
+    "waf_policy_id": "'$WAF_ID'"
   }'
 ```
 

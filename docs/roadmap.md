@@ -75,11 +75,13 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 
 ### Step 4: WAF
 
+WAF settings are WAF policies, shared in the project like target groups; a route uses one or none ([waf-policies.md](waf-policies.md)).
+
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 37 | OWASP Core Rule Set protection | ✅ | On by default. CRS allows only GET, HEAD, POST and OPTIONS; `allow_api_methods` (the console's "Allow PUT, PATCH and DELETE") adds those three for REST APIs (CRS setting 900200, off by default) |
-| 38 | Block and detection-only modes | ✅ | |
-| 39 | Custom rules | ✅ | Raw SecLang |
+| 37 | OWASP Core Rule Set protection | ✅ | On by default in a policy. Allowed methods are ticked per policy (default GET, HEAD, POST, OPTIONS; PUT, PATCH, DELETE can be added) through CRS setting 900200 |
+| 38 | Block and detection-only modes | ✅ | Per policy: block, detect or off |
+| 39 | Custom rules | 🟡 | Raw SecLang in a policy's Advanced section, loaded before saving; Include, file and log directives refused. Still to do: a rule builder with templates |
 | 40 | IP allow and block lists | ❌ | |
 | 41 | Rule exclusions to fix false positives | ❌ | |
 | 42 | Request body inspection (JSON, forms, uploads) | 🟡 | Coraza defaults are on; no settings exposed |

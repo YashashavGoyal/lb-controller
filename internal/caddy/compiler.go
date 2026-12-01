@@ -3,12 +3,14 @@ package caddy
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/src/modules/targetgroups"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 const (
@@ -71,7 +73,7 @@ func (c *Compiler) Compile(lbID string, active []routes.CaddyRoute, revision int
 		}
 
 		handlers := []interface{}{}
-		if waf := compileWAF(r.WAF); waf != nil {
+		if waf := compileWAF(r.WAFPolicy); waf != nil {
 			handlers = append(handlers, *waf)
 		}
 		handlers = append(handlers, compileRouting(r))
@@ -187,24 +189,26 @@ func healthServer() Server {
 	}
 }
 
-func compileWAF(w routes.WAFPolicy) *WAFHandler {
-	if w.EngineMode == routes.WAFModeOff {
+// compileWAF returns the Coraza handler of policy p, or nil when the route has no WAF (no
+// policy, or a policy in mode off).
+func compileWAF(p *wafpolicies.Policy) *WAFHandler {
+	if p == nil || p.Mode == wafpolicies.ModeOff {
 		return nil
 	}
 
 	var sb strings.Builder
 	sb.WriteString("Include @coraza.conf-recommended\n")
-	if w.EnableCRS {
+	if mr := p.ManagedRules; mr.Enabled {
 		sb.WriteString("Include @crs-setup.conf.example\n")
-		if w.AllowAPIMethods {
-			// CRS's own setting (900200), before its rules: method check 911100 then also lets these through.
-			sb.WriteString(`SecAction "id:900200,phase:1,pass,t:none,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'"` + "\n")
+		if !slices.Equal(mr.AllowedMethods, wafpolicies.DefaultMethods) {
+			// CRS's own setting (900200), before its rules: method check 911100 uses it.
+			sb.WriteString(fmt.Sprintf(`SecAction "id:900200,phase:1,pass,t:none,nolog,setvar:'tx.allowed_methods=%s'"`+"\n", strings.Join(mr.AllowedMethods, " ")))
 		}
 		sb.WriteString("Include @owasp_crs/*.conf\n")
 	}
-	sb.WriteString(fmt.Sprintf("SecRuleEngine %s\n", w.EngineMode))
-	if strings.TrimSpace(w.CustomDirectives) != "" {
-		sb.WriteString(w.CustomDirectives)
+	sb.WriteString(fmt.Sprintf("SecRuleEngine %s\n", p.Mode.SecRuleEngine()))
+	if strings.TrimSpace(p.CustomDirectives) != "" {
+		sb.WriteString(p.CustomDirectives)
 		sb.WriteString("\n")
 	}
 

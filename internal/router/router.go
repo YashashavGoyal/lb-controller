@@ -19,6 +19,7 @@ import (
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/src/modules/securitygroups"
 	"github.com/lb/control-plane/src/modules/targetgroups"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 // Deps are the handlers and settings the router wires together.
@@ -33,6 +34,7 @@ type Deps struct {
 	NetworksHandler       *networks.Handler
 	SecurityGroupsHandler *securitygroups.Handler
 	TargetGroupsHandler   *targetgroups.Handler
+	WAFPoliciesHandler    *wafpolicies.Handler
 	RoutesHandler         *routes.Handler
 	DataPlaneHandler      *dataplane.Handler
 
@@ -67,6 +69,7 @@ func New(d Deps) http.Handler {
 		securitygroups.MountRoutes(r, d.SecurityGroupsHandler)
 		// The project's target groups (backends that routes forward to) and the VMs to pick them from.
 		targetgroups.MountRoutes(r, d.TargetGroupsHandler)
+		wafpolicies.MountRoutes(r, d.WAFPoliciesHandler)
 		// Pods fetch their config here with the data-plane token.
 		dataplane.MountRoutes(r, dataPlane)
 	})
@@ -86,6 +89,8 @@ func mountUI(r chi.Router, ui fs.FS) {
 	r.Get("/networks.js", fileServer.ServeHTTP)
 	r.Get("/securitygroups.js", fileServer.ServeHTTP)
 	r.Get("/targetgroups.js", fileServer.ServeHTTP)
+	r.Get("/wafpolicies.js", fileServer.ServeHTTP)
+	r.Get("/sectionform.js", fileServer.ServeHTTP)
 	r.Get("/style.css", fileServer.ServeHTTP)
 	r.Get("/ui", http.RedirectHandler("/ui/", http.StatusMovedPermanently).ServeHTTP)
 	r.Handle("/ui/*", http.StripPrefix("/ui", fileServer))

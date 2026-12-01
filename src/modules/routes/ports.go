@@ -14,12 +14,17 @@ type Store interface {
 	LockChanges(ctx context.Context, lbID string) error
 
 	// LockShared takes key's lock in shared mode until the transaction ends. Route changes hold
-	// the locks of the target groups they compile with; a change to a group takes it exclusively.
+	// the locks of the target groups and WAF policies they compile with; a change to one of
+	// those takes its lock exclusively.
 	LockShared(ctx context.Context, key string) error
 	// TargetGroupIDsOfLB returns the target groups lbID's routes forward to.
 	TargetGroupIDsOfLB(ctx context.Context, lbID string) ([]string, error)
 	// LBsUsingTargetGroup returns the load balancers with a route that forwards to group id.
 	LBsUsingTargetGroup(ctx context.Context, id string) ([]string, error)
+	// WAFPolicyIDsOfLB returns the WAF policies lbID's routes use.
+	WAFPolicyIDsOfLB(ctx context.Context, lbID string) ([]string, error)
+	// LBsUsingWAFPolicy returns the load balancers with a route that uses policy id.
+	LBsUsingWAFPolicy(ctx context.Context, id string) ([]string, error)
 
 	// ListLBIDs returns every load balancer, so startup can publish a config for each.
 	ListLBIDs(ctx context.Context) ([]string, error)
@@ -28,8 +33,8 @@ type Store interface {
 	SaveRoute(ctx context.Context, route *CaddyRoute) error
 	GetRouteByID(ctx context.Context, lbID, id string) (*CaddyRoute, error)
 	// ListActiveRoutes returns lbID's active routes with their rules, and the target groups of
-	// their forward actions loaded (Action.TargetGroup; nil for a group outside the load
-	// balancer's project and region).
+	// their forward actions and their WAF policies loaded (Action.TargetGroup, WAFPolicy; nil
+	// for one outside the load balancer's project and region).
 	ListActiveRoutes(ctx context.Context, lbID string) ([]CaddyRoute, error)
 	DeleteRoute(ctx context.Context, lbID, id string) error
 
