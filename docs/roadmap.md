@@ -53,8 +53,8 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 | --- | --- | --- | --- |
 | 21 | Host / domain routing | ✅ | |
 | 22 | Algorithms: round robin, weighted, least connections, IP hash | ✅ | |
-| 23 | Path-based routing | ✅ | Route rules by priority, forwarding to target groups ([target-groups.md](target-groups.md)) |
-| 24 | Header, method and query routing | ✅ | Same rules: all conditions must match |
+| 23 | Path-based routing | ✅ | Route rules by priority, forwarding to target groups ([target-groups.md](target-groups.md)). Exact paths or `*` wildcards (no regex); `/api/*` also matches `/api`; a warning when an earlier rule takes a later rule's path |
+| 24 | Header, method and query routing | ✅ | Same rules, as a list of conditions: all must match (AND), any value of one condition will do (OR); at most 10 values per rule |
 | 25 | Passive health checks | ✅ | Always on: a target failing the unhealthy threshold of requests within 30 s is left out for 30 s |
 | 26 | Redirects and URL rewrites | 🟡 | HTTP to HTTPS and rule redirects (301/302/303/307/308, keep path) work; rewrites do not |
 | 27 | Fixed custom responses (e.g. maintenance page) | ✅ | Rule or default action `fixed_response` |
