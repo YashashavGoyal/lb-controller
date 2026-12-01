@@ -132,7 +132,7 @@ type CaddyRoute struct {
 	Rules         []Rule    `json:"rules"`
 	WAF           WAFPolicy `json:"waf"`
 	// Things that work but may not be what was meant (e.g. a domain another route's wildcard
-	// takes first). Not stored; set on create and update.
+	// takes first, or a rule an earlier rule takes). Not stored; set on create, update and get.
 	Warnings  []string  `json:"warnings,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

@@ -633,6 +633,12 @@ function actionText(a, groupMap) {
   return `Forward to <a href="#/target-groups/${enc(a.target_group_id)}" onclick="event.stopPropagation()">${esc(g ? g.name : a.target_group_id)}</a>`;
 }
 
+// warningsNotice shows a route's warnings: things that work but may not be what was meant.
+function warningsNotice(warnings) {
+  if (!(warnings || []).length) return '';
+  return `<div class="notice warn"><strong>Check the routing.</strong>${warnings.map(w => `<div class="notice-sub">${esc(w)}</div>`).join('')}</div>`;
+}
+
 function conditionsOf(rule) {
   return Array.isArray(rule.conditions) ? rule.conditions : [];
 }
@@ -843,6 +849,7 @@ async function renderRouteDetail(id, rid, seq) {
         </dl>
       </div>
     </div>
+    ${warningsNotice(r.warnings)}
     <div class="card card-flush">
       <div class="card-head"><span class="card-title">Where requests go</span><span class="card-sub">rules by priority, first match wins</span></div>
       <div class="table-wrap"><table class="table"><thead><tr><th class="num">Priority</th><th>When</th><th>Then</th></tr></thead>
@@ -896,6 +903,7 @@ function conditionRow(c) {
     </div>
     <div class="cond-values">${values.map(v => conditionValue(c.type, v)).join('')}</div>
     <button class="btn btn-ghost btn-sm cond-add-value" type="button" data-act="add-value">${icon.plus}Add OR value</button>
+    ${c.type === 'path' ? '<span class="field-hint">Exact (/login) or with * as the only wildcard (/api/*, *.png); /api/* also covers /api. No regex.</span>' : ''}
   </div>`;
 }
 
@@ -987,7 +995,6 @@ function ruleEditor(rule, groups) {
         <option value="">+ Add condition</option>
         ${Object.entries(CONDITION_TYPES).map(([v, t]) => `<option value="${v}">${t.label}</option>`).join('')}
       </select>
-      <span class="field-hint">Paths are exact (/login) or use * as the only wildcard (/api/*, *.png); /api/* also covers /api. Regex is not supported.</span>
     </div>
     ${actionEditor(rule.action, groups)}
   </div>`;
@@ -1070,6 +1077,7 @@ async function renderRouteForm(id, rid, seq) {
           <p class="form-section-sub">Rules send matching requests somewhere; everything else gets the default action.
             Backends live in <a href="#/target-groups" target="_blank">target groups</a>:
             <a href="#/target-groups/new" target="_blank">create one</a> in a new tab, then <button class="btn btn-ghost btn-sm" type="button" data-act="reload-groups">reload the list</button>.</p>
+          ${warningsNotice(existing?.warnings)}
           <div id="rules" class="stack" style="gap:12px"></div>
           <div><button class="btn btn-sm" type="button" data-act="add-rule">${icon.plus}Add rule</button></div>
           <div class="rule-edit rule-default">

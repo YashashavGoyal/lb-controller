@@ -206,8 +206,17 @@ func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest 
 }
 
 // GetRoute returns a single route of load balancer lbID.
+// Its warnings are recomputed, so they show for as long as the problem lasts.
 func (s *Service) GetRoute(ctx context.Context, lbID, id string) (*CaddyRoute, error) {
-	return s.repo.GetRouteByID(ctx, lbID, id)
+	route, err := s.repo.GetRouteByID(ctx, lbID, id)
+	if err != nil {
+		return nil, err
+	}
+	if all, err := s.repo.ListActiveRoutes(ctx, lbID); err == nil {
+		route.Warnings = shadowWarnings(all, id)
+	}
+	route.Warnings = append(route.Warnings, ruleShadowWarnings(route.Rules)...)
+	return route, nil
 }
 
 // ListRoutes returns the active routes of load balancer lbID.
