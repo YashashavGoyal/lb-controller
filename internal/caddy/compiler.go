@@ -219,16 +219,40 @@ func compileRouting(r routes.CaddyRoute) interface{} {
 	}
 	sub := SubrouteHandler{Handler: "subroute"}
 	for _, rule := range r.Rules {
+		rm := rule.CompiledMatch()
 		m := MatchRule{
-			Path:   rule.Match.Paths,
-			Method: rule.Match.Methods,
-			Header: rule.Match.Headers,
-			Query:  rule.Match.Query,
+			Path:   expandPaths(rm.Paths),
+			Method: rm.Methods,
+			Header: rm.Headers,
+			Query:  rm.Query,
 		}
 		sub.Routes = append(sub.Routes, Route{Match: []MatchRule{m}, Handle: []interface{}{compileAction(rule.Action)}, Terminal: true})
 	}
 	sub.Routes = append(sub.Routes, Route{Handle: []interface{}{compileAction(r.DefaultAction)}})
 	return sub
+}
+
+// expandPaths makes a "/prefix/*" pattern also match "/prefix" itself. Caddy's "/api/*" takes
+// "/api/" and "/api/x" but not "/api", which surprises users who expect the prefix to be covered.
+func expandPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range paths {
+		add(p)
+		if base, ok := strings.CutSuffix(p, "/*"); ok && base != "" && !strings.Contains(base, "*") {
+			add(base)
+		}
+	}
+	return out
 }
 
 // compileAction turns an action into the handler that carries it out.

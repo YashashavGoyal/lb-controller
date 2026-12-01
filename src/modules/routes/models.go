@@ -78,17 +78,34 @@ type Action struct {
 	TargetGroup *targetgroups.TargetGroup `json:"-"`
 }
 
-// Match says which requests a rule takes. Every condition given must hold (AND); within one
-// condition, any of the values may match (OR).
+// Condition types a rule can match on.
+const (
+	ConditionPath   = "path"   // values: path patterns, exact ("/login") or with * ("/api/*", "*.png")
+	ConditionMethod = "method" // values: HTTP methods, e.g. GET
+	ConditionHeader = "header" // name: header name; values: accepted values (* wildcards allowed)
+	ConditionQuery  = "query"  // name: query parameter; values: accepted values
+)
+
+// maxConditionValues caps the values of all of a rule's conditions together.
+const maxConditionValues = 10
+
+// Condition is one thing a request must have for a rule to take it. A request meets the
+// condition if any of its values matches (OR); a rule needs all its conditions met (AND).
+type Condition struct {
+	Type string `json:"type" enums:"path,method,header,query" example:"path"`
+	// Header or query parameter name; only for header and query.
+	Name   string   `json:"name,omitempty" example:"X-Env"`
+	Values []string `json:"values" example:"/api/*"`
+}
+
+// Match is a rule's conditions folded into one matcher of each kind, for compiling (see
+// Rule.CompiledMatch). Not part of the API. Every field given must hold (AND); within one,
+// any value (OR).
 type Match struct {
-	// Path patterns: exact ("/login") or with * ("/api/*", "*.png").
-	Paths []string `json:"paths,omitempty" example:"/api/*"`
-	// HTTP methods, e.g. GET, POST.
-	Methods []string `json:"methods,omitempty" example:"GET"`
-	// Header name -> accepted values (* wildcards allowed).
-	Headers map[string][]string `json:"headers,omitempty"`
-	// Query parameter name -> accepted values.
-	Query map[string][]string `json:"query,omitempty"`
+	Paths   []string
+	Methods []string
+	Headers map[string][]string
+	Query   map[string][]string
 }
 
 // Rule sends the requests it matches to its action. Rules run by priority, lowest first; the
@@ -96,8 +113,9 @@ type Match struct {
 type Rule struct {
 	ID       string `json:"id"`
 	Priority int    `json:"priority" minimum:"1" maximum:"50000" example:"10"`
-	Match    Match  `json:"match"`
-	Action   Action `json:"action"`
+	// 1 or more conditions, all of which must hold; at most 10 values across all of them.
+	Conditions []Condition `json:"conditions"`
+	Action     Action      `json:"action"`
 }
 
 // CaddyRoute is the second layer of routing: a domain and ports, WAF, rules and a default

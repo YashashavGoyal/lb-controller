@@ -373,6 +373,27 @@ definitions:
           type: string
         type: array
     type: object
+  routes.Condition:
+    properties:
+      name:
+        description: Header or query parameter name; only for header and query.
+        example: X-Env
+        type: string
+      type:
+        enum:
+        - path
+        - method
+        - header
+        - query
+        example: path
+        type: string
+      values:
+        example:
+        - /api/*
+        items:
+          type: string
+        type: array
+    type: object
   routes.ConfigRevision:
     properties:
       applied_at:
@@ -462,37 +483,6 @@ definitions:
       count:
         type: integer
     type: object
-  routes.Match:
-    properties:
-      headers:
-        additionalProperties:
-          items:
-            type: string
-          type: array
-        description: Header name -> accepted values (* wildcards allowed).
-        type: object
-      methods:
-        description: HTTP methods, e.g. GET, POST.
-        example:
-        - GET
-        items:
-          type: string
-        type: array
-      paths:
-        description: 'Path patterns: exact ("/login") or with * ("/api/*", "*.png").'
-        example:
-        - /api/*
-        items:
-          type: string
-        type: array
-      query:
-        additionalProperties:
-          items:
-            type: string
-          type: array
-        description: Query parameter name -> accepted values.
-        type: object
-    type: object
   routes.PatchRouteRequest:
     properties:
       default_action:
@@ -580,10 +570,14 @@ definitions:
     properties:
       action:
         $ref: '#/definitions/routes.Action'
+      conditions:
+        description: 1 or more conditions, all of which must hold; at most 10 values
+          across all of them.
+        items:
+          $ref: '#/definitions/routes.Condition'
+        type: array
       id:
         type: string
-      match:
-        $ref: '#/definitions/routes.Match'
       priority:
         example: 10
         maximum: 50000

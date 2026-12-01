@@ -56,8 +56,8 @@ func TestRepository_Integration(t *testing.T) {
 		IsActive:      true,
 		DefaultAction: routes.Action{Type: routes.ActionFixedResponse, FixedResponse: &routes.FixedResponseConfig{StatusCode: 404, Body: "no"}},
 		Rules: []routes.Rule{
-			{ID: "rule-repo-1", Priority: 10, Match: routes.Match{Paths: []string{"/api/*"}, Headers: map[string][]string{"X-A": {"1"}}}, Action: forward},
-			{ID: "rule-repo-2", Priority: 20, Match: routes.Match{Methods: []string{"GET"}}, Action: routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: "https://x.example.com", StatusCode: 301}}},
+			{ID: "rule-repo-1", Priority: 10, Conditions: []routes.Condition{{Type: "path", Values: []string{"/api/*"}}, {Type: "header", Name: "X-A", Values: []string{"1"}}}, Action: forward},
+			{ID: "rule-repo-2", Priority: 20, Conditions: []routes.Condition{{Type: "method", Values: []string{"GET"}}}, Action: routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: "https://x.example.com", StatusCode: 301}}},
 		},
 		WAF: routes.WAFPolicy{
 			ID:               "test-waf-repo-1",
@@ -85,7 +85,7 @@ func TestRepository_Integration(t *testing.T) {
 		t.Fatalf("failed to fetch route: %v", err)
 	}
 	if fetched.Name != "repo-test-api" || fetched.WAF.EngineMode != routes.WAFModeOn || fetched.DefaultAction.FixedResponse.Body != "no" ||
-		len(fetched.Rules) != 2 || fetched.Rules[0].Match.Headers["X-A"][0] != "1" || fetched.Rules[1].Action.Redirect.StatusCode != 301 {
+		len(fetched.Rules) != 2 || fetched.Rules[0].Conditions[1].Name != "X-A" || fetched.Rules[0].Conditions[1].Values[0] != "1" || fetched.Rules[1].Action.Redirect.StatusCode != 301 {
 		t.Fatalf("route did not round-trip: %+v", fetched)
 	}
 	if g := fetched.Rules[0].Action.TargetGroup; g == nil || len(g.Targets) != 1 || g.Targets[0].IP != "10.0.0.15" {

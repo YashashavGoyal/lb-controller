@@ -33,10 +33,10 @@ func TestValidator_RulesAndTargetGroups(t *testing.T) {
 		WAF:           routes.WAFPolicy{EngineMode: routes.WAFModeDetectionOnly, EnableCRS: true},
 		DefaultAction: noChecks,
 		Rules: []routes.Rule{
-			{Priority: 1, Match: routes.Match{Paths: []string{"/api/*", "*.json"}, Methods: []string{"GET", "POST"}}, Action: https},
-			{Priority: 2, Match: routes.Match{Headers: map[string][]string{"X-Beta": {"1", "yes*"}}, Query: map[string][]string{"v": {"2"}}}, Action: empty},
-			{Priority: 3, Match: routes.Match{Paths: []string{"/old/*"}}, Action: routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: "https://new.example.com", StatusCode: 308, KeepPath: true}}},
-			{Priority: 4, Match: routes.Match{Paths: []string{"/maintenance"}}, Action: routes.Action{Type: routes.ActionFixedResponse, FixedResponse: &routes.FixedResponseConfig{StatusCode: 503, ContentType: "text/html", Body: "<h1>Back soon</h1>"}}},
+			{Priority: 1, Conditions: []routes.Condition{{Type: "path", Values: []string{"/api/*", "*.json"}}, {Type: "method", Values: []string{"GET", "POST"}}}, Action: https},
+			{Priority: 2, Conditions: []routes.Condition{{Type: "header", Name: "X-Beta", Values: []string{"1", "yes*"}}, {Type: "query", Name: "v", Values: []string{"2"}}}, Action: empty},
+			{Priority: 3, Conditions: []routes.Condition{{Type: "path", Values: []string{"/old/*"}}}, Action: routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: "https://new.example.com", StatusCode: 308, KeepPath: true}}},
+			{Priority: 4, Conditions: []routes.Condition{{Type: "path", Values: []string{"/maintenance"}}}, Action: routes.Action{Type: routes.ActionFixedResponse, FixedResponse: &routes.FixedResponseConfig{StatusCode: 503, ContentType: "text/html", Body: "<h1>Back soon</h1>"}}},
 		},
 	}
 	cfg, err := caddy.NewCompiler(testSettings).CompileJSON("lb-test", []routes.CaddyRoute{route}, 1)

@@ -543,10 +543,10 @@ func TestCreateRoute_Validation(t *testing.T) {
 		},
 		"relative path": func(r *routes.CreateRouteRequest) { r.Rules = []routes.Rule{pathRule(1, "api/*", "tg-api")} },
 		"unknown method": func(r *routes.CreateRouteRequest) {
-			r.Rules = []routes.Rule{{Priority: 1, Match: routes.Match{Methods: []string{"FETCH"}}, Action: r.DefaultAction}}
+			r.Rules = []routes.Rule{{Priority: 1, Conditions: []routes.Condition{{Type: "method", Values: []string{"FETCH"}}}, Action: r.DefaultAction}}
 		},
 		"placeholder header": func(r *routes.CreateRouteRequest) {
-			r.Rules = []routes.Rule{{Priority: 1, Match: routes.Match{Headers: map[string][]string{"X-A": {"{env.X}"}}}, Action: r.DefaultAction}}
+			r.Rules = []routes.Rule{{Priority: 1, Conditions: []routes.Condition{{Type: "header", Name: "X-A", Values: []string{"{env.X}"}}}, Action: r.DefaultAction}}
 		},
 		"port not served":     func(r *routes.CreateRouteRequest) { r.ListenPorts = []string{":8080"} },
 		"domain with path":    func(r *routes.CreateRouteRequest) { r.Domains = []string{"api.example.com/v1"} },
@@ -915,7 +915,7 @@ func fixed(status int, body string) routes.Action {
 }
 
 func pathRule(priority int, path, group string) routes.Rule {
-	return routes.Rule{Priority: priority, Match: routes.Match{Paths: []string{path}}, Action: routes.Action{Type: routes.ActionForward, TargetGroupID: group}}
+	return routes.Rule{Priority: priority, Conditions: []routes.Condition{{Type: "path", Values: []string{path}}}, Action: routes.Action{Type: routes.ActionForward, TargetGroupID: group}}
 }
 
 // Rules are stored sorted by priority, with their actions; the compiled config tries them in
@@ -924,14 +924,14 @@ func TestCreateRoute_RulesByPriority(t *testing.T) {
 	svc, repo, _ := newService()
 	req := validRequest("shop", "shop.example.com")
 	req.Rules = []routes.Rule{
-		{Priority: 20, Match: routes.Match{Paths: []string{"/old"}, Methods: []string{"get"}}, Action: redirectTo("https://new.example.com")},
+		{Priority: 20, Conditions: []routes.Condition{{Type: "path", Values: []string{"/old"}}, {Type: "method", Values: []string{"get"}}}, Action: redirectTo("https://new.example.com")},
 		pathRule(10, "/api/*", "tg-api"),
 	}
 	route, err := svc.CreateRoute(context.Background(), lbA, req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(route.Rules) != 2 || route.Rules[0].Priority != 10 || route.Rules[1].Match.Methods[0] != "GET" || route.Rules[1].Action.Redirect.StatusCode != 302 {
+	if len(route.Rules) != 2 || route.Rules[0].Priority != 10 || route.Rules[1].Conditions[1].Values[0] != "GET" || route.Rules[1].Action.Redirect.StatusCode != 302 {
 		t.Fatalf("expected rules sorted, normalized and defaulted, got %+v", route.Rules)
 	}
 	cfg := svc.CurrentRevision(lbA).CompiledJSON

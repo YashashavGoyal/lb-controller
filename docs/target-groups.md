@@ -38,17 +38,28 @@ Rules:
 
 A route keeps its domains, ports and WAF. Where requests go is now:
 
-- `rules`: optional, each with a unique `priority` (1 to 50000, lower first), a `match`, and an `action`. The first rule that matches wins.
+- `rules`: optional, each with a unique `priority` (1 to 50000, lower first), `conditions`, and an `action`. The first rule that matches wins.
 - `default_action`: required. What a request no rule matches gets.
 
-A **match** needs at least one condition; all given conditions must hold (AND), any value within one may match (OR):
+A rule's **conditions** are a list: add only the ones you need. A request must meet every condition (AND); within one condition, any of its `values` will do (OR).
 
-| Condition | Example |
-| --- | --- |
-| `paths` | `["/api/*", "/login"]`: exact, or with `*` |
-| `methods` | `["GET", "POST"]` |
-| `headers` | `{"X-Env": ["beta", "canary"]}` (`*` wildcards allowed) |
-| `query` | `{"version": ["2"]}` |
+```json
+"conditions": [
+  { "type": "path",   "values": ["/api/*", "/v2/*"] },
+  { "type": "header", "name": "X-Env", "values": ["beta"] }
+]
+```
+
+| `type` | `name` | `values` |
+| --- | --- | --- |
+| `path` | — | Exact (`/login`) or with `*` as the only wildcard (`/api/*`, `*.png`). `/api/*` also matches `/api`. No regex: `^`, `\`, `?` and `.*` are refused; `(`, `)`, `$` and `\|` match literally. Case-insensitive. |
+| `method` | — | `GET`, `POST`, … |
+| `header` | Header name (case-insensitive) | Accepted values (`*` wildcards allowed) |
+| `query` | Parameter name (case-sensitive) | Accepted values |
+
+Limits: at least 1 condition and at most **10 values per rule in total**. `path` and `method` may appear once, `header` and `query` once per name (put more values in the same condition instead); `X-Env` and `x-env` are the same header, so both is refused: `Duplicate header 'x-env' (case-insensitive)`. Empty values are refused. Each value is one item: a comma inside a value (`text/html,application/json`) is part of it, never a separator.
+
+Create and update answer with `warnings` when an earlier rule that matches on path only takes an exact path of a later rule, for example rule 10 `/api/*` before rule 20 `/api` (`/api/*` also matches `/api`). The rules are kept as given.
 
 An **action** is one of:
 
@@ -78,7 +89,7 @@ A load balancer's history is its own config: routes, rules and WAF. Target group
 | `target_groups` | One row per group: project, region, name (unique per project and region), protocol, port, network, algorithm, health check. |
 | `targets` | The group's targets in order: `server_id` ('' for a raw IP), `ip`, `weight`. |
 | `caddy_routes` | Plus `default_action`, `default_target_group_id` (forward only), `default_action_config` (redirect or fixed response settings, JSON). |
-| `route_rules` | One row per rule: `priority` (unique per route), `match` (JSON), `action`, `target_group_id` (forward only), `action_config` (JSON). |
+| `route_rules` | One row per rule: `priority` (unique per route), `match` (JSON: the conditions list, checked by the API), `action`, `target_group_id` (forward only), `action_config` (JSON). |
 
 Migration 000009 turned every old upstream pool into a target group named `<lb>-<route>` (numbered if two would clash) with the pool's targets, algorithm and health check; each route forwards to it by default. The old `upstream_pools` and `upstream_targets` tables are dropped. The down migration rebuilds one pool per route from its default target group (rules are lost).
 

@@ -549,6 +549,7 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
+.input[aria-invalid=true], .select[aria-invalid=true] { border-color: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
 .textarea { min-height: 96px; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .checkbox { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; color: var(--text); }
 .checkbox input { width: 16px; height: 16px; accent-color: var(--primary); }
@@ -792,6 +793,23 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .rule-edit { display: flex; flex-direction: column; gap: 12px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2, transparent); }
 .rule-edit-head { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
 .rule-edit-head .field-hint { flex: 1; margin-bottom: 8px; }
+.cond-section { display: flex; flex-direction: column; gap: 8px; }
+.cond-section-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.cond-list { display: flex; flex-direction: column; }
+.cond { display: flex; flex-direction: column; gap: 8px; padding: 12px 0; border-top: 1px solid var(--border); }
+.cond:last-child { border-bottom: 1px solid var(--border); }
+.cond + .cond { position: relative; margin-top: 14px; }
+.cond + .cond::before { content: 'AND'; position: absolute; top: -11px; left: 12px; padding: 1px 8px; font-size: 11px; font-weight: 600; letter-spacing: .04em; color: var(--text-3); background: var(--surface); border: 1px solid var(--border-strong); border-radius: 999px; }
+.cond-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.cond-title { font-weight: 600; font-size: 13px; }
+.cond-name { max-width: 220px; }
+.cond-remove { margin-left: auto; }
+.cond-values { display: flex; flex-direction: column; gap: 6px; }
+.cond-value { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.cond-or { font-size: 12px; color: var(--text-3); text-align: right; }
+.cond-value:first-child .cond-or { visibility: hidden; }
+.cond-add-value { align-self: flex-start; margin-left: 36px; }
+.cond-add { max-width: 220px; }
 .action-edit { display: flex; flex-direction: column; gap: 12px; }
 .action-edit:not([data-type=forward]) [data-for=forward],
 .action-edit:not([data-type=redirect]) [data-for=redirect],

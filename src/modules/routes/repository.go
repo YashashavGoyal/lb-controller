@@ -151,7 +151,7 @@ func (r *Repository) SaveRoute(ctx context.Context, route *CaddyRoute) error {
 		return err
 	}
 	for _, rule := range route.Rules {
-		matchJSON, err := json.Marshal(rule.Match)
+		matchJSON, err := json.Marshal(rule.Conditions)
 		if err != nil {
 			return err
 		}
@@ -254,7 +254,7 @@ func (r *Repository) loadDetails(ctx context.Context, lbID string, routes []Cadd
 		if err := rows.Scan(&rule.ID, &routeID, &rule.Priority, &matchJSON, &typ, &tg, &cfg); err != nil {
 			return fmt.Errorf("failed to scan route rule: %w", err)
 		}
-		if err := json.Unmarshal(matchJSON, &rule.Match); err != nil {
+		if rule.Conditions, err = parseConditions(matchJSON); err != nil {
 			return fmt.Errorf("rule %s has a corrupt match: %w", rule.ID, err)
 		}
 		if rule.Action, err = parseAction(typ, tg, cfg); err != nil {
@@ -416,4 +416,10 @@ func (r *Repository) ListRevisions(ctx context.Context, lbID string, limit int) 
 		revs = append(revs, rev)
 	}
 	return revs, rows.Err()
+}
+
+// parseConditions reads a rule's stored match column: a list of conditions.
+func parseConditions(raw []byte) ([]Condition, error) {
+	var conds []Condition
+	return conds, json.Unmarshal(raw, &conds)
 }

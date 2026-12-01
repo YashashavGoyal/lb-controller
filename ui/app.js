@@ -633,14 +633,18 @@ function actionText(a, groupMap) {
   return `Forward to <a href="#/target-groups/${enc(a.target_group_id)}" onclick="event.stopPropagation()">${esc(g ? g.name : a.target_group_id)}</a>`;
 }
 
-// matchText describes a rule's conditions.
-function matchText(m) {
-  const parts = [];
-  if ((m.paths || []).length) parts.push(`path ${m.paths.map(p => `<span class="mono">${esc(p)}</span>`).join(' or ')}`);
-  if ((m.methods || []).length) parts.push(`method ${m.methods.map(esc).join(' or ')}`);
-  Object.entries(m.headers || {}).forEach(([k, v]) => parts.push(`header <span class="mono">${esc(k)}: ${v.map(esc).join(' | ')}</span>`));
-  Object.entries(m.query || {}).forEach(([k, v]) => parts.push(`query <span class="mono">${esc(k)}=${v.map(esc).join(' | ')}</span>`));
-  return parts.join(' and ') || '—';
+function conditionsOf(rule) {
+  return Array.isArray(rule.conditions) ? rule.conditions : [];
+}
+
+// matchText describes a rule's conditions: values in one condition are OR, conditions are AND.
+function matchText(conds) {
+  const or = vals => (vals || []).map(v => `<span class="mono">${esc(v)}</span>`).join(' or ');
+  return conds.map(c => {
+    if (c.type === 'header') return `header <span class="mono">${esc(c.name)}</span> is ${or(c.values)}`;
+    if (c.type === 'query') return `query <span class="mono">${esc(c.name)}</span> is ${or(c.values)}`;
+    return `${esc(c.type)} ${or(c.values)}`; // also a type this console does not know yet
+  }).join(' <b>and</b> ') || '—';
 }
 
 function routesTab(lb, routes, groupMap) {
@@ -816,7 +820,7 @@ async function renderRouteDetail(id, rid, seq) {
   setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name, href: `#/lbs/${enc(id)}` }, { label: r.name }]);
   const groupMap = byId(groups);
 
-  const rules = (r.rules || []).map(x => `<tr><td class="num mono">${x.priority}</td><td>${matchText(x.match || {})}</td><td>${actionText(x.action, groupMap)}</td></tr>`).join('');
+  const rules = (r.rules || []).map(x => `<tr><td class="num mono">${x.priority}</td><td>${matchText(conditionsOf(x))}</td><td>${actionText(x.action, groupMap)}</td></tr>`).join('');
   renderInto(seq, `
     ${pageHead(`<span class="title-row">${esc(r.name)} ${wafBadge(r.waf?.engine_mode)}</span>`, `Route on <a href="#/lbs/${enc(id)}">${esc(lb.name)}</a> · updated ${ago(r.updated_at)}`,
       `<a class="btn" href="#/lbs/${enc(id)}/routes/${enc(rid)}/edit">${icon.edit}Edit</a>
@@ -859,19 +863,68 @@ async function removeRoute(id, rid, name) {
 // The routing editor: rules (priority, conditions, action) and the default action. An action
 // forwards to a target group, redirects, or answers with a fixed response.
 
-const listText = v => (v || []).join(', ');
-const splitList = s => s.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
-// kvText / readKV turn {"X-Env": ["a", "b"]} into "X-Env: a, b" lines and back (sep ":" or "=").
-const kvText = (m, sep) => Object.entries(m || {}).map(([k, v]) => `${k}${sep} ${v.join(', ')}`).join('\n');
-function readKV(text, sep, what) {
-  const out = {};
-  text.split('\n').map(l => l.trim()).filter(Boolean).forEach(line => {
-    const i = line.indexOf(sep);
-    if (i <= 0) throw new Error(`${what} "${line}" needs the form name${sep} value`);
-    const k = line.slice(0, i).trim();
-    out[k] = [...(out[k] || []), ...line.slice(i + 1).split(',').map(v => v.trim()).filter(Boolean)];
-  });
-  return out;
+// A rule's conditions: rows joined by AND, each with one or more values joined by OR. Every
+// value has its own box, so a comma inside a value (Accept: text/html,application/json) is safe.
+const MAX_CONDITION_VALUES = 10;
+const METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'CONNECT', 'TRACE'];
+// conditionType describes a condition type; one this console does not know yet shows by its name.
+const conditionType = type => CONDITION_TYPES[type] || { label: type, placeholder: '' };
+const CONDITION_TYPES = {
+  path: { label: 'Path', placeholder: '/api/* or *.png' },
+  method: { label: 'HTTP method' },
+  header: { label: 'HTTP header', namePlaceholder: 'X-Env', placeholder: 'beta' },
+  query: { label: 'Query string', namePlaceholder: 'version', placeholder: '2' },
+};
+
+function conditionValue(type, value) {
+  const input = type === 'method'
+    ? `<select class="select" data-k="value">${METHODS.map(m => `<option ${m === value ? 'selected' : ''}>${m}</option>`).join('')}</select>`
+    : `<input class="input mono" data-k="value" value="${esc(value)}" placeholder="${esc(conditionType(type).placeholder)}" />`;
+  return `<div class="cond-value"><span class="cond-or">or</span>${input}
+    <button class="btn btn-ghost btn-sm" type="button" data-act="remove-value" title="Remove this value" aria-label="Remove this value">✕</button></div>`;
+}
+
+function conditionRow(c) {
+  const t = conditionType(c.type);
+  const values = (c.values && c.values.length) ? c.values : [c.type === 'method' ? 'GET' : ''];
+  const named = c.type === 'header' || c.type === 'query';
+  return `<div class="cond" data-type="${esc(c.type)}">
+    <div class="cond-head">
+      <span class="cond-title">${esc(t.label)}</span>
+      ${named ? `<input class="input mono cond-name" data-k="name" value="${esc(c.name || '')}" placeholder="${esc(t.namePlaceholder)}" aria-label="${esc(t.label)} name" />` : ''}<span class="faint">is</span>
+      <button class="btn btn-ghost btn-sm cond-remove" type="button" data-act="remove-cond">Remove</button>
+    </div>
+    <div class="cond-values">${values.map(v => conditionValue(c.type, v)).join('')}</div>
+    <button class="btn btn-ghost btn-sm cond-add-value" type="button" data-act="add-value">${icon.plus}Add OR value</button>
+  </div>`;
+}
+
+// refreshConditions keeps the value count, the 10-value limit and the add menu up to date.
+function refreshConditions(ruleEl) {
+  const used = ruleEl.querySelectorAll('.cond-value').length;
+  const full = used >= MAX_CONDITION_VALUES;
+  ruleEl.querySelector('[data-k=cond-count]').textContent = full
+    ? `You have reached the limit of ${MAX_CONDITION_VALUES} condition values for this rule.`
+    : `${used} of ${MAX_CONDITION_VALUES} condition values`;
+  ruleEl.querySelectorAll('[data-act=add-value]').forEach(b => { b.disabled = full; });
+  const add = ruleEl.querySelector('[data-k=add-cond]');
+  add.disabled = full;
+  const has = t => ruleEl.querySelector(`.cond[data-type=${t}]`);
+  add.querySelector('option[value=path]').disabled = Boolean(has('path'));
+  add.querySelector('option[value=method]').disabled = Boolean(has('method'));
+  ruleEl.querySelector('[data-k=no-cond]').hidden = Boolean(ruleEl.querySelector('.cond'));
+}
+
+// addConditionValue adds an empty OR value to a condition (after `after`, else at the end)
+// and focuses it; false when the rule already has the most values allowed.
+function addConditionValue(cond, after) {
+  const ruleEl = cond.closest('.rule-edit');
+  if (ruleEl.querySelectorAll('.cond-value').length >= MAX_CONDITION_VALUES) return false;
+  const html = conditionValue(cond.dataset.type, cond.dataset.type === 'method' ? 'GET' : '');
+  const list = cond.querySelector('.cond-values');
+  if (after) after.insertAdjacentHTML('afterend', html); else list.insertAdjacentHTML('beforeend', html);
+  (after ? after.nextElementSibling : list.lastElementChild).querySelector('[data-k=value]').focus();
+  return true;
 }
 
 function actionEditor(a, groups) {
@@ -918,36 +971,57 @@ function readAction(el, what) {
 }
 
 function ruleEditor(rule, groups) {
-  const m = rule.match || {};
+  const conds = conditionsOf(rule);
   return `<div class="rule-edit">
     <div class="rule-edit-head">
       <label class="field action-narrow"><span class="field-label">Priority</span><input class="input" type="number" min="1" max="50000" data-k="priority" value="${esc(rule.priority)}" /></label>
       <span class="field-hint">Lower numbers are tried first; the first rule that matches wins.</span>
       <button class="btn btn-ghost btn-sm" type="button" data-act="remove-rule">${icon.trash}Remove rule</button>
     </div>
-    <div class="field-row">
-      <label class="field"><span class="field-label">When the path is</span><input class="input mono" data-k="paths" value="${esc(listText(m.paths))}" placeholder="/api/*, /v2/*" /></label>
-      <label class="field"><span class="field-label">and the method is</span><input class="input mono" data-k="methods" value="${esc(listText(m.methods))}" placeholder="GET, POST" /></label>
+    <div class="cond-section">
+      <div class="cond-section-head"><span class="field-label">Conditions</span><span class="field-hint" data-k="cond-count"></span></div>
+      <span class="field-hint">Add only the conditions you need. A request must meet every condition (AND); within one condition, any of its values will do (OR).</span>
+      <div class="cond-list">${conds.map(conditionRow).join('')}</div>
+      <p class="field-hint warn-text" data-k="no-cond">Add at least one condition.</p>
+      <select class="select cond-add" data-k="add-cond" aria-label="Add condition">
+        <option value="">+ Add condition</option>
+        ${Object.entries(CONDITION_TYPES).map(([v, t]) => `<option value="${v}">${t.label}</option>`).join('')}
+      </select>
+      <span class="field-hint">Paths are exact (/login) or use * as the only wildcard (/api/*, *.png); /api/* also covers /api. Regex is not supported.</span>
     </div>
-    <div class="field-row">
-      <label class="field"><span class="field-label">and these headers</span><textarea class="textarea mono" rows="2" data-k="headers" placeholder="X-Env: beta">${esc(kvText(m.headers, ':'))}</textarea></label>
-      <label class="field"><span class="field-label">and these query parameters</span><textarea class="textarea mono" rows="2" data-k="query" placeholder="version=2">${esc(kvText(m.query, '='))}</textarea></label>
-    </div>
-    <span class="field-hint">Fill at least one. Every condition you fill must match. Paths are exact (/login) or use * (/api/*). One header or parameter per line; several accepted values are comma-separated.</span>
     ${actionEditor(rule.action, groups)}
   </div>`;
 }
 
 function readRule(el) {
-  const v = k => el.querySelector(`[data-k=${k}]`).value;
-  const priority = parseInt(v('priority'), 10);
+  const priority = parseInt(el.querySelector('[data-k=priority]').value, 10);
   const what = `Rule ${Number.isFinite(priority) ? priority : '(no priority)'}`;
   if (!Number.isFinite(priority)) throw new Error(`${what}: give it a priority (1 to 50000).`);
-  const match = { paths: splitList(v('paths')), methods: splitList(v('methods')).map(x => x.toUpperCase()), headers: readKV(v('headers'), ':', 'Header'), query: readKV(v('query'), '=', 'Query parameter') };
-  if (!match.paths.length && !match.methods.length && !Object.keys(match.headers).length && !Object.keys(match.query).length) {
-    throw new Error(`${what}: fill at least one condition (path, method, header or query).`);
-  }
-  return { priority, match, action: readAction(el.querySelector('.action-edit'), what) };
+  // invalid marks the box at fault (cleared when typed in) and stops the save.
+  const invalid = (input, msg) => { input.setAttribute('aria-invalid', 'true'); input.focus({ preventScroll: true }); throw new Error(`${what}: ${msg}`); };
+  const headers = new Map();
+  const conditions = [...el.querySelectorAll('.cond')].map(c => {
+    const type = c.dataset.type, label = conditionType(type).label;
+    const out = { type };
+    if (type === 'header' || type === 'query') {
+      const nameEl = c.querySelector('[data-k=name]');
+      out.name = nameEl.value.trim();
+      if (!out.name) invalid(nameEl, `${label} needs a name.`);
+      if (type === 'header') {
+        if (headers.has(out.name.toLowerCase())) invalid(nameEl, `Duplicate header '${out.name}' (case-insensitive): put all its values in one condition.`);
+        headers.set(out.name.toLowerCase(), true);
+      }
+    }
+    out.values = [...c.querySelectorAll('[data-k=value]')].map(i => {
+      if (!i.value.trim()) invalid(i, `${label} has an empty box: fill it or remove it.`);
+      return i.value.trim();
+    });
+    return out;
+  });
+  if (!conditions.length) throw new Error(`${what}: add at least one condition (path, method, header or query).`);
+  const total = conditions.reduce((n, c) => n + c.values.length, 0);
+  if (total > MAX_CONDITION_VALUES) throw new Error(`${what}: at most ${MAX_CONDITION_VALUES} condition values in total.`);
+  return { priority, conditions, action: readAction(el.querySelector('.action-edit'), what) };
 }
 
 async function renderRouteForm(id, rid, seq) {
@@ -1026,6 +1100,7 @@ async function renderRouteForm(id, rid, seq) {
   const form = document.getElementById('route-form');
   const rulesEl = document.getElementById('rules');
   (r.rules || []).forEach(x => rulesEl.insertAdjacentHTML('beforeend', ruleEditor(x, groups)));
+  rulesEl.querySelectorAll('.rule-edit').forEach(refreshConditions);
 
   // A target group on another network than the load balancer may be unreachable: say so.
   const checkNetwork = sel => {
@@ -1034,6 +1109,14 @@ async function renderRouteForm(id, rid, seq) {
   };
   form.querySelectorAll('[data-k=tg]').forEach(checkNetwork);
   form.addEventListener('change', e => {
+    if (e.target.matches('[data-k=add-cond]') && e.target.value) {
+      const ruleEl = e.target.closest('.rule-edit');
+      ruleEl.querySelector('.cond-list').insertAdjacentHTML('beforeend', conditionRow({ type: e.target.value }));
+      e.target.value = '';
+      refreshConditions(ruleEl);
+      const row = ruleEl.querySelector('.cond-list').lastElementChild;
+      (row.querySelector('[data-k=name]') || row.querySelector('[data-k=value]')).focus();
+    }
     if (e.target.matches('[data-k=type]')) e.target.closest('.action-edit').dataset.type = e.target.value;
     if (e.target.matches('[data-k=tg]')) checkNetwork(e.target);
   });
@@ -1042,10 +1125,21 @@ async function renderRouteForm(id, rid, seq) {
     if (act === 'add-rule') {
       const used = [...rulesEl.querySelectorAll('[data-k=priority]')].map(i => parseInt(i.value, 10) || 0);
       const next = (used.length ? Math.max(...used) : 0) + 10;
-      rulesEl.insertAdjacentHTML('beforeend', ruleEditor({ priority: next, match: {}, action: { type: 'forward', target_group_id: '' } }, groups));
-      rulesEl.lastElementChild.querySelector('[data-k=paths]').focus();
+      rulesEl.insertAdjacentHTML('beforeend', ruleEditor({ priority: next, conditions: [], action: { type: 'forward', target_group_id: '' } }, groups));
+      refreshConditions(rulesEl.lastElementChild);
+      rulesEl.lastElementChild.querySelector('[data-k=add-cond]').focus();
     }
     if (act === 'remove-rule') e.target.closest('.rule-edit').remove();
+    if (act === 'add-value' || act === 'remove-value' || act === 'remove-cond') {
+      const ruleEl = e.target.closest('.rule-edit'), cond = e.target.closest('.cond');
+      if (act === 'add-value') addConditionValue(cond);
+      if (act === 'remove-cond') cond.remove();
+      if (act === 'remove-value') {
+        // Removing the last value removes the condition.
+        if (cond.querySelectorAll('.cond-value').length > 1) e.target.closest('.cond-value').remove(); else cond.remove();
+      }
+      refreshConditions(ruleEl);
+    }
     if (act === 'reload-groups') {
       try {
         groups = await targetGroupsUI.list();
@@ -1059,6 +1153,16 @@ async function renderRouteForm(id, rid, seq) {
     }
   });
 
+  // Enter in a value box adds another OR value instead of submitting the form. It never splits text.
+  form.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || !e.target.matches('.cond [data-k=value], .cond [data-k=name]')) return;
+    e.preventDefault();
+    const cond = e.target.closest('.cond');
+    if (e.target.matches('[data-k=name]')) return cond.querySelector('[data-k=value]').focus();
+    if (addConditionValue(cond, e.target.closest('.cond-value'))) refreshConditions(cond.closest('.rule-edit'));
+  });
+
+  form.addEventListener('input', e => e.target.removeAttribute?.('aria-invalid'));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = document.getElementById('form-error');
@@ -1070,6 +1174,7 @@ async function renderRouteForm(id, rid, seq) {
     if (!form.name.value.trim()) return fail('Give the route a name.');
     if (!listenPorts.length) return fail('Pick at least one port.');
 
+    form.querySelectorAll('[aria-invalid]').forEach(i => i.removeAttribute('aria-invalid'));
     let body;
     try {
       const rules = [...rulesEl.querySelectorAll(':scope > .rule-edit')].map(readRule);

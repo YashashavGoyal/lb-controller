@@ -318,8 +318,8 @@ func TestCompiler_RulesAndActions(t *testing.T) {
 		WAF:           routes.WAFPolicy{EngineMode: routes.WAFModeOff},
 		DefaultAction: routes.Action{Type: routes.ActionFixedResponse, FixedResponse: &routes.FixedResponseConfig{StatusCode: 404, ContentType: "text/plain", Body: "nope"}},
 		Rules: []routes.Rule{
-			{Priority: 10, Match: routes.Match{Paths: []string{"/api/*"}, Methods: []string{"GET"}, Headers: map[string][]string{"X-Env": {"beta"}}}, Action: fwd("round_robin", 8080, "10.0.0.5")},
-			{Priority: 20, Match: routes.Match{Paths: []string{"/old"}}, Action: routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: "https://new.example.com/", StatusCode: 301, KeepPath: true}}},
+			{Priority: 10, Conditions: []routes.Condition{{Type: "path", Values: []string{"/api/*"}}, {Type: "method", Values: []string{"GET"}}, {Type: "header", Name: "x-env", Values: []string{"beta"}}}, Action: fwd("round_robin", 8080, "10.0.0.5")},
+			{Priority: 20, Conditions: []routes.Condition{{Type: "path", Values: []string{"/old"}}}, Action: routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: "https://new.example.com/", StatusCode: 301, KeepPath: true}}},
 		},
 	}
 	cfg, err := caddy.NewCompiler(testSettings).Compile("lb-test", []routes.CaddyRoute{route}, 1)

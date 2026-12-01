@@ -155,7 +155,7 @@ curl -X POST "http://localhost:8080/api/v1/lbs/$LB_ID/routes?project_id=$PROJECT
     "domains": ["app.mycompany.internal"],
     "listen_ports": [":80", ":443"],
     "rules": [
-      { "priority": 10, "match": { "paths": ["/api/*"] }, "action": { "type": "forward", "target_group_id": "'$TG_ID'" } }
+      { "priority": 10, "conditions": [ { "type": "path", "values": ["/api/*"] } ], "action": { "type": "forward", "target_group_id": "'$TG_ID'" } }
     ],
     "default_action": { "type": "fixed_response", "fixed_response": { "status_code": 404, "body": "Not here" } },
     "waf": {

@@ -118,29 +118,53 @@ func normalizeAction(a *Action) {
 }
 
 func normalizeRule(rule *Rule) {
-	m := &rule.Match
-	m.Paths = trimAll(m.Paths)
-	m.Methods = trimAll(m.Methods)
-	for i := range m.Methods {
-		m.Methods[i] = strings.ToUpper(m.Methods[i])
-	}
-	if len(m.Headers) > 0 {
-		h := make(map[string][]string, len(m.Headers))
-		for k, v := range m.Headers {
-			k = http.CanonicalHeaderKey(strings.TrimSpace(k))
-			h[k] = append(h[k], trimAll(v)...)
-		}
-		m.Headers = h
-	}
-	if len(m.Query) > 0 {
-		q := make(map[string][]string, len(m.Query))
-		for k, v := range m.Query {
-			k = strings.TrimSpace(k)
-			q[k] = append(q[k], trimAll(v)...)
-		}
-		m.Query = q
+	for i := range rule.Conditions {
+		normalizeCondition(&rule.Conditions[i])
 	}
 	normalizeAction(&rule.Action)
+}
+
+func normalizeCondition(c *Condition) {
+	c.Type = strings.ToLower(strings.TrimSpace(c.Type))
+	c.Name = strings.TrimSpace(c.Name)
+	// Keep empty values so Validate can reject them instead of dropping them silently.
+	vals := make([]string, len(c.Values))
+	for i, v := range c.Values {
+		vals[i] = strings.TrimSpace(v)
+	}
+	c.Values = vals
+	// Header names keep the case they were given (so a duplicate is reported as written);
+	// CompiledMatch canonicalizes them.
+	if c.Type == ConditionMethod {
+		for i := range c.Values {
+			c.Values[i] = strings.ToUpper(c.Values[i])
+		}
+	}
+}
+
+// CompiledMatch folds a rule's conditions into one matcher of each kind for the data plane.
+func (r Rule) CompiledMatch() Match {
+	var m Match
+	for _, c := range r.Conditions {
+		switch c.Type {
+		case ConditionPath:
+			m.Paths = append(m.Paths, c.Values...)
+		case ConditionMethod:
+			m.Methods = append(m.Methods, c.Values...)
+		case ConditionHeader:
+			if m.Headers == nil {
+				m.Headers = map[string][]string{}
+			}
+			name := http.CanonicalHeaderKey(c.Name)
+			m.Headers[name] = append(m.Headers[name], c.Values...)
+		case ConditionQuery:
+			if m.Query == nil {
+				m.Query = map[string][]string{}
+			}
+			m.Query[c.Name] = append(m.Query[c.Name], c.Values...)
+		}
+	}
+	return m
 }
 
 func trimAll(in []string) []string {
@@ -205,7 +229,7 @@ func (r *CaddyRoute) Validate() error {
 			return fmt.Errorf("two rules have priority %d: priorities must be unique within a route", rule.Priority)
 		}
 		seenPriority[rule.Priority] = true
-		if err := validateMatch(rule.Match); err != nil {
+		if err := validateConditions(rule.Conditions); err != nil {
 			return fmt.Errorf("rule %d: %w", rule.Priority, err)
 		}
 		if err := validateAction(rule.Action); err != nil {
@@ -273,45 +297,81 @@ func validateAction(a Action) error {
 	return nil
 }
 
-func validateMatch(m Match) error {
-	if len(m.Paths) == 0 && len(m.Methods) == 0 && len(m.Headers) == 0 && len(m.Query) == 0 {
-		return fmt.Errorf("match needs at least one condition (paths, methods, headers or query)")
+func validateConditions(conds []Condition) error {
+	if len(conds) == 0 {
+		return fmt.Errorf("a rule needs at least one condition (path, method, header or query)")
 	}
-	if len(m.Paths) > 20 || len(m.Methods) > len(knownMethods) || len(m.Headers) > 10 || len(m.Query) > 10 {
-		return fmt.Errorf("match has too many conditions (at most 20 paths, 10 headers and 10 query parameters)")
-	}
-	for _, p := range m.Paths {
-		if (!strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "*")) || len(p) > 256 || strings.ContainsAny(p, " \t") {
-			return fmt.Errorf("path %q must start with / or * (at most 256 characters, no spaces)", p)
-		}
-		if err := noPlaceholder("path", p); err != nil {
-			return err
-		}
-	}
-	for _, method := range m.Methods {
-		if !slices.Contains(knownMethods, method) {
-			return fmt.Errorf("unknown method %q", method)
-		}
-	}
-	for kind, kv := range map[string]map[string][]string{"header": m.Headers, "query parameter": m.Query} {
-		for k, vs := range kv {
-			if !headerName.MatchString(k) {
-				return fmt.Errorf("invalid %s name %q", kind, k)
+	total := 0
+	seen := make(map[string]bool, len(conds))
+	for _, c := range conds {
+		total += len(c.Values)
+		key := c.Type
+		switch c.Type {
+		case ConditionPath, ConditionMethod:
+			if c.Name != "" {
+				return fmt.Errorf("a %s condition has no name", c.Type)
 			}
-			if len(vs) == 0 || len(vs) > 10 {
-				return fmt.Errorf("%s %s needs 1 to 10 values", kind, k)
+		case ConditionHeader, ConditionQuery:
+			if !headerName.MatchString(c.Name) {
+				return fmt.Errorf("%s condition needs a valid name, got %q", c.Type, c.Name)
 			}
-			for _, v := range vs {
-				if len(v) > 256 || strings.ContainsAny(v, "\r\n") {
-					return fmt.Errorf("%s %s has an invalid value", kind, k)
-				}
-				if err := noPlaceholder(kind+" value", v); err != nil {
-					return err
-				}
+			// Header names are case-insensitive (X-Env and x-env are one header); query names are not.
+			if c.Type == ConditionHeader {
+				key += ":" + strings.ToLower(c.Name)
+			} else {
+				key += ":" + c.Name
+			}
+		default:
+			return fmt.Errorf("unknown condition type %q (must be path, method, header or query)", c.Type)
+		}
+		if seen[key] {
+			switch c.Type {
+			case ConditionHeader:
+				return fmt.Errorf("Duplicate header '%s' (case-insensitive): put all its values in one condition (they are OR)", c.Name)
+			case ConditionQuery:
+				return fmt.Errorf("Duplicate query parameter '%s': put all its values in one condition (they are OR)", c.Name)
+			}
+			return fmt.Errorf("%s is given twice: put all its values in one condition (they are OR)", c.Type)
+		}
+		seen[key] = true
+		if len(c.Values) == 0 {
+			return fmt.Errorf("%s condition needs at least one value", c.Type)
+		}
+		for _, v := range c.Values {
+			if v == "" {
+				return fmt.Errorf("%s condition has an empty value", c.Type)
+			}
+			if err := validateConditionValue(c.Type, v); err != nil {
+				return err
 			}
 		}
+	}
+	if total > maxConditionValues {
+		return fmt.Errorf("a rule has at most %d condition values in total, got %d", maxConditionValues, total)
 	}
 	return nil
+}
+
+func validateConditionValue(typ, v string) error {
+	switch typ {
+	case ConditionPath:
+		// Only what can't be a real path: ( ) $ | are legal in URLs and match literally.
+		if strings.ContainsAny(v, `^\?`) || strings.Contains(v, ".*") {
+			return fmt.Errorf("path %q looks like a regex: paths are plain patterns where * is the only wildcard (e.g. /api/* or *.png), and the query string is matched separately", v)
+		}
+		if (!strings.HasPrefix(v, "/") && !strings.HasPrefix(v, "*")) || len(v) > 256 || strings.ContainsAny(v, " \t") {
+			return fmt.Errorf("path %q must start with / or * (at most 256 characters, no spaces)", v)
+		}
+	case ConditionMethod:
+		if !slices.Contains(knownMethods, v) {
+			return fmt.Errorf("unknown method %q", v)
+		}
+	default:
+		if len(v) > 256 || strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("%s value %q is too long or has a line break", typ, v)
+		}
+	}
+	return noPlaceholder(typ, v)
 }
 
 // TargetGroupIDs returns the target groups the route forwards to, each once.

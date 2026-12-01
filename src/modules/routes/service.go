@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -456,6 +457,9 @@ func (s *Service) apply(ctx context.Context, lbID, trigger, routeID string, muta
 			return err
 		}
 		warnings = shadowWarnings(routes, routeID)
+		if i := slices.IndexFunc(routes, func(r CaddyRoute) bool { return r.ID == routeID }); i >= 0 {
+			warnings = append(warnings, ruleShadowWarnings(routes[i].Rules)...)
+		}
 		published, err = s.publish(txCtx, lbID, trigger, routes)
 		return err
 	})
@@ -700,6 +704,57 @@ func shadowWarnings(routes []CaddyRoute, routeID string) []string {
 		}
 	}
 	return out
+}
+
+// ruleShadowWarnings says when an exact path of a rule never reaches it because an earlier rule
+// (lower priority number) that matches on path only has a X/* pattern covering it; X/* also
+// matches X itself. The rules stay as given; this only warns.
+func ruleShadowWarnings(rules []Rule) []string {
+	sorted := slices.Clone(rules)
+	slices.SortStableFunc(sorted, func(a, b Rule) int { return a.Priority - b.Priority })
+	var out []string
+	for j, later := range sorted {
+		for _, p := range pathValues(later) {
+			if strings.Contains(p, "*") {
+				continue
+			}
+			for _, earlier := range sorted[:j] {
+				if len(earlier.Conditions) != 1 {
+					continue // other conditions may not hold, so the earlier rule may let it through
+				}
+				if w := coveringPrefix(p, pathValues(earlier)); w != "" {
+					out = append(out, fmt.Sprintf("rule %d never gets path %s: rule %d comes first and its %s also matches %s", later.Priority, p, earlier.Priority, w, p))
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+func pathValues(r Rule) []string {
+	for _, c := range r.Conditions {
+		if c.Type == ConditionPath {
+			return c.Values
+		}
+	}
+	return nil
+}
+
+// coveringPrefix returns the X/* pattern among patterns that matches path, Caddy's way
+// (case-insensitive, X/* also matching X), or "".
+func coveringPrefix(path string, patterns []string) string {
+	p := strings.ToLower(path)
+	for _, w := range patterns {
+		base, ok := strings.CutSuffix(strings.ToLower(w), "/*")
+		if !ok || strings.Contains(base, "*") {
+			continue
+		}
+		if p == base || strings.HasPrefix(p, base+"/") {
+			return w
+		}
+	}
+	return ""
 }
 
 // checkHostConflicts fails if routeID claims a host and port that another active route already serves.

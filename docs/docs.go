@@ -2789,6 +2789,35 @@ const docTemplate = `{
                 }
             }
         },
+        "routes.Condition": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "description": "Header or query parameter name; only for header and query.",
+                    "type": "string",
+                    "example": "X-Env"
+                },
+                "type": {
+                    "type": "string",
+                    "enum": [
+                        "path",
+                        "method",
+                        "header",
+                        "query"
+                    ],
+                    "example": "path"
+                },
+                "values": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "/api/*"
+                    ]
+                }
+            }
+        },
         "routes.ConfigRevision": {
             "type": "object",
             "properties": {
@@ -2905,51 +2934,6 @@ const docTemplate = `{
             "properties": {
                 "count": {
                     "type": "integer"
-                }
-            }
-        },
-        "routes.Match": {
-            "type": "object",
-            "properties": {
-                "headers": {
-                    "description": "Header name -\u003e accepted values (* wildcards allowed).",
-                    "type": "object",
-                    "additionalProperties": {
-                        "type": "array",
-                        "items": {
-                            "type": "string"
-                        }
-                    }
-                },
-                "methods": {
-                    "description": "HTTP methods, e.g. GET, POST.",
-                    "type": "array",
-                    "items": {
-                        "type": "string"
-                    },
-                    "example": [
-                        "GET"
-                    ]
-                },
-                "paths": {
-                    "description": "Path patterns: exact (\"/login\") or with * (\"/api/*\", \"*.png\").",
-                    "type": "array",
-                    "items": {
-                        "type": "string"
-                    },
-                    "example": [
-                        "/api/*"
-                    ]
-                },
-                "query": {
-                    "description": "Query parameter name -\u003e accepted values.",
-                    "type": "object",
-                    "additionalProperties": {
-                        "type": "array",
-                        "items": {
-                            "type": "string"
-                        }
-                    }
                 }
             }
         },
@@ -3077,11 +3061,15 @@ const docTemplate = `{
                 "action": {
                     "$ref": "#/definitions/routes.Action"
                 },
+                "conditions": {
+                    "description": "1 or more conditions, all of which must hold; at most 10 values across all of them.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/routes.Condition"
+                    }
+                },
                 "id": {
                     "type": "string"
-                },
-                "match": {
-                    "$ref": "#/definitions/routes.Match"
                 },
                 "priority": {
                     "type": "integer",
