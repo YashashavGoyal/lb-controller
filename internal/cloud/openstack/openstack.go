@@ -399,6 +399,55 @@ func (p *Provider) routedToPublic(ctx context.Context, c *clientSet, projectID s
 
 // --- Security groups ---
 
+// Servers lists the project's VMs that have a port on networkID, with that port's first fixed
+// IP (IPv4 first). Load balancer VMs made by lb-controller are left out.
+func (p *Provider) Servers(ctx context.Context, projectID, regionID, networkID string) ([]cloud.Server, error) {
+	c, err := p.clientsFor(ctx, projectID, regionID)
+	if err != nil {
+		return nil, err
+	}
+	page, err := ports.List(c.network, ports.ListOpts{ProjectID: projectID, NetworkID: networkID}).AllPages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	portList, err := ports.ExtractPorts(page)
+	if err != nil {
+		return nil, err
+	}
+	ipOf := map[string]string{} // server ID -> IP on the network
+	for _, port := range portList {
+		if !strings.HasPrefix(port.DeviceOwner, "compute:") || port.DeviceID == "" || port.NetworkID != networkID {
+			continue
+		}
+		for _, ip := range port.FixedIPs {
+			if cur, ok := ipOf[port.DeviceID]; !ok || (strings.Contains(cur, ":") && !strings.Contains(ip.IPAddress, ":")) {
+				ipOf[port.DeviceID] = ip.IPAddress
+			}
+		}
+	}
+	if len(ipOf) == 0 {
+		return []cloud.Server{}, nil
+	}
+	spage, err := servers.List(c.compute, servers.ListOpts{}).AllPages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	list, err := servers.ExtractServers(spage)
+	if err != nil {
+		return nil, err
+	}
+	out := []cloud.Server{}
+	for _, s := range list {
+		ip, ok := ipOf[s.ID]
+		if !ok || s.Metadata["managed_by"] == "lb-controller" || (s.TenantID != "" && s.TenantID != projectID) {
+			continue
+		}
+		out = append(out, cloud.Server{ID: s.ID, Name: s.Name, IP: ip, Status: s.Status})
+	}
+	slices.SortFunc(out, func(a, b cloud.Server) int { return strings.Compare(a.Name+a.ID, b.Name+b.ID) })
+	return out, nil
+}
+
 func toSecurityGroup(g groups.SecGroup) cloud.SecurityGroup {
 	out := cloud.SecurityGroup{ID: g.ID, Name: g.Name, Description: g.Description, Rules: []cloud.SecurityGroupRule{}}
 	for _, r := range g.Rules {

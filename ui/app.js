@@ -5,11 +5,12 @@
    #/overview                         project insights across all load balancers
    #/lbs                              load balancer list
    #/lbs/new                          create a load balancer
-   #/lbs/{id}[/{tab}]                 one load balancer (routes, backends, security,
-                                      rollout, history, config)
+   #/lbs/{id}[/{tab}]                 one load balancer (routes, targets, security,
+                                      history, config)
    #/lbs/{id}/routes/new              add a route
    #/lbs/{id}/routes/{rid}            route details
    #/lbs/{id}/routes/{rid}/edit       edit a route
+   #/target-groups[/new|/{id}[/edit]] target groups: backends routes forward to (ui/targetgroups.js)
    #/security-groups[/new|/{id}]      security groups (ui/securitygroups.js)
    #/system                           control plane health
 
@@ -130,7 +131,11 @@ function wafCounts(routes) {
   routes.forEach(r => { c[r.waf?.engine_mode || 'On'] = (c[r.waf?.engine_mode || 'On'] || 0) + 1; });
   return c;
 }
-function targetsOf(routes) { return routes.flatMap(r => (r.pool?.targets || []).map(t => ({ ...t, route: r }))); }
+// actionsOf returns a route's actions: its rules' in priority order, then the default.
+function actionsOf(r) { return [...(r.rules || []).map(x => x.action), r.default_action].filter(Boolean); }
+// groupIdsOf returns the target groups a route forwards to.
+function groupIdsOf(r) { return [...new Set(actionsOf(r).filter(a => a.type === 'forward' && a.target_group_id).map(a => a.target_group_id))]; }
+const byId = list => new Map(list.map(x => [x.id, x]));
 
 // ===== SMALL COMPONENTS =====
 function stateBadge(state) {
@@ -188,7 +193,7 @@ const algoLabel = {
 };
 const triggerLabel = {
   create: 'Route added', update: 'Route replaced', patch: 'Route changed', delete: 'Route removed',
-  startup: 'Republished at startup', 'lb-create': 'Load balancer created',
+  startup: 'Republished at startup', 'lb-create': 'Load balancer created', 'target-group': 'Target group changed',
 };
 
 // meter renders a part-of-whole bar with a labeled legend (labels carry the meaning, not color).
@@ -266,7 +271,7 @@ function saveScope(e) {
   storageSet('lb.regionId', scope.regionId);
   renderScopeChip();
   closeScopeDialog();
-  if (location.hash.startsWith('#/lbs/') || location.hash.startsWith('#/security-groups/')) location.hash = '#/overview';
+  if (['#/lbs/', '#/security-groups/', '#/target-groups/'].some(p => location.hash.startsWith(p))) location.hash = '#/overview';
   else route();
 }
 function hasScope() { return Boolean(scope.projectId && scope.regionId); }
@@ -286,6 +291,10 @@ const pages = [
   [/^#\/lbs\/([^/]+)\/routes\/([^/]+)\/edit$/, (id, rid) => renderRouteForm(id, rid)],
   [/^#\/lbs\/([^/]+)\/routes\/([^/]+)$/, renderRouteDetail],
   [/^#\/lbs\/([^/]+)(?:\/([a-z]+))?$/, renderLBDetail],
+  [/^#\/target-groups$/, (seq) => targetGroupsUI.renderList(seq)],
+  [/^#\/target-groups\/new$/, (seq) => targetGroupsUI.renderForm(null, seq)],
+  [/^#\/target-groups\/([^/]+)\/edit$/, (id, seq) => targetGroupsUI.renderForm(id, seq)],
+  [/^#\/target-groups\/([^/]+)$/, (id, seq) => targetGroupsUI.renderDetail(id, seq)],
   [/^#\/security-groups$/, (seq) => securityGroupPicker.renderList(seq)],
   [/^#\/security-groups\/new(?:\?(.*))?$/, (qs, seq) => securityGroupPicker.renderCreate(qs, seq)],
   [/^#\/security-groups\/([^/?]+)$/, (id, seq) => securityGroupPicker.renderDetail(id, seq)],
@@ -338,9 +347,11 @@ async function renderOverview(seq) {
         '<a class="btn btn-primary" href="#/lbs/new">' + icon.plus + 'Create load balancer</a>')}</div>`);
   }
 
-  const bundles = await Promise.all(lbs.map(loadLBBundle));
+  const [bundles, groups] = await Promise.all([Promise.all(lbs.map(loadLBBundle)), targetGroupsUI.list().catch(() => [])]);
   const routes = bundles.flatMap(b => b.routes);
-  const targets = targetsOf(routes);
+  const usedIds = new Set(routes.flatMap(groupIdsOf));
+  const usedGroups = groups.filter(g => usedIds.has(g.id));
+  const targetCount = usedGroups.reduce((n, g) => n + (g.targets || []).length, 0);
   const allPods = bundles.flatMap(b => b.pods.pods || []);
   const pc = podCounts(allPods);
   const wc = wafCounts(routes);
@@ -349,7 +360,7 @@ async function renderOverview(seq) {
   const crs = routes.filter(r => r.waf?.enable_crs).length;
   const customRules = routes.filter(r => (r.waf?.custom_directives || '').trim()).length;
   const algos = {};
-  routes.forEach(r => { const a = r.pool?.selection_policy || 'round_robin'; algos[a] = (algos[a] || 0) + 1; });
+  usedGroups.forEach(g => { algos[g.algorithm] = (algos[g.algorithm] || 0) + 1; });
 
   const changes = bundles.flatMap(b => b.revisions.map(r => ({ ...r, lb: b.lb })))
     .sort((a, b) => new Date(b.applied_at) - new Date(a.applied_at)).slice(0, 8);
@@ -379,8 +390,8 @@ async function renderOverview(seq) {
     </div>`).join('') : '<p class="faint">No changes yet.</p>';
 
   const algoRows = Object.entries(algos).sort((a, b) => b[1] - a[1]).map(([a, n]) => `
-    <div><div class="bar-row-head"><span>${esc(algoLabel[a] || a)}</span><span>${plural(n, 'route')}</span></div>
-    <div class="meter"><span class="neutral" style="flex:${n}"></span><span style="flex:${routes.length - n};background:transparent"></span></div></div>`).join('');
+    <div><div class="bar-row-head"><span>${esc(algoLabel[a] || a)}</span><span>${plural(n, 'target group')}</span></div>
+    <div class="meter"><span class="neutral" style="flex:${n}"></span><span style="flex:${usedGroups.length - n};background:transparent"></span></div></div>`).join('');
 
   renderInto(seq, `
     ${pageHead('Overview', `Insights across the ${plural(lbs.length, 'load balancer')} in project <span class="mono">${esc(scope.projectId)}</span>, region ${esc(scope.regionId)}.`,
@@ -389,7 +400,7 @@ async function renderOverview(seq) {
     <div class="grid grid-kpi">
       ${kpi('Load balancers', `${lbs.length}`, `${active} active`)}
       ${kpi('Routes', `${routes.length}`, `${plural(domains.size, 'domain')} served`)}
-      ${kpi('Backend servers', `${targets.length}`, `in ${plural(routes.length, 'pool')}`)}
+      ${kpi('Backend servers', `${targetCount}`, `in ${plural(usedGroups.length, 'target group')} in use · <a href="#/target-groups">all groups</a>`)}
       ${kpi('Data-plane pods', `${pc.current}<small>/${allPods.length}</small>`, podFoot)}
       ${kpi('WAF protection', `${pct(wc.On, routes.length)}<small>%</small>`, routes.length ? `${wc.On} of ${plural(routes.length, 'route')} blocking attacks` : 'No routes yet')}
     </div>
@@ -431,7 +442,7 @@ async function renderOverview(seq) {
         </div>
         <div class="card">
           <div class="card-head"><span class="card-title">Load-balancing algorithms</span></div>
-          <div class="bar-list">${algoRows || '<p class="faint">No routes yet.</p>'}</div>
+          <div class="bar-list">${algoRows || '<p class="faint">No target groups in use yet.</p>'}</div>
         </div>
       </div>
     </div>`);
@@ -558,22 +569,24 @@ function createWarningsNotice(lb) {
 }
 
 // ===== PAGE: ONE LOAD BALANCER =====
+// "Rollout" (which config each pod runs) is part of History now; old links still work.
 const lbTabs = [
-  ['routes', 'Routes'], ['backends', 'Backends'], ['security', 'Security'],
-  ['rollout', 'Rollout'], ['history', 'History'], ['config', 'Config'],
+  ['routes', 'Routing'], ['targets', 'Target groups'], ['security', 'Security'],
+  ['history', 'History'], ['config', 'Config'],
 ];
 
 async function renderLBDetail(id, tab, seq) {
   seq = renderSeq;
-  tab = tab || 'routes';
+  tab = { rollout: 'history', backends: 'targets' }[tab] || tab || 'routes';
   setNav('lbs');
   if (!hasScope()) return renderInto(seq, needScopeView());
 
   const lb = await data.getLB(id);
   setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name }]);
-  const b = await loadLBBundle(lb);
+  const [b, groups] = await Promise.all([loadLBBundle(lb), targetGroupsUI.list().catch(() => [])]);
   const c = podCounts(b.pods.pods);
-  const targets = targetsOf(b.routes);
+  const used = new Set(b.routes.flatMap(groupIdsOf));
+  const groupMap = byId(groups);
 
   const head = pageHead(
     `<span class="title-row">${esc(lb.name)} ${stateBadge(lb.state)}</span>`,
@@ -583,7 +596,7 @@ async function renderLBDetail(id, tab, seq) {
 
   const kpis = `<div class="grid grid-kpi">
     ${kpi('Routes', `${b.routes.length}`, `${plural(new Set(b.routes.flatMap(r => r.domains || [])).size, 'domain')}`)}
-    ${kpi('Backend servers', `${targets.length}`, '')}
+    ${kpi('Target groups', `${used.size}`, `${[...used].reduce((n, g) => n + ((groupMap.get(g) || {}).targets || []).length, 0)} backend servers`)}
     ${kpi('Pods up to date', `${c.current}<small>/${b.pods.total}</small>`, c.stale ? `<span class="status-dot bad"></span>${c.stale} not reporting` : b.pods.total ? '<span class="status-dot good"></span>Healthy' : 'No pods have checked in')}
     ${kpi('Current config', `#${b.pods.current_revision || '—'}`, b.revisions[0] ? `published ${ago(b.revisions[0].applied_at)}` : '')}
   </div>`;
@@ -592,13 +605,11 @@ async function renderLBDetail(id, tab, seq) {
     `<a class="tab ${k === tab ? 'active' : ''}" href="#/lbs/${enc(id)}/${k}">${label}${k === 'routes' ? `<span class="nav-count">${b.routes.length}</span>` : ''}</a>`).join('')}</nav>`;
 
   let body = '';
-  if (tab === 'routes') body = routesTab(lb, b.routes);
-  else if (tab === 'backends') body = backendsTab(lb, b.routes);
+  if (tab === 'targets') body = targetGroupsTab(lb, b.routes, groups);
   else if (tab === 'security') body = securityTab(lb, b.routes);
-  else if (tab === 'rollout') body = rolloutTab(b.pods);
-  else if (tab === 'history') body = historyTab(await data.revisions(id, 50));
+  else if (tab === 'history') body = historyTab(b.pods, await data.revisions(id, 50));
   else if (tab === 'config') body = '<div class="card"><div class="card-head"><span class="card-title">Compiled Caddy config</span><button class="btn btn-sm" onclick="copyConfig()">' + icon.copy + 'Copy</button></div><pre class="code" id="config-json">Loading…</pre></div>';
-  else body = routesTab(lb, b.routes);
+  else body = routesTab(lb, b.routes, groupMap);
 
   if (!renderInto(seq, head + lbProgress(lb) + createWarningsNotice(lb) + kpis + tabsHtml + body)) return;
   refreshWhile(isPending(lb.state) && tab !== 'config' && tab !== 'security', seq);
@@ -613,10 +624,39 @@ async function renderLBDetail(id, tab, seq) {
   }
 }
 
-function routesTab(lb, routes) {
+// actionText describes an action in one line; target groups link to their page.
+function actionText(a, groupMap) {
+  if (!a) return '—';
+  if (a.type === 'redirect') return `Redirect ${a.redirect?.status_code || ''} to <span class="mono">${esc(a.redirect?.url)}</span>${a.redirect?.keep_path ? ' + path' : ''}`;
+  if (a.type === 'fixed_response') return `Respond ${a.fixed_response?.status_code}${a.fixed_response?.body ? ` <span class="faint">"${esc(a.fixed_response.body.slice(0, 40))}${a.fixed_response.body.length > 40 ? '…' : ''}"</span>` : ''}`;
+  const g = groupMap.get(a.target_group_id);
+  return `Forward to <a href="#/target-groups/${enc(a.target_group_id)}" onclick="event.stopPropagation()">${esc(g ? g.name : a.target_group_id)}</a>`;
+}
+
+// warningsNotice shows a route's warnings: things that work but may not be what was meant.
+function warningsNotice(warnings) {
+  if (!(warnings || []).length) return '';
+  return `<div class="notice warn"><strong>Check the routing.</strong>${warnings.map(w => `<div class="notice-sub">${esc(w)}</div>`).join('')}</div>`;
+}
+
+function conditionsOf(rule) {
+  return Array.isArray(rule.conditions) ? rule.conditions : [];
+}
+
+// matchText describes a rule's conditions: values in one condition are OR, conditions are AND.
+function matchText(conds) {
+  const or = vals => (vals || []).map(v => `<span class="mono">${esc(v)}</span>`).join(' or ');
+  return conds.map(c => {
+    if (c.type === 'header') return `header <span class="mono">${esc(c.name)}</span> is ${or(c.values)}`;
+    if (c.type === 'query') return `query <span class="mono">${esc(c.name)}</span> is ${or(c.values)}`;
+    return `${esc(c.type)} ${or(c.values)}`; // also a type this console does not know yet
+  }).join(' <b>and</b> ') || '—';
+}
+
+function routesTab(lb, routes, groupMap) {
   if (!routes.length) {
     return `<div class="card">${empty(icon.route, 'No routes yet',
-      'A route says which domains and ports this load balancer answers on, and which backend servers get the traffic.',
+      'A route says which domains and ports this load balancer answers on, and where requests go: to target groups by rules on path, method, header or query, or a redirect or fixed answer.',
       `<a class="btn btn-primary" href="#/lbs/${enc(lb.id)}/routes/new">${icon.plus}Add route</a>`)}</div>`;
   }
   const rows = routes.map(r => `
@@ -624,27 +664,39 @@ function routesTab(lb, routes) {
       <td><div class="cell-main">${esc(r.name)}</div><div class="cell-sub">${esc(r.id)}</div></td>
       <td><div class="chips">${(r.domains || []).length ? r.domains.map(d => `<span class="chip">${esc(d)}</span>`).join('') : '<span class="chip">any host</span>'}</div></td>
       <td><div class="chips">${(r.listen_ports || []).map(p => `<span class="chip">${esc(p === ':443' ? 'HTTPS 443' : p === ':80' ? 'HTTP 80' : p)}</span>`).join('')}</div></td>
-      <td class="num">${(r.pool?.targets || []).length}</td>
+      <td class="num">${(r.rules || []).length}</td>
+      <td>${actionText(r.default_action, groupMap)}</td>
       <td>${wafBadge(r.waf?.engine_mode)}</td>
     </tr>`).join('');
   return `<div class="card card-flush"><div class="table-wrap"><table class="table">
-    <thead><tr><th>Route</th><th>Domains</th><th>Ports</th><th class="num">Backends</th><th>WAF</th></tr></thead>
+    <thead><tr><th>Route</th><th>Domains</th><th>Ports</th><th class="num">Rules</th><th>Default action</th><th>WAF</th></tr></thead>
     <tbody>${rows}</tbody></table></div></div>`;
 }
 
-function backendsTab(lb, routes) {
-  const targets = targetsOf(routes);
-  if (!targets.length) return `<div class="card">${empty(icon.lb, 'No backend servers yet', 'Backends are added as part of a route.', `<a class="btn btn-primary" href="#/lbs/${enc(lb.id)}/routes/new">${icon.plus}Add route</a>`)}</div>`;
-  const rows = targets.map(t => `
-    <tr class="clickable" onclick="location.hash='#/lbs/${enc(lb.id)}/routes/${enc(t.route.id)}'">
-      <td class="mono">${esc(t.dial)}</td>
-      <td class="num">${t.weight}</td>
-      <td>${esc(t.route.name)}</td>
-      <td>${esc(algoLabel[t.route.pool?.selection_policy] || t.route.pool?.selection_policy)}</td>
-      <td class="faint">Health checks coming soon</td>
+// targetGroupsTab lists the target groups this load balancer's routes forward to.
+function targetGroupsTab(lb, routes, groups) {
+  const uses = new Map(); // group ID -> ["route (where)"]
+  routes.forEach(r => {
+    (r.rules || []).forEach(x => { if (x.action?.type === 'forward') uses.set(x.action.target_group_id, [...(uses.get(x.action.target_group_id) || []), `${r.name} (rule ${x.priority})`]); });
+    if (r.default_action?.type === 'forward') uses.set(r.default_action.target_group_id, [...(uses.get(r.default_action.target_group_id) || []), `${r.name} (default)`]);
+  });
+  const used = groups.filter(g => uses.has(g.id));
+  if (!used.length) {
+    return `<div class="card">${empty(icon.lb, 'No target groups in use',
+      'Target groups hold your backend servers. Create one, then forward a route to it.',
+      `<a class="btn btn-primary" href="#/target-groups/new">${icon.plus}Create target group</a>`)}</div>`;
+  }
+  const rows = used.map(g => `
+    <tr class="clickable" onclick="location.hash='#/target-groups/${enc(g.id)}'">
+      <td><div class="cell-main">${esc(g.name)}</div>${lb.network_id && g.network_id !== lb.network_id ? '<div class="cell-sub warn-text">On another network than this load balancer</div>' : ''}</td>
+      <td>${esc(g.protocol)} · ${g.port}</td>
+      <td class="num">${(g.targets || []).length}</td>
+      <td>${esc(algoLabel[g.algorithm] || g.algorithm)}</td>
+      <td>${g.health_check?.path ? `<span class="badge good">GET ${esc(g.health_check.path)}</span>` : '<span class="badge">Off</span>'}</td>
+      <td>${uses.get(g.id).map(esc).join(', ')}</td>
     </tr>`).join('');
   return `<div class="card card-flush"><div class="table-wrap"><table class="table">
-    <thead><tr><th>Address</th><th class="num">Weight</th><th>Route</th><th>Algorithm</th><th>Health</th></tr></thead>
+    <thead><tr><th>Target group</th><th>Protocol</th><th class="num">Targets</th><th>Algorithm</th><th>Health check</th><th>Used by</th></tr></thead>
     <tbody>${rows}</tbody></table></div></div>`;
 }
 
@@ -679,28 +731,27 @@ function wafSection(lb, routes) {
       <tbody>${rows}</tbody></table></div></div>`;
 }
 
-function rolloutTab(rollout) {
+// historyTab: the rollout of the newest config (which config each pod runs) on top, then every
+// published config version.
+function historyTab(rollout, revs) {
   const c = podCounts(rollout.pods);
-  const rows = (rollout.pods || []).map(p => `<tr>
+  const pods = (rollout.pods || []).map(p => `<tr>
     <td class="mono">${esc(p.name)}</td><td>${podBadge(p.state)}</td>
     <td class="num">#${p.revision}</td><td class="faint">${ago(p.last_seen)}</td><td class="mono faint">${esc(p.remote_addr)}</td></tr>`).join('');
-  return `<div class="card" style="margin-bottom:16px">
-      <div class="card-head"><span class="card-title">Config #${rollout.current_revision || '—'} rollout</span><span class="card-sub">pods fetch the newest config every few seconds</span></div>
-      ${meter([{ label: 'Up to date', value: c.current, kind: 'good' }, { label: 'Updating', value: c.updating, kind: 'warn' }, { label: 'Not reporting', value: c.stale, kind: 'bad' }])}
-    </div>
-    ${rows ? `<div class="card card-flush"><div class="table-wrap"><table class="table">
-      <thead><tr><th>Pod</th><th>State</th><th class="num">Running config</th><th>Last seen</th><th>Address</th></tr></thead>
-      <tbody>${rows}</tbody></table></div></div>`
-    : `<div class="card">${empty(icon.lb, 'No pods have checked in', 'Pods appear here once the load balancer VM starts fetching its config.')}</div>`}`;
-}
-
-function historyTab(revs) {
-  if (!revs.length) return `<div class="card">${empty(icon.publish, 'No history yet', 'Every change publishes a new numbered config.')}</div>`;
+  const rolloutCard = `<div class="card ${pods ? 'card-flush' : ''}" style="margin-bottom:16px">
+      <div class="card-head"><span class="card-title">Rollout of config #${rollout.current_revision || '—'}</span><span class="card-sub">pods fetch the newest config every few seconds</span></div>
+      <div style="${pods ? 'padding:0 16px 12px' : ''}">${meter([{ label: 'Up to date', value: c.current, kind: 'good' }, { label: 'Updating', value: c.updating, kind: 'warn' }, { label: 'Not reporting', value: c.stale, kind: 'bad' }])}</div>
+      ${pods ? `<div class="table-wrap"><table class="table">
+        <thead><tr><th>Pod</th><th>State</th><th class="num">Running config</th><th>Last seen</th><th>Address</th></tr></thead>
+        <tbody>${pods}</tbody></table></div>` : '<p class="faint">No pods have checked in yet. They appear once the load balancer VM starts fetching its config.</p>'}
+    </div>`;
+  if (!revs.length) return rolloutCard + `<div class="card">${empty(icon.publish, 'No config versions yet', 'Every change publishes a new numbered config.')}</div>`;
   const rows = revs.map(r => `<tr>
     <td class="num mono">#${r.revision_number}</td><td>${esc(triggerLabel[r.trigger] || r.trigger)}</td>
     <td>${r.caddy_status === 'PUBLISHED' ? '<span class="badge good">Published</span>' : `<span class="badge">${esc(r.caddy_status)}</span>`}</td>
     <td class="faint">${dateTime(r.applied_at)}</td></tr>`).join('');
-  return `<div class="card card-flush"><div class="table-wrap"><table class="table">
+  return rolloutCard + `<div class="card card-flush"><div class="card-head"><span class="card-title">Config versions</span><span class="card-sub">newest first</span></div>
+    <div class="table-wrap"><table class="table">
     <thead><tr><th class="num">Config</th><th>Change</th><th>Status</th><th>Published</th></tr></thead>
     <tbody>${rows}</tbody></table></div></div>`;
 }
@@ -771,10 +822,11 @@ async function renderRouteDetail(id, rid, seq) {
   seq = renderSeq;
   setNav('lbs');
   if (!hasScope()) return renderInto(seq, needScopeView());
-  const [lb, r] = await Promise.all([data.getLB(id), data.route(id, rid)]);
+  const [lb, r, groups] = await Promise.all([data.getLB(id), data.route(id, rid), targetGroupsUI.list().catch(() => [])]);
   setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name, href: `#/lbs/${enc(id)}` }, { label: r.name }]);
+  const groupMap = byId(groups);
 
-  const targets = (r.pool?.targets || []).map(t => `<tr><td class="mono">${esc(t.dial)}</td><td class="num">${t.weight}</td></tr>`).join('');
+  const rules = (r.rules || []).map(x => `<tr><td class="num mono">${x.priority}</td><td>${matchText(conditionsOf(x))}</td><td>${actionText(x.action, groupMap)}</td></tr>`).join('');
   renderInto(seq, `
     ${pageHead(`<span class="title-row">${esc(r.name)} ${wafBadge(r.waf?.engine_mode)}</span>`, `Route on <a href="#/lbs/${enc(id)}">${esc(lb.name)}</a> · updated ${ago(r.updated_at)}`,
       `<a class="btn" href="#/lbs/${enc(id)}/routes/${enc(rid)}/edit">${icon.edit}Edit</a>
@@ -793,13 +845,16 @@ async function renderRouteDetail(id, rid, seq) {
         <dl class="dl">
           <dt>WAF mode</dt><dd>${wafBadge(r.waf?.engine_mode)}</dd>
           <dt>OWASP Core Rule Set</dt><dd>${r.waf?.enable_crs ? 'On' : 'Off'}</dd>
+          ${r.waf?.enable_crs && r.waf?.engine_mode !== 'Off' ? `<dt>PUT, PATCH, DELETE</dt><dd>${r.waf.allow_api_methods ? 'Allowed' : 'Blocked (403)'}</dd>` : ''}
           <dt>Custom rules</dt><dd>${(r.waf?.custom_directives || '').trim() ? `<pre class="code" style="max-height:160px">${esc(r.waf.custom_directives)}</pre>` : '<span class="faint">None</span>'}</dd>
         </dl>
       </div>
     </div>
+    ${warningsNotice(r.warnings)}
     <div class="card card-flush">
-      <div class="card-head"><span class="card-title">Backend servers</span><span class="card-sub">${esc(algoLabel[r.pool?.selection_policy] || r.pool?.selection_policy)}</span></div>
-      <div class="table-wrap"><table class="table"><thead><tr><th>Address</th><th class="num">Weight</th></tr></thead><tbody>${targets}</tbody></table></div>
+      <div class="card-head"><span class="card-title">Where requests go</span><span class="card-sub">rules by priority, first match wins</span></div>
+      <div class="table-wrap"><table class="table"><thead><tr><th class="num">Priority</th><th>When</th><th>Then</th></tr></thead>
+        <tbody>${rules}<tr><td class="num faint">Default</td><td class="faint">${rules ? 'Anything no rule matches' : 'Every request'}</td><td>${actionText(r.default_action, groupMap)}</td></tr></tbody></table></div>
     </div>`);
 }
 
@@ -813,21 +868,186 @@ async function removeRoute(id, rid, name) {
 }
 
 // ===== PAGE: CREATE / EDIT ROUTE =====
+// The routing editor: rules (priority, conditions, action) and the default action. An action
+// forwards to a target group, redirects, or answers with a fixed response.
+
+// A rule's conditions: rows joined by AND, each with one or more values joined by OR. Every
+// value has its own box, so a comma inside a value (Accept: text/html,application/json) is safe.
+const MAX_CONDITION_VALUES = 10;
+const METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'CONNECT', 'TRACE'];
+// conditionType describes a condition type; one this console does not know yet shows by its name.
+const conditionType = type => CONDITION_TYPES[type] || { label: type, placeholder: '' };
+const CONDITION_TYPES = {
+  path: { label: 'Path', placeholder: '/api/* or *.png' },
+  method: { label: 'HTTP method' },
+  header: { label: 'HTTP header', namePlaceholder: 'X-Env', placeholder: 'beta' },
+  query: { label: 'Query string', namePlaceholder: 'version', placeholder: '2' },
+};
+
+function conditionValue(type, value) {
+  const input = type === 'method'
+    ? `<select class="select" data-k="value">${METHODS.map(m => `<option ${m === value ? 'selected' : ''}>${m}</option>`).join('')}</select>`
+    : `<input class="input mono" data-k="value" value="${esc(value)}" placeholder="${esc(conditionType(type).placeholder)}" />`;
+  return `<div class="cond-value"><span class="cond-or">or</span>${input}
+    <button class="btn btn-ghost btn-sm" type="button" data-act="remove-value" title="Remove this value" aria-label="Remove this value">✕</button></div>`;
+}
+
+function conditionRow(c) {
+  const t = conditionType(c.type);
+  const values = (c.values && c.values.length) ? c.values : [c.type === 'method' ? 'GET' : ''];
+  const named = c.type === 'header' || c.type === 'query';
+  return `<div class="cond" data-type="${esc(c.type)}">
+    <div class="cond-head">
+      <span class="cond-title">${esc(t.label)}</span>
+      ${named ? `<input class="input mono cond-name" data-k="name" value="${esc(c.name || '')}" placeholder="${esc(t.namePlaceholder)}" aria-label="${esc(t.label)} name" />` : ''}<span class="faint">is</span>
+      <button class="btn btn-ghost btn-sm cond-remove" type="button" data-act="remove-cond">Remove</button>
+    </div>
+    <div class="cond-values">${values.map(v => conditionValue(c.type, v)).join('')}</div>
+    <button class="btn btn-ghost btn-sm cond-add-value" type="button" data-act="add-value">${icon.plus}Add OR value</button>
+    ${c.type === 'path' ? '<span class="field-hint">Exact (/login) or with * as the only wildcard (/api/*, *.png); /api/* also covers /api. No regex.</span>' : ''}
+  </div>`;
+}
+
+// refreshConditions keeps the value count, the 10-value limit and the add menu up to date.
+function refreshConditions(ruleEl) {
+  const used = ruleEl.querySelectorAll('.cond-value').length;
+  const full = used >= MAX_CONDITION_VALUES;
+  ruleEl.querySelector('[data-k=cond-count]').textContent = full
+    ? `You have reached the limit of ${MAX_CONDITION_VALUES} condition values for this rule.`
+    : `${used} of ${MAX_CONDITION_VALUES} condition values`;
+  ruleEl.querySelectorAll('[data-act=add-value]').forEach(b => { b.disabled = full; });
+  const add = ruleEl.querySelector('[data-k=add-cond]');
+  add.disabled = full;
+  const has = t => ruleEl.querySelector(`.cond[data-type=${t}]`);
+  add.querySelector('option[value=path]').disabled = Boolean(has('path'));
+  add.querySelector('option[value=method]').disabled = Boolean(has('method'));
+  ruleEl.querySelector('[data-k=no-cond]').hidden = Boolean(ruleEl.querySelector('.cond'));
+}
+
+// addConditionValue adds an empty OR value to a condition (after `after`, else at the end)
+// and focuses it; false when the rule already has the most values allowed.
+function addConditionValue(cond, after) {
+  const ruleEl = cond.closest('.rule-edit');
+  if (ruleEl.querySelectorAll('.cond-value').length >= MAX_CONDITION_VALUES) return false;
+  const html = conditionValue(cond.dataset.type, cond.dataset.type === 'method' ? 'GET' : '');
+  const list = cond.querySelector('.cond-values');
+  if (after) after.insertAdjacentHTML('afterend', html); else list.insertAdjacentHTML('beforeend', html);
+  (after ? after.nextElementSibling : list.lastElementChild).querySelector('[data-k=value]').focus();
+  return true;
+}
+
+function actionEditor(a, groups) {
+  a = a || { type: 'forward', target_group_id: '' };
+  const rd = a.redirect || { url: '', status_code: 302, keep_path: false };
+  const fr = a.fixed_response || { status_code: 404, content_type: 'text/plain; charset=utf-8', body: '' };
+  const type = a.type || 'forward';
+  return `<div class="action-edit" data-type="${esc(type)}">
+    <div class="field-row">
+      <label class="field"><span class="field-label">Then</span>
+        <select class="select" data-k="type">
+          ${[['forward', 'Forward to a target group'], ['redirect', 'Redirect'], ['fixed_response', 'Answer with a fixed response']].map(([v, l]) => `<option value="${v}" ${type === v ? 'selected' : ''}>${l}</option>`).join('')}
+        </select></label>
+      <label class="field" data-for="forward"><span class="field-label">Target group</span>
+        <select class="select" data-k="tg"><option value="">Choose a target group</option>${targetGroupsUI.options(groups, a.target_group_id)}</select>
+        <span class="field-hint warn-text" data-k="net-warn" hidden>This group is on another network than the load balancer: it only gets traffic if a router connects the two.</span></label>
+    </div>
+    <div class="field-row" data-for="redirect">
+      <label class="field"><span class="field-label">To URL</span><input class="input mono" data-k="url" value="${esc(rd.url)}" placeholder="https://www.example.com" /></label>
+      <label class="field action-narrow"><span class="field-label">Status</span>
+        <select class="select" data-k="rstatus">${[[301, '301 permanent'], [302, '302 temporary'], [303, '303 see other'], [307, '307 temporary'], [308, '308 permanent']].map(([v, l]) => `<option value="${v}" ${rd.status_code === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+    </div>
+    <label class="checkbox" data-for="redirect"><input type="checkbox" data-k="keep" ${rd.keep_path ? 'checked' : ''} /> Keep the request's path and query (example.com/a?b=1 goes to URL/a?b=1)</label>
+    <div class="field-row" data-for="fixed_response">
+      <label class="field action-narrow"><span class="field-label">Status</span><input class="input" type="number" min="200" max="599" data-k="fstatus" value="${esc(fr.status_code)}" /></label>
+      <label class="field"><span class="field-label">Content type</span><input class="input mono" data-k="ctype" value="${esc(fr.content_type)}" /></label>
+    </div>
+    <label class="field" data-for="fixed_response"><span class="field-label">Body <span class="faint">(optional, no { or })</span></span><textarea class="textarea" rows="3" data-k="body" placeholder="Down for maintenance">${esc(fr.body)}</textarea></label>
+  </div>`;
+}
+
+function readAction(el, what) {
+  const v = k => el.querySelector(`[data-k=${k}]`);
+  const type = v('type').value;
+  if (type === 'forward') {
+    if (!v('tg').value) throw new Error(`${what}: choose a target group.`);
+    return { type, target_group_id: v('tg').value };
+  }
+  if (type === 'redirect') {
+    if (!/^https?:\/\/[^/\s]+/.test(v('url').value.trim())) throw new Error(`${what}: the redirect URL starts with https:// or http://.`);
+    return { type, redirect: { url: v('url').value.trim(), status_code: parseInt(v('rstatus').value, 10), keep_path: v('keep').checked } };
+  }
+  return { type, fixed_response: { status_code: parseInt(v('fstatus').value, 10) || 200, content_type: v('ctype').value.trim(), body: v('body').value } };
+}
+
+function ruleEditor(rule, groups) {
+  const conds = conditionsOf(rule);
+  return `<div class="rule-edit">
+    <div class="rule-edit-head">
+      <label class="field action-narrow"><span class="field-label">Priority</span><input class="input" type="number" min="1" max="50000" data-k="priority" value="${esc(rule.priority)}" /></label>
+      <span class="field-hint">Lower numbers are tried first; the first rule that matches wins.</span>
+      <button class="btn btn-ghost btn-sm" type="button" data-act="remove-rule">${icon.trash}Remove rule</button>
+    </div>
+    <div class="cond-section">
+      <div class="cond-section-head"><span class="field-label">Conditions</span><span class="field-hint" data-k="cond-count"></span></div>
+      <span class="field-hint">Add only the conditions you need. A request must meet every condition (AND); within one condition, any of its values will do (OR).</span>
+      <div class="cond-list">${conds.map(conditionRow).join('')}</div>
+      <p class="field-hint warn-text" data-k="no-cond">Add at least one condition.</p>
+      <select class="select cond-add" data-k="add-cond" aria-label="Add condition">
+        <option value="">+ Add condition</option>
+        ${Object.entries(CONDITION_TYPES).map(([v, t]) => `<option value="${v}">${t.label}</option>`).join('')}
+      </select>
+    </div>
+    ${actionEditor(rule.action, groups)}
+  </div>`;
+}
+
+function readRule(el) {
+  const priority = parseInt(el.querySelector('[data-k=priority]').value, 10);
+  const what = `Rule ${Number.isFinite(priority) ? priority : '(no priority)'}`;
+  if (!Number.isFinite(priority)) throw new Error(`${what}: give it a priority (1 to 50000).`);
+  // invalid marks the box at fault (cleared when typed in) and stops the save.
+  const invalid = (input, msg) => { input.setAttribute('aria-invalid', 'true'); input.focus({ preventScroll: true }); throw new Error(`${what}: ${msg}`); };
+  const headers = new Map();
+  const conditions = [...el.querySelectorAll('.cond')].map(c => {
+    const type = c.dataset.type, label = conditionType(type).label;
+    const out = { type };
+    if (type === 'header' || type === 'query') {
+      const nameEl = c.querySelector('[data-k=name]');
+      out.name = nameEl.value.trim();
+      if (!out.name) invalid(nameEl, `${label} needs a name.`);
+      if (type === 'header') {
+        if (headers.has(out.name.toLowerCase())) invalid(nameEl, `Duplicate header '${out.name}' (case-insensitive): put all its values in one condition.`);
+        headers.set(out.name.toLowerCase(), true);
+      }
+    }
+    out.values = [...c.querySelectorAll('[data-k=value]')].map(i => {
+      if (!i.value.trim()) invalid(i, `${label} has an empty box: fill it or remove it.`);
+      return i.value.trim();
+    });
+    return out;
+  });
+  if (!conditions.length) throw new Error(`${what}: add at least one condition (path, method, header or query).`);
+  const total = conditions.reduce((n, c) => n + c.values.length, 0);
+  if (total > MAX_CONDITION_VALUES) throw new Error(`${what}: at most ${MAX_CONDITION_VALUES} condition values in total.`);
+  return { priority, conditions, action: readAction(el.querySelector('.action-edit'), what) };
+}
+
 async function renderRouteForm(id, rid, seq) {
   seq = renderSeq;
   setNav('lbs');
   if (!hasScope()) return renderInto(seq, needScopeView());
   const [lb, existing] = await Promise.all([data.getLB(id), rid ? data.route(id, rid) : Promise.resolve(null)]);
+  let groups = await targetGroupsUI.list().catch(() => []);
   const editing = Boolean(existing);
   setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name, href: `#/lbs/${enc(id)}` },
     ...(editing ? [{ label: existing.name, href: `#/lbs/${enc(id)}/routes/${enc(rid)}` }, { label: 'Edit' }] : [{ label: 'Add route' }])]);
 
-  const r = existing || { name: '', domains: [], listen_ports: [':80', ':443'], pool: { selection_policy: 'round_robin', targets: [{ dial: '', weight: 100 }] }, waf: { engine_mode: 'On', enable_crs: true, custom_directives: '' } };
+  const r = existing || { name: '', domains: [], listen_ports: [':80', ':443'], default_action: { type: 'forward', target_group_id: groups.length === 1 ? groups[0].id : '' }, rules: [], waf: { engine_mode: 'On', enable_crs: true, custom_directives: '' } };
   const ports = r.listen_ports || [];
-  const algoOptions = Object.entries(algoLabel).map(([v, l]) => `<option value="${v}" ${r.pool?.selection_policy === v ? 'selected' : ''}>${l}</option>`).join('');
+  const oldPorts = ports.filter(p => p !== ':80' && p !== ':443'); // saved before only 80/443 were served; kept as they are
   const back = editing ? `#/lbs/${enc(id)}/routes/${enc(rid)}` : `#/lbs/${enc(id)}`;
 
-  renderInto(seq, `
+  if (!renderInto(seq, `
     ${pageHead(editing ? `Edit ${esc(existing.name)}` : 'Add route', `On load balancer <a href="#/lbs/${enc(id)}">${esc(lb.name)}</a>. Saving checks the full config with the same Caddy + WAF code the load balancer runs, and publishes it only if it loads.`)}
     <div class="card">
       <form class="form" id="route-form" novalidate>
@@ -849,18 +1069,23 @@ async function renderRouteForm(id, rid, seq) {
               <label class="choice"><input type="checkbox" name="port80" ${ports.includes(':80') ? 'checked' : ''} /><span>HTTP · 80</span></label>
               <label class="choice"><input type="checkbox" name="port443" ${ports.includes(':443') ? 'checked' : ''} /><span>HTTPS · 443</span></label>
             </div>
-            <span class="field-hint">HTTPS gets an automatic certificate once the domain's DNS points at the load balancer. HTTP requests for an HTTPS-only domain are redirected.</span>
+            <span class="field-hint">HTTPS gets an automatic certificate once the domain's DNS points at the load balancer. HTTP requests for an HTTPS-only domain are redirected.${oldPorts.length ? ` This route also keeps ${oldPorts.map(esc).join(', ')}, saved before only 80 and 443 were served.` : ''}</span>
           </div>
         </div>
 
         <div class="form-section">
-          <div class="form-section-title">Backend servers</div>
-          <p class="form-section-sub">Where the traffic goes: IP and port of each server.</p>
-          <div id="targets" class="stack" style="gap:8px"></div>
-          <div><button class="btn btn-sm" type="button" onclick="addTargetRow()">${icon.plus}Add server</button></div>
-          <label class="field"><span class="field-label">Load-balancing algorithm</span>
-            <select class="select" name="policy">${algoOptions}</select>
-            <span class="field-hint">Weights only matter for weighted round robin.</span></label>
+          <div class="form-section-title">Where requests go</div>
+          <p class="form-section-sub">Rules send matching requests somewhere; everything else gets the default action.
+            Backends live in <a href="#/target-groups" target="_blank">target groups</a>:
+            <a href="#/target-groups/new" target="_blank">create one</a> in a new tab, then <button class="btn btn-ghost btn-sm" type="button" data-act="reload-groups">reload the list</button>.</p>
+          ${warningsNotice(existing?.warnings)}
+          <div id="rules" class="stack" style="gap:12px"></div>
+          <div><button class="btn btn-sm" type="button" data-act="add-rule">${icon.plus}Add rule</button></div>
+          <div class="rule-edit rule-default">
+            <div class="form-section-title" style="font-size:13px">Default action</div>
+            <span class="field-hint" style="margin-top:-8px">For requests no rule matches.</span>
+            <div id="default-action">${actionEditor(r.default_action, groups)}</div>
+          </div>
         </div>
 
         <div class="form-section">
@@ -870,6 +1095,8 @@ async function renderRouteForm(id, rid, seq) {
               `<label class="choice"><input type="radio" name="waf" value="${v}" ${r.waf?.engine_mode === v ? 'checked' : ''} /><span>${l}</span></label>`).join('')}
           </div>
           <label class="checkbox"><input type="checkbox" name="crs" ${r.waf?.enable_crs ? 'checked' : ''} /> Use the OWASP Core Rule Set (recommended)</label>
+          <label class="checkbox"><input type="checkbox" name="apiMethods" ${r.waf?.allow_api_methods ? 'checked' : ''} /> Allow PUT, PATCH and DELETE</label>
+          <span class="field-hint">The Core Rule Set allows only GET, HEAD, POST and OPTIONS and answers other methods with 403. Tick this for a REST API that uses PUT, PATCH or DELETE.</span>
           <label class="field"><span class="field-label">Custom rules <span class="faint">(optional, SecLang)</span></span>
             <textarea class="textarea" name="directives" placeholder='SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"'>${esc(r.waf?.custom_directives || '')}</textarea></label>
         </div>
@@ -879,59 +1106,115 @@ async function renderRouteForm(id, rid, seq) {
           <a class="btn btn-ghost" href="${back}">Cancel</a>
         </div>
       </form>
-    </div>`);
+    </div>`)) return;
 
-  (r.pool?.targets?.length ? r.pool.targets : [{ dial: '', weight: 100 }]).forEach(t => addTargetRow(t));
+  const form = document.getElementById('route-form');
+  const rulesEl = document.getElementById('rules');
+  (r.rules || []).forEach(x => rulesEl.insertAdjacentHTML('beforeend', ruleEditor(x, groups)));
+  rulesEl.querySelectorAll('.rule-edit').forEach(refreshConditions);
 
-  document.getElementById('route-form').addEventListener('submit', async (e) => {
+  // A target group on another network than the load balancer may be unreachable: say so.
+  const checkNetwork = sel => {
+    const g = groups.find(x => x.id === sel.value);
+    sel.closest('.field').querySelector('[data-k=net-warn]').hidden = !(g && lb.network_id && g.network_id !== lb.network_id);
+  };
+  form.querySelectorAll('[data-k=tg]').forEach(checkNetwork);
+  form.addEventListener('change', e => {
+    if (e.target.matches('[data-k=add-cond]') && e.target.value) {
+      const ruleEl = e.target.closest('.rule-edit');
+      ruleEl.querySelector('.cond-list').insertAdjacentHTML('beforeend', conditionRow({ type: e.target.value }));
+      e.target.value = '';
+      refreshConditions(ruleEl);
+      const row = ruleEl.querySelector('.cond-list').lastElementChild;
+      (row.querySelector('[data-k=name]') || row.querySelector('[data-k=value]')).focus();
+    }
+    if (e.target.matches('[data-k=type]')) e.target.closest('.action-edit').dataset.type = e.target.value;
+    if (e.target.matches('[data-k=tg]')) checkNetwork(e.target);
+  });
+  form.addEventListener('click', async e => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'add-rule') {
+      const used = [...rulesEl.querySelectorAll('[data-k=priority]')].map(i => parseInt(i.value, 10) || 0);
+      const next = (used.length ? Math.max(...used) : 0) + 10;
+      rulesEl.insertAdjacentHTML('beforeend', ruleEditor({ priority: next, conditions: [], action: { type: 'forward', target_group_id: '' } }, groups));
+      refreshConditions(rulesEl.lastElementChild);
+      rulesEl.lastElementChild.querySelector('[data-k=add-cond]').focus();
+    }
+    if (act === 'remove-rule') e.target.closest('.rule-edit').remove();
+    if (act === 'add-value' || act === 'remove-value' || act === 'remove-cond') {
+      const ruleEl = e.target.closest('.rule-edit'), cond = e.target.closest('.cond');
+      if (act === 'add-value') addConditionValue(cond);
+      if (act === 'remove-cond') cond.remove();
+      if (act === 'remove-value') {
+        // Removing the last value removes the condition.
+        if (cond.querySelectorAll('.cond-value').length > 1) e.target.closest('.cond-value').remove(); else cond.remove();
+      }
+      refreshConditions(ruleEl);
+    }
+    if (act === 'reload-groups') {
+      try {
+        groups = await targetGroupsUI.list();
+        form.querySelectorAll('[data-k=tg]').forEach(sel => {
+          const keep = sel.value;
+          sel.innerHTML = `<option value="">Choose a target group</option>${targetGroupsUI.options(groups, keep)}`;
+          checkNetwork(sel);
+        });
+        toast('good', `${plural(groups.length, 'target group')} loaded`);
+      } catch (err) { toast('bad', 'Could not load target groups: ' + err.message); }
+    }
+  });
+
+  // Enter in a filled value box adds another OR value instead of submitting the form; in an
+  // empty one it does nothing. It never splits text.
+  form.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || !e.target.matches('.cond [data-k=value], .cond [data-k=name]')) return;
     e.preventDefault();
-    const f = e.target;
+    const cond = e.target.closest('.cond');
+    if (e.target.matches('[data-k=name]')) return cond.querySelector('[data-k=value]').focus();
+    if (!e.target.value.trim()) return; // fill this box before adding another
+    if (addConditionValue(cond, e.target.closest('.cond-value'))) refreshConditions(cond.closest('.rule-edit'));
+  });
+
+  form.addEventListener('input', e => e.target.removeAttribute?.('aria-invalid'));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
     const errEl = document.getElementById('form-error');
     const fail = (msg) => { errEl.textContent = msg; errEl.hidden = false; errEl.scrollIntoView({ block: 'center', behavior: 'smooth' }); };
     errEl.hidden = true;
 
-    const domains = f.domains.value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
-    const listenPorts = [f.port80.checked && ':80', f.port443.checked && ':443'].filter(Boolean);
-    const targets = [...document.querySelectorAll('#targets .target-row')].map(row => ({
-      dial: row.querySelector('[name=dial]').value.trim(),
-      weight: parseInt(row.querySelector('[name=weight]').value, 10) || 100,
-    })).filter(t => t.dial);
-
-    if (!f.name.value.trim()) return fail('Give the route a name.');
+    const domains = form.domains.value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+    const listenPorts = [form.port80.checked && ':80', form.port443.checked && ':443', ...oldPorts].filter(Boolean);
+    if (!form.name.value.trim()) return fail('Give the route a name.');
     if (!listenPorts.length) return fail('Pick at least one port.');
-    if (!targets.length) return fail('Add at least one backend server, like 10.0.0.15:8080.');
 
-    const body = {
-      name: f.name.value.trim(),
-      domains,
-      listen_ports: listenPorts,
-      selection_policy: f.policy.value,
-      targets,
-      waf: { engine_mode: f.waf.value, enable_crs: f.crs.checked, custom_directives: f.directives.value },
-    };
-    const btn = f.querySelector('button[type=submit]');
+    form.querySelectorAll('[aria-invalid]').forEach(i => i.removeAttribute('aria-invalid'));
+    let body;
+    try {
+      const rules = [...rulesEl.querySelectorAll(':scope > .rule-edit')].map(readRule);
+      const dup = rules.find((x, i) => rules.findIndex(y => y.priority === x.priority) !== i);
+      if (dup) throw new Error(`Two rules have priority ${dup.priority}: each needs its own.`);
+      body = {
+        name: form.name.value.trim(),
+        domains,
+        listen_ports: listenPorts,
+        rules,
+        default_action: readAction(document.querySelector('#default-action .action-edit'), 'Default action'),
+        waf: { engine_mode: form.waf.value, enable_crs: form.crs.checked, allow_api_methods: form.apiMethods.checked, custom_directives: form.directives.value },
+      };
+    } catch (err) { return fail(err.message); }
+
+    const btn = form.querySelector('button[type=submit]');
     btn.disabled = true;
     try {
       const saved = await data.saveRoute(id, rid, body);
       toast('good', `Route "${saved.name}" published. Pods pick it up within a few seconds.`);
+      (saved.warnings || []).forEach(w => toast('warn', w));
       location.hash = `#/lbs/${enc(id)}/routes/${enc(saved.id)}`;
     } catch (err) {
       btn.disabled = false;
       fail(err.code === 'CONFIG_REJECTED' ? 'The load balancer would not accept this config, so nothing changed: ' + err.message : err.message);
     }
   });
-}
-
-function addTargetRow(t = { dial: '', weight: 100 }) {
-  const wrap = document.getElementById('targets');
-  if (!wrap) return;
-  const row = document.createElement('div');
-  row.className = 'target-row';
-  row.innerHTML = `
-    <input class="input mono" name="dial" value="${esc(t.dial)}" placeholder="10.0.0.15:8080" aria-label="Server address" autocomplete="off" />
-    <input class="input" name="weight" type="number" min="1" max="1000" value="${esc(t.weight || 100)}" aria-label="Weight" />
-    <button class="btn btn-ghost btn-sm" type="button" aria-label="Remove server" onclick="this.parentElement.remove()">${icon.trash}</button>`;
-  wrap.appendChild(row);
 }
 
 // ===== PAGE: SYSTEM HEALTH =====

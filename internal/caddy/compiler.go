@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lb/control-plane/src/modules/routes"
+	"github.com/lb/control-plane/src/modules/targetgroups"
 )
 
 const (
@@ -73,7 +74,7 @@ func (c *Compiler) Compile(lbID string, active []routes.CaddyRoute, revision int
 		if waf := compileWAF(r.WAF); waf != nil {
 			handlers = append(handlers, *waf)
 		}
-		handlers = append(handlers, compileReverseProxy(r.Pool))
+		handlers = append(handlers, compileRouting(r))
 
 		for _, port := range r.ListenPorts {
 			// Without a hostname there is no certificate to serve, so catch-all routes stay off HTTPS.
@@ -94,6 +95,12 @@ func (c *Compiler) Compile(lbID string, active []routes.CaddyRoute, revision int
 				})
 			}
 		}
+	}
+
+	// Unknown hosts on :80 get the 404, not Caddy's redirect to HTTPS (and then a TLS error),
+	// even when no route uses :80 (roadmap H7).
+	if byPort[routes.HTTPSPort] != nil && byPort[httpPort] == nil {
+		byPort[httpPort] = &portRoutes{}
 	}
 
 	servers := make(map[string]Server, len(byPort))
@@ -189,6 +196,10 @@ func compileWAF(w routes.WAFPolicy) *WAFHandler {
 	sb.WriteString("Include @coraza.conf-recommended\n")
 	if w.EnableCRS {
 		sb.WriteString("Include @crs-setup.conf.example\n")
+		if w.AllowAPIMethods {
+			// CRS's own setting (900200), before its rules: method check 911100 then also lets these through.
+			sb.WriteString(`SecAction "id:900200,phase:1,pass,t:none,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'"` + "\n")
+		}
 		sb.WriteString("Include @owasp_crs/*.conf\n")
 	}
 	sb.WriteString(fmt.Sprintf("SecRuleEngine %s\n", w.EngineMode))
@@ -204,22 +215,104 @@ func compileWAF(w routes.WAFPolicy) *WAFHandler {
 	}
 }
 
-func compileReverseProxy(pool routes.UpstreamPool) ReverseProxyHandler {
-	policy := pool.SelectionPolicy
+// compileRouting returns the handler that answers a route's requests: its default action, or
+// with rules a subroute that tries them by priority and ends with the default action.
+func compileRouting(r routes.CaddyRoute) interface{} {
+	if len(r.Rules) == 0 {
+		return compileAction(r.DefaultAction)
+	}
+	sub := SubrouteHandler{Handler: "subroute"}
+	for _, rule := range r.Rules {
+		rm := rule.CompiledMatch()
+		m := MatchRule{
+			Path:   expandPaths(rm.Paths),
+			Method: rm.Methods,
+			Header: rm.Headers,
+			Query:  rm.Query,
+		}
+		sub.Routes = append(sub.Routes, Route{Match: []MatchRule{m}, Handle: []interface{}{compileAction(rule.Action)}, Terminal: true})
+	}
+	sub.Routes = append(sub.Routes, Route{Handle: []interface{}{compileAction(r.DefaultAction)}})
+	return sub
+}
+
+// expandPaths makes a "/prefix/*" pattern also match "/prefix" itself. Caddy's "/api/*" takes
+// "/api/" and "/api/x" but not "/api", which surprises users who expect the prefix to be covered.
+func expandPaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range paths {
+		add(p)
+		if base, ok := routes.PrefixBase(p); ok {
+			add(base)
+		}
+	}
+	return out
+}
+
+// compileAction turns an action into the handler that carries it out.
+func compileAction(a routes.Action) interface{} {
+	switch a.Type {
+	case routes.ActionRedirect:
+		target := a.Redirect.URL
+		if a.Redirect.KeepPath {
+			target = strings.TrimSuffix(target, "/") + "{http.request.uri}"
+		}
+		return StaticResponseHandler{Handler: "static_response", StatusCode: a.Redirect.StatusCode,
+			Headers: map[string][]string{"Location": {target}}}
+	case routes.ActionFixedResponse:
+		return StaticResponseHandler{Handler: "static_response", StatusCode: a.FixedResponse.StatusCode, Body: a.FixedResponse.Body,
+			Headers: map[string][]string{"Content-Type": {a.FixedResponse.ContentType}}}
+	}
+	return compileReverseProxy(a.TargetGroup)
+}
+
+// noTargetsBody is what a client gets from a target group without targets.
+const noTargetsBody = "No targets in this target group\n"
+
+func compileReverseProxy(g *targetgroups.TargetGroup) interface{} {
+	if g == nil || len(g.Targets) == 0 {
+		return StaticResponseHandler{Handler: "static_response", StatusCode: 503, Body: noTargetsBody}
+	}
+	policy := g.Algorithm
 	if policy == "" {
 		policy = "round_robin"
 	}
 
-	upstreams := make([]Upstream, 0, len(pool.Targets))
+	upstreams := make([]Upstream, 0, len(g.Targets))
 	var weights []int
-	for _, t := range pool.Targets {
-		upstreams = append(upstreams, Upstream{Dial: t.Dial})
-		if policy == "weighted_round_robin" {
+	for _, t := range g.Targets {
+		upstreams = append(upstreams, Upstream{Dial: g.Dial(t)})
+		if policy == targetgroups.AlgorithmWeighted {
 			weights = append(weights, t.Weight)
 		}
 	}
 
-	return ReverseProxyHandler{
+	hc := g.HealthCheck
+	checks := &HealthChecks{
+		// Passive: a target that fails this many requests within 30s is left out for 30s.
+		Passive: &PassiveHealthCheck{FailDuration: "30s", MaxFails: max(hc.UnhealthyThreshold, 1)},
+	}
+	if hc.Path != "" {
+		checks.Active = &ActiveHealthCheck{
+			URI:      hc.Path,
+			Interval: fmt.Sprintf("%ds", hc.IntervalSeconds),
+			Timeout:  fmt.Sprintf("%ds", hc.TimeoutSeconds),
+			Passes:   hc.HealthyThreshold,
+			Fails:    hc.UnhealthyThreshold,
+		}
+	}
+
+	rp := ReverseProxyHandler{
 		Handler: "reverse_proxy",
 		LoadBalancing: LoadBalancing{
 			SelectionPolicy: SelectionPolicy{
@@ -227,8 +320,17 @@ func compileReverseProxy(pool routes.UpstreamPool) ReverseProxyHandler {
 				Weights: weights,
 			},
 		},
+		HealthChecks: checks,
+		Headers: &ProxyHeaders{Request: &HeaderOps{Set: map[string][]string{
+			"X-Real-Ip": {"{http.request.remote.host}"},
+		}}},
 		Upstreams: upstreams,
 	}
+	if g.Protocol == targetgroups.ProtocolHTTPS {
+		// Encrypt to the targets without checking their certificates (self-signed ones work), like AWS ALB.
+		rp.Transport = &HTTPTransport{Protocol: "http", TLS: &TransportTLS{InsecureSkipVerify: true}}
+	}
+	return rp
 }
 
 // CompileJSON produces the JSON config of load balancer lbID for one revision.

@@ -1758,6 +1758,411 @@ const docTemplate = `{
                 }
             }
         },
+        "/api/v1/servers": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "For picking targets: each VM with its IP on network_id. Load balancer VMs are left out.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "target-groups"
+                ],
+                "summary": "List the project's VMs on a network",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Network ID",
+                        "name": "network_id",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/targetgroups.ServerListResponse"
+                        }
+                    },
+                    "422": {
+                        "description": "Missing or unusable network (VALIDATION_ERROR)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "502": {
+                        "description": "OpenStack call failed (CLOUD_ERROR)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/target-groups": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Each with its targets and the routes (of any load balancer in the project) that forward to it.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "target-groups"
+                ],
+                "summary": "List the project's target groups",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/targetgroups.ListResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Missing project_id or region_id",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Protocol, port, network, algorithm and health check are set once for all targets.\nA target is a VM of the project (server_id, resolved to its IP on the network) or a raw ip.\nLoopback, link-local (metadata), multicast and the LB VM's K3s networks are refused.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "target-groups"
+                ],
+                "summary": "Create a target group",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "description": "Target group",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/targetgroups.Request"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Target group created",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/targetgroups.TargetGroup"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Missing project_id or region_id, or malformed JSON",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "Name already used in the project (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "Invalid input (VALIDATION_ERROR)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "502": {
+                        "description": "OpenStack call failed (CLOUD_ERROR)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/target-groups/{tg_id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "target-groups"
+                ],
+                "summary": "Get a target group",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Target group ID",
+                        "name": "tg_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Target group fetched",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/targetgroups.TargetGroup"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "404": {
+                        "description": "Not found in the project (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Publishes a new config to every load balancer that uses the group, in one\ntransaction: if any config is rejected, nothing changes. network_id cannot change.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "target-groups"
+                ],
+                "summary": "Replace a target group's settings and targets",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Target group ID",
+                        "name": "tg_id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Target group",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/targetgroups.Request"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Target group updated",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/targetgroups.TargetGroup"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "404": {
+                        "description": "Not found in the project (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "Name already used in the project (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "422": {
+                        "description": "Invalid input (VALIDATION_ERROR) or a config would not load (CONFIG_REJECTED)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Refused (409, with used_by in details) while a route forwards to it.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "target-groups"
+                ],
+                "summary": "Delete a target group",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Target group ID",
+                        "name": "tg_id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Target group deleted",
+                        "schema": {
+                            "$ref": "#/definitions/response.SuccessBody"
+                        }
+                    },
+                    "404": {
+                        "description": "Not found in the project (NOT_FOUND)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    },
+                    "409": {
+                        "description": "A route still uses it (CONFLICT)",
+                        "schema": {
+                            "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
         "/healthz": {
             "get": {
                 "produces": [
@@ -1961,6 +2366,25 @@ const docTemplate = `{
                 },
                 "remote_ip_prefix": {
                     "description": "\"\" with no RemoteGroupID: anywhere",
+                    "type": "string"
+                }
+            }
+        },
+        "cloud.Server": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "ip": {
+                    "description": "its fixed IP on the network asked for",
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "status": {
+                    "description": "e.g. ACTIVE, SHUTOFF",
                     "type": "string"
                 }
             }
@@ -2280,11 +2704,43 @@ const docTemplate = `{
                 }
             }
         },
+        "routes.Action": {
+            "type": "object",
+            "properties": {
+                "fixed_response": {
+                    "$ref": "#/definitions/routes.FixedResponseConfig"
+                },
+                "redirect": {
+                    "$ref": "#/definitions/routes.RedirectConfig"
+                },
+                "target_group_id": {
+                    "description": "forward: the target group (of the load balancer's project) to proxy to.",
+                    "type": "string"
+                },
+                "type": {
+                    "type": "string",
+                    "enum": [
+                        "forward",
+                        "redirect",
+                        "fixed_response"
+                    ],
+                    "example": "forward"
+                }
+            }
+        },
         "routes.CaddyRoute": {
             "type": "object",
             "properties": {
                 "created_at": {
                     "type": "string"
+                },
+                "default_action": {
+                    "description": "What a request no rule matches gets.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/routes.Action"
+                        }
+                    ]
                 },
                 "domains": {
                     "description": "e.g. [\"api.corp.internal\"]",
@@ -2312,14 +2768,53 @@ const docTemplate = `{
                 "name": {
                     "type": "string"
                 },
-                "pool": {
-                    "$ref": "#/definitions/routes.UpstreamPool"
+                "rules": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/routes.Rule"
+                    }
                 },
                 "updated_at": {
                     "type": "string"
                 },
                 "waf": {
                     "$ref": "#/definitions/routes.WAFPolicy"
+                },
+                "warnings": {
+                    "description": "Things that work but may not be what was meant (e.g. a domain another route's wildcard\ntakes first, or a rule an earlier rule takes). Not stored; set on create, update and get.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "routes.Condition": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "description": "Header or query parameter name; only for header and query.",
+                    "type": "string",
+                    "example": "X-Env"
+                },
+                "type": {
+                    "type": "string",
+                    "enum": [
+                        "path",
+                        "method",
+                        "header",
+                        "query"
+                    ],
+                    "example": "path"
+                },
+                "values": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "/api/*"
+                    ]
                 }
             }
         },
@@ -2364,10 +2859,18 @@ const docTemplate = `{
         "routes.CreateRouteRequest": {
             "type": "object",
             "required": [
-                "name",
-                "targets"
+                "default_action",
+                "name"
             ],
             "properties": {
+                "default_action": {
+                    "description": "What requests no rule matches get. Required.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/routes.Action"
+                        }
+                    ]
+                },
                 "domains": {
                     "description": "Bare hostnames (lowercased on save). Empty, omitted or [\"*\"] makes a catch-all that\nanswers on the VM's IP; a catch-all drops :443 because there is no hostname to get a\ncertificate for.",
                     "type": "array",
@@ -2379,7 +2882,7 @@ const docTemplate = `{
                     ]
                 },
                 "listen_ports": {
-                    "description": "Defaults to [\":80\", \":443\"]. :443 terminates TLS with automatic certificates; :80 and\ncustom ports are plain HTTP. Requests on :80 for a host that only listens on :443 are redirected.",
+                    "description": "Defaults to [\":80\", \":443\"], the only ports the VM serves for now. :443 terminates TLS\nwith automatic certificates; requests on :80 for a host that only listens on :443 are redirected.",
                     "type": "array",
                     "items": {
                         "type": "string"
@@ -2394,27 +2897,35 @@ const docTemplate = `{
                     "maxLength": 128,
                     "example": "customer-portal-api"
                 },
-                "selection_policy": {
-                    "type": "string",
-                    "default": "round_robin",
-                    "enum": [
-                        "round_robin",
-                        "weighted_round_robin",
-                        "least_conn",
-                        "ip_hash",
-                        "uri_hash",
-                        "random",
-                        "first"
-                    ]
-                },
-                "targets": {
+                "rules": {
+                    "description": "Optional rules, by priority (lowest first, unique within the route).",
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/routes.UpstreamTarget"
+                        "$ref": "#/definitions/routes.Rule"
                     }
                 },
                 "waf": {
                     "$ref": "#/definitions/routes.WAFConfigRequest"
+                }
+            }
+        },
+        "routes.FixedResponseConfig": {
+            "type": "object",
+            "properties": {
+                "body": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "example": "Down for maintenance"
+                },
+                "content_type": {
+                    "type": "string",
+                    "example": "text/plain"
+                },
+                "status_code": {
+                    "type": "integer",
+                    "maximum": 599,
+                    "minimum": 200,
+                    "example": 503
                 }
             }
         },
@@ -2429,6 +2940,9 @@ const docTemplate = `{
         "routes.PatchRouteRequest": {
             "type": "object",
             "properties": {
+                "default_action": {
+                    "$ref": "#/definitions/routes.Action"
+                },
                 "domains": {
                     "type": "array",
                     "items": {
@@ -2444,22 +2958,10 @@ const docTemplate = `{
                 "name": {
                     "type": "string"
                 },
-                "selection_policy": {
-                    "type": "string",
-                    "enum": [
-                        "round_robin",
-                        "weighted_round_robin",
-                        "least_conn",
-                        "ip_hash",
-                        "uri_hash",
-                        "random",
-                        "first"
-                    ]
-                },
-                "targets": {
+                "rules": {
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/routes.UpstreamTarget"
+                        "$ref": "#/definitions/routes.Rule"
                     }
                 },
                 "waf": {
@@ -2480,6 +2982,32 @@ const docTemplate = `{
                 "success": {
                     "type": "boolean",
                     "example": true
+                }
+            }
+        },
+        "routes.RedirectConfig": {
+            "type": "object",
+            "properties": {
+                "keep_path": {
+                    "description": "Append the request's path and query to url (https://www.example.com + /a?b=1).",
+                    "type": "boolean"
+                },
+                "status_code": {
+                    "description": "301, 302, 303, 307 or 308. Default 302.",
+                    "type": "integer",
+                    "default": 302,
+                    "enum": [
+                        301,
+                        302,
+                        303,
+                        307,
+                        308
+                    ]
+                },
+                "url": {
+                    "description": "Where to send the client, e.g. https://www.example.com",
+                    "type": "string",
+                    "example": "https://www.example.com"
                 }
             }
         },
@@ -2527,73 +3055,37 @@ const docTemplate = `{
                 }
             }
         },
-        "routes.UpstreamPool": {
+        "routes.Rule": {
             "type": "object",
             "properties": {
-                "health_check_interval": {
-                    "type": "string"
+                "action": {
+                    "$ref": "#/definitions/routes.Action"
                 },
-                "health_check_path": {
-                    "type": "string"
-                },
-                "id": {
-                    "type": "string"
-                },
-                "name": {
-                    "type": "string"
-                },
-                "route_id": {
-                    "type": "string"
-                },
-                "selection_policy": {
-                    "type": "string",
-                    "enum": [
-                        "round_robin",
-                        "weighted_round_robin",
-                        "least_conn",
-                        "ip_hash",
-                        "uri_hash",
-                        "random",
-                        "first"
-                    ]
-                },
-                "targets": {
+                "conditions": {
+                    "description": "1 or more conditions, all of which must hold; at most 10 values across all of them.",
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/routes.UpstreamTarget"
+                        "$ref": "#/definitions/routes.Condition"
                     }
-                }
-            }
-        },
-        "routes.UpstreamTarget": {
-            "type": "object",
-            "required": [
-                "dial"
-            ],
-            "properties": {
-                "dial": {
-                    "description": "Backend host:port",
-                    "type": "string",
-                    "example": "10.0.0.15:8080"
                 },
                 "id": {
                     "type": "string"
                 },
-                "pool_id": {
-                    "type": "string"
-                },
-                "weight": {
-                    "description": "Used by weighted_round_robin",
+                "priority": {
                     "type": "integer",
-                    "default": 100,
-                    "maximum": 1000,
-                    "minimum": 1
+                    "maximum": 50000,
+                    "minimum": 1,
+                    "example": 10
                 }
             }
         },
         "routes.WAFConfigRequest": {
             "type": "object",
             "properties": {
+                "allow_api_methods": {
+                    "description": "Allow PUT, PATCH and DELETE through the Core Rule Set (blocked by default). For REST APIs.",
+                    "type": "boolean"
+                },
                 "custom_directives": {
                     "description": "Raw SecLang rules",
                     "type": "string",
@@ -2635,6 +3127,9 @@ const docTemplate = `{
         "routes.WAFPatchRequest": {
             "type": "object",
             "properties": {
+                "allow_api_methods": {
+                    "type": "boolean"
+                },
                 "custom_directives": {
                     "type": "string"
                 },
@@ -2658,6 +3153,10 @@ const docTemplate = `{
         "routes.WAFPolicy": {
             "type": "object",
             "properties": {
+                "allow_api_methods": {
+                    "description": "Let the Core Rule Set allow PUT, PATCH and DELETE too (it allows only GET, HEAD, POST\nand OPTIONS by default), for REST APIs.",
+                    "type": "boolean"
+                },
                 "created_at": {
                     "type": "string"
                 },
@@ -2826,6 +3325,283 @@ const docTemplate = `{
                     "description": "The other side, as a CIDR: where traffic comes from (ingress) or goes to (egress).\nLeave out for anywhere (IPv4 and IPv6).",
                     "type": "string",
                     "example": "203.0.113.0/24"
+                }
+            }
+        },
+        "targetgroups.HealthCheck": {
+            "type": "object",
+            "properties": {
+                "healthy_threshold": {
+                    "description": "passes in a row to be healthy again",
+                    "type": "integer",
+                    "maximum": 10,
+                    "minimum": 1,
+                    "example": 2
+                },
+                "interval_seconds": {
+                    "type": "integer",
+                    "maximum": 300,
+                    "minimum": 5,
+                    "example": 10
+                },
+                "path": {
+                    "description": "Path requested on each target; a 2xx answer counts as healthy. \"\" turns checks off.",
+                    "type": "string",
+                    "example": "/healthz"
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "maximum": 120,
+                    "minimum": 2,
+                    "example": 5
+                },
+                "unhealthy_threshold": {
+                    "description": "failures in a row to be taken out",
+                    "type": "integer",
+                    "maximum": 10,
+                    "minimum": 1,
+                    "example": 3
+                }
+            }
+        },
+        "targetgroups.ListMeta": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                }
+            }
+        },
+        "targetgroups.ListResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/targetgroups.TargetGroup"
+                    }
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Target groups fetched"
+                },
+                "meta": {
+                    "$ref": "#/definitions/targetgroups.ListMeta"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "targetgroups.Request": {
+            "type": "object",
+            "required": [
+                "name",
+                "port"
+            ],
+            "properties": {
+                "algorithm": {
+                    "type": "string",
+                    "default": "round_robin",
+                    "enum": [
+                        "round_robin",
+                        "weighted_round_robin",
+                        "least_conn",
+                        "ip_hash",
+                        "uri_hash",
+                        "random",
+                        "first"
+                    ]
+                },
+                "health_check": {
+                    "description": "Leave out for the default (GET / every 10 s). Send {\"path\": \"\"} to turn checks off.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/targetgroups.HealthCheck"
+                        }
+                    ]
+                },
+                "name": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "example": "web-servers"
+                },
+                "network_id": {
+                    "description": "Network the targets are on. Required on create; VMs are picked from it.",
+                    "type": "string"
+                },
+                "port": {
+                    "type": "integer",
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "example": 8080
+                },
+                "protocol": {
+                    "type": "string",
+                    "default": "HTTP",
+                    "enum": [
+                        "HTTP",
+                        "HTTPS"
+                    ]
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/targetgroups.TargetRequest"
+                    }
+                }
+            }
+        },
+        "targetgroups.ServerListResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/cloud.Server"
+                    }
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Servers fetched"
+                },
+                "meta": {
+                    "$ref": "#/definitions/targetgroups.ListMeta"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "targetgroups.Target": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "ip": {
+                    "description": "The VM's IP on the group's network, or the raw IP.",
+                    "type": "string",
+                    "example": "10.0.0.11"
+                },
+                "server_id": {
+                    "description": "The VM picked from the project; \"\" for a raw IP.",
+                    "type": "string"
+                },
+                "weight": {
+                    "description": "Used only by weighted_round_robin.",
+                    "type": "integer",
+                    "maximum": 1000,
+                    "minimum": 1,
+                    "example": 1
+                }
+            }
+        },
+        "targetgroups.TargetGroup": {
+            "type": "object",
+            "properties": {
+                "algorithm": {
+                    "type": "string",
+                    "enum": [
+                        "round_robin",
+                        "weighted_round_robin",
+                        "least_conn",
+                        "ip_hash",
+                        "uri_hash",
+                        "random",
+                        "first"
+                    ]
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "health_check": {
+                    "$ref": "#/definitions/targetgroups.HealthCheck"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "network_id": {
+                    "type": "string"
+                },
+                "port": {
+                    "type": "integer",
+                    "example": 8080
+                },
+                "project_id": {
+                    "type": "string"
+                },
+                "protocol": {
+                    "description": "HTTP or HTTPS: how the load balancer talks to the targets. HTTPS encrypts without\nchecking the target's certificate (self-signed ones work), like AWS ALB.",
+                    "type": "string",
+                    "enum": [
+                        "HTTP",
+                        "HTTPS"
+                    ]
+                },
+                "region_id": {
+                    "type": "string"
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/targetgroups.Target"
+                    }
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "used_by": {
+                    "description": "The routes that forward to this group (filled on list and get).",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/targetgroups.Usage"
+                    }
+                }
+            }
+        },
+        "targetgroups.TargetRequest": {
+            "type": "object",
+            "properties": {
+                "ip": {
+                    "description": "A raw IP, for a backend that is not a VM of the project. Ignored when server_id is set.",
+                    "type": "string",
+                    "example": "10.0.0.11"
+                },
+                "server_id": {
+                    "type": "string"
+                },
+                "weight": {
+                    "description": "Only for weighted_round_robin; default 1.",
+                    "type": "integer",
+                    "maximum": 1000,
+                    "minimum": 1
+                }
+            }
+        },
+        "targetgroups.Usage": {
+            "type": "object",
+            "properties": {
+                "lb_id": {
+                    "type": "string"
+                },
+                "lb_name": {
+                    "type": "string"
+                },
+                "route_id": {
+                    "type": "string"
+                },
+                "route_name": {
+                    "type": "string"
+                },
+                "where": {
+                    "description": "\"default\" (the route's default action) or \"rule \u003cpriority\u003e\".",
+                    "type": "string"
                 }
             }
         }

@@ -9,12 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
+
+	"github.com/lb/control-plane/src/modules/targetgroups"
 )
 
 // applyTimeout bounds one change end to end. Once a change starts it runs to completion even if
@@ -31,9 +35,14 @@ const (
 
 // Triggers recorded on revisions that no route change caused.
 const (
-	TriggerStartup  = "startup"
-	TriggerLBCreate = "lb-create"
+	TriggerStartup     = "startup"
+	TriggerLBCreate    = "lb-create"
+	TriggerTargetGroup = "target-group" // a target group the load balancer uses changed
 )
+
+// ServedPorts are the ports the load balancer VM exposes for now (roadmap H3). A route saved
+// earlier with another port keeps it, but no route may add one.
+var ServedPorts = []string{":80", HTTPSPort}
 
 // Service owns the route lifecycle: every change is validated, compiled into a new
 // config revision and published atomically with the data it was compiled from.
@@ -105,7 +114,7 @@ func (s *Service) CreateRoute(ctx context.Context, lbID string, req CreateRouteR
 		return nil, err
 	}
 
-	err = s.apply(ctx, lbID, "create", route.ID, func(ctx context.Context) error {
+	route.Warnings, err = s.apply(ctx, lbID, "create", route.ID, func(ctx context.Context) error {
 		return s.repo.SaveRoute(ctx, route)
 	})
 	if err != nil {
@@ -132,7 +141,7 @@ func (s *Service) PatchRoute(ctx context.Context, lbID, id string, req PatchRout
 // so concurrent updates cannot overwrite each other with stale data.
 func (s *Service) replaceRoute(ctx context.Context, lbID, trigger, id string, next func(existing *CaddyRoute) CreateRouteRequest) (*CaddyRoute, error) {
 	var updated *CaddyRoute
-	err := s.apply(ctx, lbID, trigger, id, func(ctx context.Context) error {
+	warnings, err := s.apply(ctx, lbID, trigger, id, func(ctx context.Context) error {
 		existing, err := s.repo.GetRouteByID(ctx, lbID, id)
 		if err != nil {
 			return err
@@ -146,6 +155,7 @@ func (s *Service) replaceRoute(ctx context.Context, lbID, trigger, id string, ne
 	if err != nil {
 		return nil, err
 	}
+	updated.Warnings = warnings
 
 	logrus.WithFields(logrus.Fields{"trigger": trigger, "lb_id": lbID, "route_id": id, "domains": updated.Domains}).Info("Published config")
 	return updated, nil
@@ -154,14 +164,15 @@ func (s *Service) replaceRoute(ctx context.Context, lbID, trigger, id string, ne
 func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest {
 	enableCRS := existing.WAF.EnableCRS
 	merged := CreateRouteRequest{
-		Name:            existing.Name,
-		Domains:         existing.Domains,
-		ListenPorts:     existing.ListenPorts,
-		SelectionPolicy: existing.Pool.SelectionPolicy,
-		Targets:         existing.Pool.Targets,
+		Name:          existing.Name,
+		Domains:       existing.Domains,
+		ListenPorts:   existing.ListenPorts,
+		DefaultAction: existing.DefaultAction,
+		Rules:         existing.Rules,
 		WAF: WAFConfigRequest{
 			EngineMode:       existing.WAF.EngineMode,
 			EnableCRS:        &enableCRS,
+			AllowAPIMethods:  existing.WAF.AllowAPIMethods,
 			CustomDirectives: existing.WAF.CustomDirectives,
 		},
 	}
@@ -175,11 +186,11 @@ func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest 
 	if req.ListenPorts != nil {
 		merged.ListenPorts = *req.ListenPorts
 	}
-	if req.SelectionPolicy != nil {
-		merged.SelectionPolicy = *req.SelectionPolicy
+	if req.DefaultAction != nil {
+		merged.DefaultAction = *req.DefaultAction
 	}
-	if req.Targets != nil {
-		merged.Targets = *req.Targets
+	if req.Rules != nil {
+		merged.Rules = *req.Rules
 	}
 	if req.WAF != nil {
 		if req.WAF.EngineMode != nil {
@@ -187,6 +198,9 @@ func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest 
 		}
 		if req.WAF.EnableCRS != nil {
 			merged.WAF.EnableCRS = req.WAF.EnableCRS
+		}
+		if req.WAF.AllowAPIMethods != nil {
+			merged.WAF.AllowAPIMethods = *req.WAF.AllowAPIMethods
 		}
 		if req.WAF.CustomDirectives != nil {
 			merged.WAF.CustomDirectives = *req.WAF.CustomDirectives
@@ -196,8 +210,17 @@ func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest 
 }
 
 // GetRoute returns a single route of load balancer lbID.
+// Its warnings are recomputed, so they show for as long as the problem lasts.
 func (s *Service) GetRoute(ctx context.Context, lbID, id string) (*CaddyRoute, error) {
-	return s.repo.GetRouteByID(ctx, lbID, id)
+	route, err := s.repo.GetRouteByID(ctx, lbID, id)
+	if err != nil {
+		return nil, err
+	}
+	if all, err := s.repo.ListActiveRoutes(ctx, lbID); err == nil {
+		route.Warnings = shadowWarnings(all, id)
+	}
+	route.Warnings = append(route.Warnings, ruleShadowWarnings(route.Rules)...)
+	return route, nil
 }
 
 // ListRoutes returns the active routes of load balancer lbID.
@@ -207,7 +230,7 @@ func (s *Service) ListRoutes(ctx context.Context, lbID string) ([]CaddyRoute, er
 
 // DeleteRoute removes a route and publishes the new config revision.
 func (s *Service) DeleteRoute(ctx context.Context, lbID, id string) error {
-	err := s.apply(ctx, lbID, "delete", "", func(ctx context.Context) error {
+	_, err := s.apply(ctx, lbID, "delete", "", func(ctx context.Context) error {
 		return s.repo.DeleteRoute(ctx, lbID, id)
 	})
 	if err != nil {
@@ -282,7 +305,7 @@ func (s *Service) initLB(ctx context.Context, lbID, trigger string) error {
 		if err != nil && !errors.Is(err, ErrNoRevision) {
 			return err
 		}
-		routes, err := s.repo.ListActiveRoutes(txCtx, lbID)
+		routes, err := s.listLocked(txCtx, lbID, "")
 		if err != nil {
 			return err
 		}
@@ -418,8 +441,9 @@ func (st *lbState) storeIfNewer(rev *ConfigRevision) {
 
 // apply runs mutate, compiles the load balancer's resulting state, validates it and saves it
 // as a new revision, all in one database transaction. Pods only ever see committed, valid
-// revisions. routeID names the route being written, for the duplicate-host check ("" for deletes).
-func (s *Service) apply(ctx context.Context, lbID, trigger, routeID string, mutate func(ctx context.Context) error) error {
+// revisions. routeID names the route being written, for the duplicate-host check and the
+// warnings it returns ("" for deletes).
+func (s *Service) apply(ctx context.Context, lbID, trigger, routeID string, mutate func(ctx context.Context) error) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
 	defer cancel()
 
@@ -428,6 +452,7 @@ func (s *Service) apply(ctx context.Context, lbID, trigger, routeID string, muta
 	defer st.mu.Unlock()
 
 	var published *ConfigRevision
+	var warnings []string
 	err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
 		// Wait for changes on other instances first, so everything below sees their results.
 		if err := s.repo.LockChanges(txCtx, lbID); err != nil {
@@ -437,23 +462,145 @@ func (s *Service) apply(ctx context.Context, lbID, trigger, routeID string, muta
 			return err
 		}
 
-		routes, err := s.repo.ListActiveRoutes(txCtx, lbID)
+		routes, err := s.listLocked(txCtx, lbID, "")
 		if err != nil {
 			return err
 		}
 		if err := checkHostConflicts(routes, routeID); err != nil {
 			return err
 		}
+		warnings = shadowWarnings(routes, routeID)
+		if i := slices.IndexFunc(routes, func(r CaddyRoute) bool { return r.ID == routeID }); i >= 0 {
+			warnings = append(warnings, ruleShadowWarnings(routes[i].Rules)...)
+		}
 		published, err = s.publish(txCtx, lbID, trigger, routes)
 		return err
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	st.storeIfNewer(published)
-	return nil
+	return warnings, nil
 }
+
+// listLocked takes the shared lock of every target group lbID's routes use (except held, whose
+// lock the caller holds exclusively), then returns the routes with those groups loaded. A
+// change to one of the groups waits until this transaction ends, so no config is compiled
+// from a group that is changing. Every forward action must reach a group of the load
+// balancer's project.
+func (s *Service) listLocked(txCtx context.Context, lbID, held string) ([]CaddyRoute, error) {
+	ids, err := s.repo.TargetGroupIDsOfLB(txCtx, lbID)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if id == held {
+			continue
+		}
+		if err := s.repo.LockShared(txCtx, targetgroups.LockKey(id)); err != nil {
+			return nil, err
+		}
+	}
+	routes, err := s.repo.ListActiveRoutes(txCtx, lbID)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range routes {
+		actions := []Action{r.DefaultAction}
+		for _, rule := range r.Rules {
+			actions = append(actions, rule.Action)
+		}
+		for _, a := range actions {
+			if a.Type == ActionForward && a.TargetGroup == nil {
+				return nil, errInvalidRoute(fmt.Errorf("target group %s not found in this load balancer's project", a.TargetGroupID))
+			}
+		}
+	}
+	return routes, nil
+}
+
+// ApplyTargetGroup runs change (a change to target group id) and publishes a new config to
+// every load balancer that uses the group, all in one transaction: if any config is rejected,
+// nothing changes. It implements targetgroups.Publisher.
+func (s *Service) ApplyTargetGroup(ctx context.Context, id string, change func(ctx context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
+	defer cancel()
+
+	// Load balancers are locked before the group (the order route changes use too), so the set
+	// is read first; if a route started using the group meanwhile, try again with the new set.
+	for attempt := 1; ; attempt++ {
+		lbIDs, err := s.repo.LBsUsingTargetGroup(ctx, id)
+		if err != nil {
+			return err
+		}
+		retry, err := s.applyTargetGroupOnce(ctx, id, lbIDs, change)
+		if !retry {
+			return err
+		}
+		if attempt == 5 {
+			return errHostConflict("the routes using this target group kept changing; try again")
+		}
+	}
+}
+
+func (s *Service) applyTargetGroupOnce(ctx context.Context, id string, lbIDs []string, change func(ctx context.Context) error) (retry bool, err error) {
+	sort.Strings(lbIDs)
+	for _, lbID := range lbIDs {
+		st := s.state(lbID)
+		st.mu.Lock()
+		defer st.mu.Unlock()
+	}
+
+	published := map[string]*ConfigRevision{}
+	err = s.repo.WithTx(ctx, func(txCtx context.Context) error {
+		for _, lbID := range lbIDs {
+			if err := s.repo.LockChanges(txCtx, lbID); err != nil {
+				return err
+			}
+		}
+		if err := s.repo.LockChanges(txCtx, targetgroups.LockKey(id)); err != nil {
+			return err
+		}
+		now, err := s.repo.LBsUsingTargetGroup(txCtx, id)
+		if err != nil {
+			return err
+		}
+		for _, lbID := range now {
+			if !slices.Contains(lbIDs, lbID) {
+				retry = true
+				return errRetry
+			}
+		}
+		if err := change(txCtx); err != nil {
+			return err
+		}
+		for _, lbID := range now {
+			routes, err := s.listLocked(txCtx, lbID, id)
+			if err != nil {
+				return err
+			}
+			if published[lbID], err = s.publish(txCtx, lbID, TriggerTargetGroup, routes); err != nil {
+				return fmt.Errorf("load balancer %s: %w", lbID, err)
+			}
+		}
+		return nil
+	})
+	if retry {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for lbID, rev := range published {
+		s.state(lbID).storeIfNewer(rev)
+		logrus.WithFields(logrus.Fields{"trigger": TriggerTargetGroup, "lb_id": lbID, "target_group_id": id, "revision": rev.RevisionNumber}).Info("Published config")
+	}
+	return false, nil
+}
+
+var errRetry = errors.New("retry")
 
 // publish compiles routes into the next revision of lbID, validates it and saves it inside txCtx.
 func (s *Service) publish(txCtx context.Context, lbID, trigger string, routes []CaddyRoute) (*ConfigRevision, error) {
@@ -489,23 +636,20 @@ func (s *Service) publish(txCtx context.Context, lbID, trigger string, routes []
 func buildRoute(lbID, id string, req CreateRouteRequest, existing *CaddyRoute) (*CaddyRoute, error) {
 	now := time.Now().UTC()
 	route := &CaddyRoute{
-		ID:          id,
-		LBID:        lbID,
-		Name:        req.Name,
-		Domains:     req.Domains,
-		ListenPorts: req.ListenPorts,
-		IsActive:    true,
-		Pool: UpstreamPool{
-			ID:              generateID("pool"),
-			RouteID:         id,
-			SelectionPolicy: strings.TrimSpace(req.SelectionPolicy),
-			Targets:         append([]UpstreamTarget(nil), req.Targets...),
-		},
+		ID:            id,
+		LBID:          lbID,
+		Name:          req.Name,
+		Domains:       req.Domains,
+		ListenPorts:   req.ListenPorts,
+		IsActive:      true,
+		DefaultAction: req.DefaultAction,
+		Rules:         append([]Rule(nil), req.Rules...),
 		WAF: WAFPolicy{
 			ID:               generateID("waf"),
 			RouteID:          id,
 			EngineMode:       req.WAF.EngineMode,
 			EnableCRS:        req.WAF.EnableCRS == nil || *req.WAF.EnableCRS,
+			AllowAPIMethods:  req.WAF.AllowAPIMethods,
 			CustomDirectives: req.WAF.CustomDirectives,
 			CreatedAt:        now,
 			UpdatedAt:        now,
@@ -518,27 +662,117 @@ func buildRoute(lbID, id string, req CreateRouteRequest, existing *CaddyRoute) (
 		route.IsActive = existing.IsActive
 		route.CreatedAt = existing.CreatedAt
 		route.WAF.CreatedAt = existing.WAF.CreatedAt
-		if existing.Pool.ID != "" {
-			route.Pool.ID = existing.Pool.ID
-		}
 		if existing.WAF.ID != "" {
 			route.WAF.ID = existing.WAF.ID
 		}
 	}
 
 	route.Normalize()
-	route.Pool.Name = fmt.Sprintf("%s-pool", route.Name)
-	for i := range route.Pool.Targets {
-		if route.Pool.Targets[i].ID == "" {
-			route.Pool.Targets[i].ID = generateID("tgt")
-		}
-		route.Pool.Targets[i].PoolID = route.Pool.ID
+	for i := range route.Rules {
+		route.Rules[i].ID = generateID("rule")
 	}
 
 	if err := route.Validate(); err != nil {
 		return nil, errInvalidRoute(err)
 	}
+	for _, p := range route.ListenPorts {
+		if !slices.Contains(ServedPorts, p) && (existing == nil || !slices.Contains(existing.ListenPorts, p)) {
+			return nil, errInvalidRoute(fmt.Errorf("listen port %s is not served yet: use :80 and/or :443", p))
+		}
+	}
 	return route, nil
+}
+
+// shadowWarnings says when a domain of route routeID never gets traffic on a port because a
+// wildcard of another route, earlier in match order (created earlier), takes it first, or the
+// other way round (roadmap H5). The order stays as created; this only warns.
+func shadowWarnings(routes []CaddyRoute, routeID string) []string {
+	if routeID == "" {
+		return nil
+	}
+	idx := slices.IndexFunc(routes, func(r CaddyRoute) bool { return r.ID == routeID })
+	if idx < 0 {
+		return nil
+	}
+	me := routes[idx]
+	var out []string
+	for i, other := range routes {
+		if i == idx {
+			continue
+		}
+		first, second := other, me // first is matched before second
+		if i > idx {
+			first, second = me, other
+		}
+		for _, port := range me.ListenPorts {
+			if !slices.Contains(other.ListenPorts, port) {
+				continue
+			}
+			for _, w := range first.Domains {
+				for _, h := range second.Domains {
+					if coveredBy(h, w) {
+						out = append(out, fmt.Sprintf("%s on %s goes to route %q (%s, created earlier), never to route %q (%s)", h, port, first.Name, w, second.Name, h))
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ruleShadowWarnings says when a path of a rule never reaches it because an earlier rule (lower
+// priority number) that matches on path only has a X/* pattern taking everything that path can
+// match. The rules stay as given; this only warns.
+func ruleShadowWarnings(rules []Rule) []string {
+	sorted := slices.Clone(rules)
+	slices.SortStableFunc(sorted, func(a, b Rule) int { return a.Priority - b.Priority })
+	var out []string
+	for j, later := range sorted {
+		for _, p := range pathValues(later) {
+			for _, earlier := range sorted[:j] {
+				if len(earlier.Conditions) != 1 {
+					continue // other conditions may not hold, so the earlier rule may let it through
+				}
+				if w := coveringPrefix(p, pathValues(earlier)); w != "" {
+					out = append(out, fmt.Sprintf("rule %d never gets path %s: rule %d comes first and its %s also takes %s", later.Priority, p, earlier.Priority, w, p))
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+func pathValues(r Rule) []string {
+	for _, c := range r.Conditions {
+		if c.Type == ConditionPath {
+			return c.Values
+		}
+	}
+	return nil
+}
+
+// coveringPrefix returns the X/* pattern among patterns that takes everything path (exact or
+// with *) can match, or "". Everything a pattern matches starts with its text before the first
+// *, so X/* covers it when that text starts with X/; it also covers X itself when X/* is
+// expanded to match X (see PrefixBase). Matching is case-insensitive, like Caddy's.
+func coveringPrefix(path string, patterns []string) string {
+	p := strings.ToLower(path)
+	fixed, _, wild := strings.Cut(p, "*")
+	for _, w := range patterns {
+		lw := strings.ToLower(w)
+		base, ok := strings.CutSuffix(lw, "/*")
+		if !ok || strings.Contains(base, "*") {
+			continue
+		}
+		if strings.HasPrefix(fixed, base+"/") {
+			return w
+		}
+		if exp, ok := PrefixBase(lw); ok && !wild && p == exp {
+			return w
+		}
+	}
+	return ""
 }
 
 // checkHostConflicts fails if routeID claims a host and port that another active route already serves.

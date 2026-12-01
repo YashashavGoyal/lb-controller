@@ -50,13 +50,24 @@ type AutomaticHTTPS struct {
 }
 
 type Route struct {
-	Match  []MatchRule   `json:"match,omitempty"`
-	Handle []interface{} `json:"handle"` // Holds WAFHandler and ReverseProxyHandler
+	Match    []MatchRule   `json:"match,omitempty"`
+	Handle   []interface{} `json:"handle"` // WAFHandler, SubrouteHandler, ReverseProxyHandler, StaticResponseHandler
+	Terminal bool          `json:"terminal,omitempty"`
 }
 
+// MatchRule is one Caddy matcher set: every field given must match.
 type MatchRule struct {
-	Host []string `json:"host,omitempty"`
-	Path []string `json:"path,omitempty"`
+	Host   []string            `json:"host,omitempty"`
+	Path   []string            `json:"path,omitempty"`
+	Method []string            `json:"method,omitempty"`
+	Header map[string][]string `json:"header,omitempty"`
+	Query  map[string][]string `json:"query,omitempty"`
+}
+
+// SubrouteHandler runs its routes in order; a route's rules are one subroute.
+type SubrouteHandler struct {
+	Handler string  `json:"handler"` // Value: "subroute"
+	Routes  []Route `json:"routes"`
 }
 
 // 1. Coraza WAF Handler Struct
@@ -68,9 +79,51 @@ type WAFHandler struct {
 
 // 2. Reverse Proxy & Upstream Handler Struct
 type ReverseProxyHandler struct {
-	Handler       string        `json:"handler"` // Value: "reverse_proxy"
-	LoadBalancing LoadBalancing `json:"load_balancing"`
-	Upstreams     []Upstream    `json:"upstreams"`
+	Handler       string         `json:"handler"` // Value: "reverse_proxy"
+	Transport     *HTTPTransport `json:"transport,omitempty"`
+	LoadBalancing LoadBalancing  `json:"load_balancing"`
+	HealthChecks  *HealthChecks  `json:"health_checks,omitempty"`
+	Headers       *ProxyHeaders  `json:"headers,omitempty"`
+	Upstreams     []Upstream     `json:"upstreams"`
+}
+
+// HTTPTransport is how the proxy talks to upstreams; TLS set means HTTPS.
+type HTTPTransport struct {
+	Protocol string        `json:"protocol"` // Value: "http"
+	TLS      *TransportTLS `json:"tls,omitempty"`
+}
+
+type TransportTLS struct {
+	InsecureSkipVerify bool `json:"insecure_skip_verify,omitempty"`
+}
+
+type HealthChecks struct {
+	Active  *ActiveHealthCheck  `json:"active,omitempty"`
+	Passive *PassiveHealthCheck `json:"passive,omitempty"`
+}
+
+// ActiveHealthCheck probes every upstream in the background.
+type ActiveHealthCheck struct {
+	URI      string `json:"uri"`
+	Interval string `json:"interval"`
+	Timeout  string `json:"timeout"`
+	Passes   int    `json:"passes,omitempty"` // successes in a row to be healthy again
+	Fails    int    `json:"fails,omitempty"`  // failures in a row to be unhealthy
+}
+
+// PassiveHealthCheck leaves out an upstream that failed MaxFails requests within FailDuration.
+type PassiveHealthCheck struct {
+	FailDuration string `json:"fail_duration"`
+	MaxFails     int    `json:"max_fails"`
+}
+
+// ProxyHeaders changes headers on the way to the upstream.
+type ProxyHeaders struct {
+	Request *HeaderOps `json:"request,omitempty"`
+}
+
+type HeaderOps struct {
+	Set map[string][]string `json:"set,omitempty"`
 }
 
 type LoadBalancing struct {
@@ -78,7 +131,7 @@ type LoadBalancing struct {
 }
 
 type SelectionPolicy struct {
-	Policy  string `json:"policy"`            // see routes.SelectionPolicies
+	Policy  string `json:"policy"`            // see targetgroups.Algorithms
 	Weights []int  `json:"weights,omitempty"` // weighted_round_robin only, one per upstream
 }
 
@@ -88,7 +141,8 @@ type Upstream struct {
 
 // StaticResponseHandler answers directly without proxying.
 type StaticResponseHandler struct {
-	Handler    string `json:"handler"` // Value: "static_response"
-	StatusCode int    `json:"status_code"`
-	Body       string `json:"body,omitempty"`
+	Handler    string              `json:"handler"` // Value: "static_response"
+	StatusCode int                 `json:"status_code"`
+	Headers    map[string][]string `json:"headers,omitempty"`
+	Body       string              `json:"body,omitempty"`
 }

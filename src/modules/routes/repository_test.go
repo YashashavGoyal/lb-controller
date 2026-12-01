@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/lb/control-plane/internal/database"
+	"github.com/lb/control-plane/internal/tenant"
 	"github.com/lb/control-plane/src/modules/routes"
+	"github.com/lb/control-plane/src/modules/targetgroups"
 )
 
 func TestRepository_Integration(t *testing.T) {
@@ -27,58 +29,88 @@ func TestRepository_Integration(t *testing.T) {
 	}
 	defer db.Close()
 	repo := routes.NewRepository(db)
+	tgs := targetgroups.NewRepository(db)
 
-	// Routes of the "default" load balancer, which migration 000004 always creates.
+	// Routes of the "default" load balancer (project "default", region "default"), which
+	// migration 000004 always creates.
 	const lb = "default"
+	scope := tenant.Scope{ProjectID: "default", RegionID: "default"}
+	now := time.Now().UTC()
+	group := &targetgroups.TargetGroup{ID: "tg-repo-test", ProjectID: scope.ProjectID, RegionID: scope.RegionID, Name: "repo-test",
+		Protocol: "HTTP", Port: 8080, NetworkID: "net-x", Algorithm: "round_robin", HealthCheck: targetgroups.DefaultHealthCheck,
+		Targets: []targetgroups.Target{{ID: "tgt-repo-1", IP: "10.0.0.15", Weight: 1}}, CreatedAt: now, UpdatedAt: now}
+	_ = repo.DeleteRoute(ctx, lb, "test-route-repo-1")
+	_ = tgs.Delete(ctx, scope, group.ID)
+	if err := tgs.Insert(ctx, group); err != nil {
+		t.Fatalf("failed to save target group: %v", err)
+	}
+	defer tgs.Delete(context.WithoutCancel(ctx), scope, group.ID)
+
+	forward := routes.Action{Type: routes.ActionForward, TargetGroupID: group.ID}
 	testRoute := &routes.CaddyRoute{
-		ID:          "test-route-neon-1",
-		LBID:        lb,
-		Name:        "neon-test-api",
-		Domains:     []string{"test.corp.internal"},
-		ListenPorts: []string{":80", ":443"},
-		IsActive:    true,
-		Pool: routes.UpstreamPool{
-			ID:              "test-pool-1",
-			RouteID:         "test-route-neon-1",
-			Name:            "neon-pool",
-			SelectionPolicy: "round_robin",
-			Targets: []routes.UpstreamTarget{
-				{ID: "tgt-1", PoolID: "test-pool-1", Dial: "10.0.0.15:8080", Weight: 100},
-			},
+		ID:            "test-route-repo-1",
+		LBID:          lb,
+		Name:          "repo-test-api",
+		Domains:       []string{"test.corp.internal"},
+		ListenPorts:   []string{":80", ":443"},
+		IsActive:      true,
+		DefaultAction: routes.Action{Type: routes.ActionFixedResponse, FixedResponse: &routes.FixedResponseConfig{StatusCode: 404, Body: "no"}},
+		Rules: []routes.Rule{
+			{ID: "rule-repo-1", Priority: 10, Conditions: []routes.Condition{{Type: "path", Values: []string{"/api/*"}}, {Type: "header", Name: "X-A", Values: []string{"1"}}}, Action: forward},
+			{ID: "rule-repo-2", Priority: 20, Conditions: []routes.Condition{{Type: "method", Values: []string{"GET"}}}, Action: routes.Action{Type: routes.ActionRedirect, Redirect: &routes.RedirectConfig{URL: "https://x.example.com", StatusCode: 301}}},
 		},
 		WAF: routes.WAFPolicy{
-			ID:               "test-waf-1",
-			RouteID:          "test-route-neon-1",
+			ID:               "test-waf-repo-1",
+			RouteID:          "test-route-repo-1",
 			EngineMode:       routes.WAFModeOn,
 			EnableCRS:        true,
 			CustomDirectives: "SecRule ARGS:test \"@streq neon\" \"id:9901,deny,status:403\"",
-			CreatedAt:        time.Now().UTC(),
-			UpdatedAt:        time.Now().UTC(),
+			CreatedAt:        now,
+			UpdatedAt:        now,
 		},
-		CreatedAt: time.Now().UTC(),
-		UpdatedAt: time.Now().UTC(),
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 
 	if err := repo.SaveRoute(ctx, testRoute); err != nil {
 		t.Fatalf("failed to save route: %v", err)
 	}
+	defer repo.DeleteRoute(context.WithoutCancel(ctx), lb, testRoute.ID)
 
-	if _, err := repo.GetRouteByID(ctx, "lb-other", "test-route-neon-1"); !errors.Is(err, routes.ErrRouteNotFound) {
+	if _, err := repo.GetRouteByID(ctx, "lb-other", testRoute.ID); !errors.Is(err, routes.ErrRouteNotFound) {
 		t.Fatalf("a route must not be visible through another load balancer, got %v", err)
 	}
-	fetched, err := repo.GetRouteByID(ctx, lb, "test-route-neon-1")
+	fetched, err := repo.GetRouteByID(ctx, lb, testRoute.ID)
 	if err != nil {
 		t.Fatalf("failed to fetch route: %v", err)
 	}
-	if fetched.Name != "neon-test-api" || len(fetched.Pool.Targets) != 1 || fetched.WAF.EngineMode != routes.WAFModeOn {
+	if fetched.Name != "repo-test-api" || fetched.WAF.EngineMode != routes.WAFModeOn || fetched.DefaultAction.FixedResponse.Body != "no" ||
+		len(fetched.Rules) != 2 || fetched.Rules[0].Conditions[1].Name != "X-A" || fetched.Rules[0].Conditions[1].Values[0] != "1" || fetched.Rules[1].Action.Redirect.StatusCode != 301 {
 		t.Fatalf("route did not round-trip: %+v", fetched)
 	}
+	if g := fetched.Rules[0].Action.TargetGroup; g == nil || len(g.Targets) != 1 || g.Targets[0].IP != "10.0.0.15" {
+		t.Fatalf("expected the rule's target group loaded, got %+v", g)
+	}
 
-	if err := repo.DeleteRoute(ctx, lb, "test-route-neon-1"); err != nil {
+	// The group is in use: the database refuses to delete it, and knows who uses it.
+	if err := tgs.Delete(ctx, scope, group.ID); err == nil {
+		t.Fatal("expected a target group in use to stay")
+	}
+	if lbs, err := repo.LBsUsingTargetGroup(ctx, group.ID); err != nil || len(lbs) != 1 || lbs[0] != lb {
+		t.Fatalf("expected the default load balancer to use the group, got %v %v", lbs, err)
+	}
+	if g, err := tgs.Get(ctx, scope, group.ID); err != nil || len(g.UsedBy) != 1 || g.UsedBy[0].Where != "rule 10" {
+		t.Fatalf("expected usage by rule 10, got %+v %v", g, err)
+	}
+
+	if err := repo.DeleteRoute(ctx, lb, testRoute.ID); err != nil {
 		t.Fatalf("failed to delete test route: %v", err)
 	}
-	if _, err := repo.GetRouteByID(ctx, lb, "test-route-neon-1"); !errors.Is(err, routes.ErrRouteNotFound) {
+	if _, err := repo.GetRouteByID(ctx, lb, testRoute.ID); !errors.Is(err, routes.ErrRouteNotFound) {
 		t.Fatalf("expected ErrRouteNotFound after delete, got %v", err)
+	}
+	if err := tgs.Delete(ctx, scope, group.ID); err != nil {
+		t.Fatalf("expected an unused target group to be deleted, got %v", err)
 	}
 	if _, err := repo.LatestRevisionNumber(ctx, lb); err != nil {
 		t.Fatalf("LatestRevisionNumber failed: %v", err)

@@ -18,6 +18,7 @@ import (
 	"github.com/lb/control-plane/src/modules/networks"
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/src/modules/securitygroups"
+	"github.com/lb/control-plane/src/modules/targetgroups"
 )
 
 // Deps are the handlers and settings the router wires together.
@@ -31,6 +32,7 @@ type Deps struct {
 	LBsHandler            *lbs.Handler // nil also leaves the per-LB route and pod endpoints unregistered
 	NetworksHandler       *networks.Handler
 	SecurityGroupsHandler *securitygroups.Handler
+	TargetGroupsHandler   *targetgroups.Handler
 	RoutesHandler         *routes.Handler
 	DataPlaneHandler      *dataplane.Handler
 
@@ -63,6 +65,8 @@ func New(d Deps) http.Handler {
 		networks.MountRoutes(r, d.NetworksHandler)
 		// The project's security groups, to choose from (or create one) for a new load balancer.
 		securitygroups.MountRoutes(r, d.SecurityGroupsHandler)
+		// The project's target groups (backends that routes forward to) and the VMs to pick them from.
+		targetgroups.MountRoutes(r, d.TargetGroupsHandler)
 		// Pods fetch their config here with the data-plane token.
 		dataplane.MountRoutes(r, dataPlane)
 	})
@@ -81,6 +85,7 @@ func mountUI(r chi.Router, ui fs.FS) {
 	r.Get("/app.js", fileServer.ServeHTTP)
 	r.Get("/networks.js", fileServer.ServeHTTP)
 	r.Get("/securitygroups.js", fileServer.ServeHTTP)
+	r.Get("/targetgroups.js", fileServer.ServeHTTP)
 	r.Get("/style.css", fileServer.ServeHTTP)
 	r.Get("/ui", http.RedirectHandler("/ui/", http.StatusMovedPermanently).ServeHTTP)
 	r.Handle("/ui/*", http.StripPrefix("/ui", fileServer))

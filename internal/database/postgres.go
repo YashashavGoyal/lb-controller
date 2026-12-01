@@ -134,3 +134,14 @@ func (db *DB) LockChanges(ctx context.Context, key string) error {
 	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`, changeLockClass, key)
 	return err
 }
+
+// LockShared takes key's lock in shared mode: any number of transactions may hold it together,
+// while LockChanges on the same key waits for all of them (and they wait for it).
+func (db *DB) LockShared(ctx context.Context, key string) error {
+	tx, ok := ctx.Value(txKey{}).(pgx.Tx)
+	if !ok {
+		return errors.New("LockShared must be called inside WithTx")
+	}
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1, hashtext($2))`, changeLockClass, key)
+	return err
+}
