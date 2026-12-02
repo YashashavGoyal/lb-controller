@@ -166,9 +166,10 @@ const sectionForm = (() => {
       if (act === 'next' && check(current)) go(current + 1);
     });
 
-    // Enter in a one-line field moves on (create) instead of submitting half a form.
+    // Enter in a one-line field moves on (create) instead of submitting half a form. A section
+    // that gives Enter its own meaning calls preventDefault in its own handler (set up in init).
     form.addEventListener('keydown', e => {
-      if (e.key !== 'Enter' || !creating || !e.target.matches('input:not([type=checkbox]):not([type=radio])')) return;
+      if (e.key !== 'Enter' || e.defaultPrevented || !creating || !e.target.matches('input:not([type=checkbox]):not([type=radio])')) return;
       e.preventDefault();
       if (current < sections.length - 1 && check(current)) go(current + 1);
     });

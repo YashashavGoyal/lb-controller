@@ -52,4 +52,7 @@ converted), creates `waf_policies` per project and region, and adds `caddy_route
 - **WAF policies** in the sidebar: list, detail, and a form in sections (Name, Mode, Managed
   rules, Advanced). Creating is step by step with a review at the end; editing opens any section
   from the side list. The form is `ui/sectionform.js`, shared with other forms.
-- A route picks its policy in the route form and on the load balancer's Security tab.
+- A route picks its policy in the route form's Security section and on the load balancer's
+  Security tab. The route form uses the same sections form: Name, Where traffic arrives, Where
+  requests go (rules and default action), Security; the route page's "Change" links open one
+  section.
