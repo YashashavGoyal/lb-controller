@@ -940,7 +940,15 @@ function conditionRow(c) {
     </div>
     <div class="cond-values">${values.map(v => conditionValue(c.type, v)).join('')}</div>
     <button class="btn btn-ghost btn-sm cond-add-value" type="button" data-act="add-value">${icon.plus}Add OR value</button>
-    ${c.type === 'path' ? '<span class="field-hint">Exact (/login) or with * as the only wildcard (/api/*, *.png); /api/* also covers /api. Starts with / or *, 1 to 256 characters. Valid characters are a-z, A-Z, 0-9 and URL characters such as - _ . ~ / ( ) | $. Not allowed: spaces, ?, ^, \\, { }. No regex: ( ) and | match as plain text.</span>' : ''}
+    ${c.type === 'path' ? `<details class="field-hint hint-more">
+      <summary>Exact (/login) or with * as the wildcard (/api/*, *.png). No regex. <span class="hint-more-toggle">More</span></summary>
+      <ul>
+        <li>/api/* also covers /api.</li>
+        <li>Starts with / or *, 1 to 256 characters.</li>
+        <li>Valid: a-z, A-Z, 0-9 and URL characters such as - _ . ~ / ( ) | $</li>
+        <li>Not allowed: spaces, ?, ^, \\, { }</li>
+        <li>( ) and | match as plain text, not as regex.</li>
+      </ul></details>` : ''}
   </div>`;
 }
 
