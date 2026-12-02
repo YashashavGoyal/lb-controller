@@ -201,7 +201,7 @@ function podBadge(state) {
 function wafBadge(mode) {
   if (mode === 'block') return `<span class="badge good">${icon.shield}Blocking</span>`;
   if (mode === 'detect') return `<span class="badge warn">${icon.shield}Detect only</span>`;
-  if (mode === 'off') return `<span class="badge bad">${icon.shield}Off</span>`;
+  if (mode === 'off') return `<span class="badge bad">${icon.shield}Paused</span>`;
   if (mode === 'none') return `<span class="badge">${icon.shield}No WAF</span>`;
   return `<span class="badge">${icon.shield}Unknown policy</span>`;
 }
@@ -882,6 +882,7 @@ async function renderRouteDetail(id, rid, seq) {
           <dt>Mode</dt><dd>${wafBadge(wafModeOf(r, policyMap))}</dd>
           ${policy && policy.mode !== 'off' ? `<dt>OWASP Core Rule Set</dt><dd>${policy.managed_rules?.enabled ? 'On' : 'Off'}</dd>
           ${policy.managed_rules?.enabled ? `<dt>Allowed methods</dt><dd>${(policy.managed_rules.allowed_methods || []).map(esc).join(', ')}</dd>` : ''}
+          <dt>IP lists</dt><dd>${wafPoliciesUI.ipText(policy)}</dd>
           <dt>Custom rules</dt><dd>${(policy.custom_directives || '').trim() ? `${plural(policy.custom_directives.split('\n').filter(l => l.trim() && !l.trim().startsWith('#')).length, 'line')} · <a href="#/waf-policies/${enc(policy.id)}">view</a>` : '<span class="faint">None</span>'}</dd>` : ''}
         </dl>
       </div>

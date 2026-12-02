@@ -92,7 +92,7 @@ func (s *Service) build(p *Policy, req Request) error {
 		return invalid(err)
 	}
 	p.Name, p.Description, p.Mode = req.Name, req.Description, req.Mode
-	p.ManagedRules, p.CustomDirectives = *req.ManagedRules, req.CustomDirectives
+	p.ManagedRules, p.IPLists, p.CustomDirectives = *req.ManagedRules, *req.IPLists, req.CustomDirectives
 	p.UpdatedAt = time.Now().UTC()
 	if err := s.checker.CheckWAFPolicy(p); err != nil {
 		return apperror.Validation("the WAF rules do not load: " + err.Error())
@@ -105,6 +105,10 @@ func (s *Service) Create(ctx context.Context, scope tenant.Scope, req Request) (
 	p := &Policy{ID: newID("waf"), ProjectID: scope.ProjectID, RegionID: scope.RegionID}
 	if err := s.build(p, req); err != nil {
 		return nil, err
+	}
+	// Off pauses a policy routes already use; a new policy that does nothing has no purpose.
+	if p.Mode == ModeOff {
+		return nil, invalid(errors.New("mode off is for pausing an existing policy: create it in block or detect mode"))
 	}
 	p.CreatedAt = p.UpdatedAt
 	if err := s.repo.Insert(ctx, p); err != nil {

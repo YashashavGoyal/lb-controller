@@ -931,3 +931,28 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
   .sf-panel { padding: 18px 16px 4px; }
   .sf-actions { padding: 12px 16px; flex-wrap: wrap; }
 }
+
+/* WAF policy IP lists (ui/iplists.js): one box per list, a row per address with its note. */
+.ip-lists { display: flex; flex-direction: column; gap: 14px; }
+.ip-list { display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); }
+.ip-list > .field-hint { margin: -4px 0 0; }
+.ip-list-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.ip-list-title { font-weight: 600; font-size: 14px; }
+.ip-rows { display: flex; flex-direction: column; gap: 6px; }
+.ip-rows:empty { display: none; }
+.ip-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.ip-row-msg { grid-column: 1 / -1; margin-top: -2px; }
+.ip-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ip-paste { display: flex; flex-direction: column; gap: 6px; }
+.ip-summary { margin: 0; }
+.ip-lockout { margin: 0; }
+@media (max-width: 640px) {
+  .ip-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .ip-row [data-k=note] { grid-column: 1; grid-row: 2; }
+}
+
+/* A paused WAF policy (mode off): its rule sections are kept but read-only. */
+.sf-pausable { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: inherit; }
+.sf-pausable:disabled { opacity: 0.6; }
+.sf-paused-note { margin: 0 0 4px; }
+.sf-step.paused .sf-step-title::after { content: 'paused'; margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 500; background: var(--warn-soft, #fef3c7); color: var(--warn, #b45309); }

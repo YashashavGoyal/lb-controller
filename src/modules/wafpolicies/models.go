@@ -52,6 +52,45 @@ func DefaultManagedRules() ManagedRules {
 	return ManagedRules{Enabled: true, AllowedMethods: append([]string(nil), DefaultMethods...)}
 }
 
+// Limits of the IP lists.
+const (
+	maxIPEntries  = 1000 // addresses or ranges in one list
+	maxNoteLength = 128
+)
+
+// IPEntry is an address (203.0.113.7, 2001:db8::1) or CIDR range (10.0.0.0/8) on an IP list,
+// with an optional note saying who it is.
+type IPEntry struct {
+	IP   string `json:"ip" example:"198.51.100.20"`
+	Note string `json:"note,omitempty" maxLength:"128" example:"security team scanner"`
+}
+
+// IPLists decide who reaches the routes that use a policy, before every other rule:
+//
+//	block    always refused (403); wins over the other lists
+//	trusted  always let in, and skip the WAF rules
+//	allow    when not empty, only these IPs (and trusted ones) get in; the WAF still checks them
+//
+// An IP may be on one list only. Like every WAF rule they follow the policy's mode: detect only
+// logs. Refusals are always logged; trusted requests when LogTrusted is set.
+type IPLists struct {
+	Block   []IPEntry `json:"block"`
+	Allow   []IPEntry `json:"allow"`
+	Trusted []IPEntry `json:"trusted"`
+	// Log every request from a trusted IP (it skips the WAF, so nothing else records it).
+	// Defaults to true; turn off for a chatty monitoring IP.
+	LogTrusted *bool `json:"log_trusted,omitempty" default:"true"`
+}
+
+// LogsTrusted reports whether requests from trusted IPs are logged.
+func (l IPLists) LogsTrusted() bool { return l.LogTrusted == nil || *l.LogTrusted }
+
+// DefaultIPLists is used when a request leaves ip_lists out: every list empty.
+func DefaultIPLists() IPLists {
+	yes := true
+	return IPLists{Block: []IPEntry{}, Allow: []IPEntry{}, Trusted: []IPEntry{}, LogTrusted: &yes}
+}
+
 // Usage is a route that uses a WAF policy.
 type Usage struct {
 	LBID      string `json:"lb_id"`
@@ -70,6 +109,7 @@ type Policy struct {
 	// block, detect (log only) or off (run no rules, for every route using the policy).
 	Mode         Mode         `json:"mode" enums:"block,detect,off"`
 	ManagedRules ManagedRules `json:"managed_rules"`
+	IPLists      IPLists      `json:"ip_lists"`
 	// Raw SecLang rules, added after the managed rules (Advanced).
 	CustomDirectives string `json:"custom_directives"`
 	// The routes that use this policy (filled on list and get).
@@ -86,6 +126,8 @@ type Request struct {
 	Mode        Mode   `json:"mode" enums:"block,detect,off" default:"block"`
 	// Leave out for the default: Core Rule Set on, GET HEAD POST OPTIONS allowed.
 	ManagedRules *ManagedRules `json:"managed_rules,omitempty"`
+	// Leave out for none (every list empty).
+	IPLists *IPLists `json:"ip_lists,omitempty"`
 	// Raw SecLang rules (Advanced). Include, file and log directives are refused.
 	CustomDirectives string `json:"custom_directives,omitempty" example:"SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""`
 }

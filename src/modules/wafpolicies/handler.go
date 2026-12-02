@@ -2,7 +2,10 @@ package wafpolicies
 
 import (
 	"context"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -40,6 +43,7 @@ func MountRoutes(r chi.Router, h *Handler) {
 		r.Use(tenant.Middleware)
 		r.Get("/", h.List)
 		r.Post("/", h.Create)
+		r.Get("/client-ip", h.ClientIP)
 		r.Get("/{waf_id}", h.Get)
 		r.Put("/{waf_id}", h.Update)
 		r.Delete("/{waf_id}", h.Delete)
@@ -110,7 +114,7 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 //	@Success		201			{object}	response.SuccessBody{data=Policy}	"WAF policy created"
 //	@Failure		400			{object}	response.ErrorBody					"Missing project_id or region_id, or malformed JSON"
 //	@Failure		409			{object}	response.ErrorBody					"Name already used in the project (CONFLICT)"
-//	@Failure		422			{object}	response.ErrorBody					"Invalid input or rules that do not load (VALIDATION_ERROR)"
+//	@Failure		422			{object}	response.ErrorBody					"Invalid input, mode off (create in block or detect, pause later), or rules that do not load (VALIDATION_ERROR)"
 //	@Security		BearerAuth
 //	@Router			/api/v1/waf-policies [post]
 func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +194,47 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.WriteOK(w, "WAF policy updated", p, nil)
+}
+
+// ClientIPResponse is the data of GET /api/v1/waf-policies/client-ip.
+type ClientIPResponse struct {
+	IP string `json:"ip" example:"198.51.100.20"`
+}
+
+// ClientIP godoc
+//
+//	@Summary		The caller's IP address, as the controller sees it
+//	@Description	For the console's "Add my IP" button and its warning when an allow list would
+//	@Description	shut the user out. The first X-Forwarded-For hop when a proxy sets one, otherwise
+//	@Description	the connection's address. A hint only: it never grants access.
+//	@Tags			waf-policies
+//	@Produce		json
+//	@Param			project_id	query		string											true	"OpenStack project ID"
+//	@Param			region_id	query		string											true	"Region ID"
+//	@Success		200			{object}	response.SuccessBody{data=ClientIPResponse}	"Client IP"
+//	@Security		BearerAuth
+//	@Router			/api/v1/waf-policies/client-ip [get]
+func (h *Handler) ClientIP(w http.ResponseWriter, r *http.Request) {
+	response.WriteOK(w, "Client IP", ClientIPResponse{IP: clientIP(r)}, nil)
+}
+
+// clientIP is the first X-Forwarded-For hop, else X-Real-IP, else the connection's address;
+// "" when none is an IP.
+func clientIP(r *http.Request) string {
+	candidates := []string{}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		candidates = append(candidates, strings.TrimSpace(strings.Split(xff, ",")[0]))
+	}
+	candidates = append(candidates, strings.TrimSpace(r.Header.Get("X-Real-IP")))
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		candidates = append(candidates, host)
+	}
+	for _, c := range candidates {
+		if a, err := netip.ParseAddr(c); err == nil {
+			return a.Unmap().WithZone("").String()
+		}
+	}
+	return ""
 }
 
 // Delete godoc

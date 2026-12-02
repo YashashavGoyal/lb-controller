@@ -82,7 +82,7 @@ WAF settings are WAF policies, shared in the project like target groups; a route
 | 37 | OWASP Core Rule Set protection | ✅ | On by default in a policy. Allowed methods are ticked per policy (default GET, HEAD, POST, OPTIONS; PUT, PATCH, DELETE can be added) through CRS setting 900200 |
 | 38 | Block and detection-only modes | ✅ | Per policy: block, detect or off |
 | 39 | Custom rules | 🟡 | Raw SecLang in a policy's Advanced section, loaded before saving; Include, file and log directives refused. Still to do: a rule builder with templates |
-| 40 | IP allow and block lists | ❌ | |
+| 40 | IP allow and block lists | ✅ | Per policy: block, allowed (only these get in) and trusted (skip the WAF) lists of IPv4/IPv6 addresses and ranges with notes. Refusals and trusted requests are logged |
 | 41 | Rule exclusions to fix false positives | ❌ | |
 | 42 | Request body inspection (JSON, forms, uploads) | 🟡 | Coraza defaults are on; no settings exposed |
 

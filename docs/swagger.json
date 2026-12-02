@@ -2276,9 +2276,62 @@
                         }
                     },
                     "422": {
-                        "description": "Invalid input or rules that do not load (VALIDATION_ERROR)",
+                        "description": "Invalid input, mode off (create in block or detect, pause later), or rules that do not load (VALIDATION_ERROR)",
                         "schema": {
                             "$ref": "#/definitions/response.ErrorBody"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/waf-policies/client-ip": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "For the console's \"Add my IP\" button and its warning when an allow list would\nshut the user out. The first X-Forwarded-For hop when a proxy sets one, otherwise\nthe connection's address. A hint only: it never grants access.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "waf-policies"
+                ],
+                "summary": "The caller's IP address, as the controller sees it",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Client IP",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/response.SuccessBody"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/wafpolicies.ClientIPResponse"
+                                        }
+                                    }
+                                }
+                            ]
                         }
                     }
                 }
@@ -3828,6 +3881,57 @@
                 }
             }
         },
+        "wafpolicies.ClientIPResponse": {
+            "type": "object",
+            "properties": {
+                "ip": {
+                    "type": "string",
+                    "example": "198.51.100.20"
+                }
+            }
+        },
+        "wafpolicies.IPEntry": {
+            "type": "object",
+            "properties": {
+                "ip": {
+                    "type": "string",
+                    "example": "198.51.100.20"
+                },
+                "note": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "example": "security team scanner"
+                }
+            }
+        },
+        "wafpolicies.IPLists": {
+            "type": "object",
+            "properties": {
+                "allow": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.IPEntry"
+                    }
+                },
+                "block": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.IPEntry"
+                    }
+                },
+                "log_trusted": {
+                    "description": "Log every request from a trusted IP (it skips the WAF, so nothing else records it).\nDefaults to true; turn off for a chatty monitoring IP.",
+                    "type": "boolean",
+                    "default": true
+                },
+                "trusted": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.IPEntry"
+                    }
+                }
+            }
+        },
         "wafpolicies.ListMeta": {
             "type": "object",
             "properties": {
@@ -3924,6 +4028,9 @@
                 "id": {
                     "type": "string"
                 },
+                "ip_lists": {
+                    "$ref": "#/definitions/wafpolicies.IPLists"
+                },
                 "managed_rules": {
                     "$ref": "#/definitions/wafpolicies.ManagedRules"
                 },
@@ -3975,6 +4082,14 @@
                 "description": {
                     "type": "string",
                     "maxLength": 512
+                },
+                "ip_lists": {
+                    "description": "Leave out for none (every list empty).",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.IPLists"
+                        }
+                    ]
                 },
                 "managed_rules": {
                     "description": "Leave out for the default: Core Rule Set on, GET HEAD POST OPTIONS allowed.",

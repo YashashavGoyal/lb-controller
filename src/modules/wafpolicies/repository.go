@@ -40,7 +40,7 @@ func (r *Repository) LockChanges(ctx context.Context, key string) error {
 
 const selectPolicies = `
 	SELECT id, project_id, region_id, name, description, mode, crs_enabled, allowed_methods,
-	       custom_directives, created_at, updated_at
+	       ip_block, ip_allow, ip_trusted, ip_log_trusted, custom_directives, created_at, updated_at
 	FROM waf_policies`
 
 // query runs a select of policies, with the routes using them if withUsage.
@@ -52,7 +52,8 @@ func (r *Repository) query(ctx context.Context, withUsage bool, where string, ar
 	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Policy, error) {
 		var p Policy
 		err := row.Scan(&p.ID, &p.ProjectID, &p.RegionID, &p.Name, &p.Description, &p.Mode,
-			&p.ManagedRules.Enabled, &p.ManagedRules.AllowedMethods, &p.CustomDirectives, &p.CreatedAt, &p.UpdatedAt)
+			&p.ManagedRules.Enabled, &p.ManagedRules.AllowedMethods, &p.IPLists.Block, &p.IPLists.Allow,
+			&p.IPLists.Trusted, &p.IPLists.LogTrusted, &p.CustomDirectives, &p.CreatedAt, &p.UpdatedAt)
 		p.UsedBy = []Usage{}
 		return p, err
 	})
@@ -136,10 +137,11 @@ func (r *Repository) LBsUsing(ctx context.Context, id string) ([]string, error) 
 func (r *Repository) Insert(ctx context.Context, p *Policy) error {
 	_, err := r.db.Conn(ctx).Exec(ctx, `
 		INSERT INTO waf_policies (id, project_id, region_id, name, description, mode, crs_enabled,
-			allowed_methods, custom_directives, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+			allowed_methods, ip_block, ip_allow, ip_trusted, ip_log_trusted, custom_directives, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
 		p.ID, p.ProjectID, p.RegionID, p.Name, p.Description, string(p.Mode), p.ManagedRules.Enabled,
-		p.ManagedRules.AllowedMethods, p.CustomDirectives, p.CreatedAt, p.UpdatedAt)
+		p.ManagedRules.AllowedMethods, nonNil(p.IPLists.Block), nonNil(p.IPLists.Allow), nonNil(p.IPLists.Trusted),
+		p.IPLists.LogsTrusted(), p.CustomDirectives, p.CreatedAt, p.UpdatedAt)
 	return mapErr(err)
 }
 
@@ -147,10 +149,12 @@ func (r *Repository) Insert(ctx context.Context, p *Policy) error {
 func (r *Repository) Update(ctx context.Context, p *Policy) error {
 	tag, err := r.db.Conn(ctx).Exec(ctx, `
 		UPDATE waf_policies SET name = $4, description = $5, mode = $6, crs_enabled = $7,
-			allowed_methods = $8, custom_directives = $9, updated_at = $10
+			allowed_methods = $8, ip_block = $9, ip_allow = $10, ip_trusted = $11, ip_log_trusted = $12,
+			custom_directives = $13, updated_at = $14
 		WHERE id = $1 AND project_id = $2 AND region_id = $3`,
 		p.ID, p.ProjectID, p.RegionID, p.Name, p.Description, string(p.Mode), p.ManagedRules.Enabled,
-		p.ManagedRules.AllowedMethods, p.CustomDirectives, p.UpdatedAt)
+		p.ManagedRules.AllowedMethods, nonNil(p.IPLists.Block), nonNil(p.IPLists.Allow), nonNil(p.IPLists.Trusted),
+		p.IPLists.LogsTrusted(), p.CustomDirectives, p.UpdatedAt)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -184,4 +188,12 @@ func mapErr(err error) error {
 		}
 	}
 	return err
+}
+
+// nonNil keeps a nil list from being stored as JSON null (the columns hold arrays).
+func nonNil(list []IPEntry) []IPEntry {
+	if list == nil {
+		return []IPEntry{}
+	}
+	return list
 }

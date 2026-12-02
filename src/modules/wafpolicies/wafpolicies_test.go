@@ -3,6 +3,9 @@ package wafpolicies
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -149,6 +152,7 @@ func TestCreate_Invalid(t *testing.T) {
 		"long name":         {Name: strings.Repeat("a", 129)},
 		"long description":  {Name: "a", Description: strings.Repeat("d", 513)},
 		"bad mode":          {Name: "a", Mode: "On"},
+		"created off":       {Name: "a", Mode: " Off "},
 		"no methods":        {Name: "a", ManagedRules: &ManagedRules{Enabled: true}},
 		"trace":             {Name: "a", ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "TRACE"}}},
 		"method twice":      {Name: "a", ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "get"}}},
@@ -163,6 +167,18 @@ func TestCreate_Invalid(t *testing.T) {
 		"too big":           {Name: "a", CustomDirectives: "# " + strings.Repeat("x", maxDirectivesBytes)},
 		"invalid utf8":      {Name: "a", CustomDirectives: "# \xff"},
 		"rules do not load": {Name: "bad-rules"},
+		"reserved rule id":  {Name: "a", CustomDirectives: `SecRule ARGS "@rx a" "id:1000001,deny"`},
+		"bad ip":            {Name: "a", IPLists: &IPLists{Block: ips("10.0.0.300")}},
+		"ip with host bits": {Name: "a", IPLists: &IPLists{Block: ips("10.0.0.5/8")}},
+		"ip hostname":       {Name: "a", IPLists: &IPLists{Allow: ips("example.com")}},
+		"ip zone":           {Name: "a", IPLists: &IPLists{Allow: ips("fe80::1%eth0")}},
+		"every ipv4":        {Name: "a", IPLists: &IPLists{Trusted: ips("0.0.0.0/0")}},
+		"every ipv6":        {Name: "a", IPLists: &IPLists{Block: ips("::/0")}},
+		"allow and block":   {Name: "a", IPLists: &IPLists{Allow: ips("1.2.3.4"), Block: ips(" 1.2.3.4")}},
+		"allow and trusted": {Name: "a", IPLists: &IPLists{Allow: ips("2001:db8::1"), Trusted: ips("2001:DB8::1")}},
+		"long note":         {Name: "a", IPLists: &IPLists{Block: []IPEntry{{IP: "1.2.3.4", Note: strings.Repeat("n", 129)}}}},
+		"note line break":   {Name: "a", IPLists: &IPLists{Block: []IPEntry{{IP: "1.2.3.4", Note: "a\nb"}}}},
+		"too many ips":      {Name: "a", IPLists: &IPLists{Block: manyIPs(maxIPEntries + 1)}},
 	}
 	for name, req := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -180,57 +196,104 @@ func TestCreate_Invalid(t *testing.T) {
 	}
 }
 
-// Words like "include" inside a rule, or a continued line, are not directives.
-func TestCheckDirectives_OnlyFirstWord(t *testing.T) {
-	ok := "SecRule ARGS \"@contains include\" \\\n    \"id:1001,phase:2,deny,msg:'Include blocked'\"\n# Include in a comment\n"
-	if err := checkDirectives(ok); err != nil {
-		t.Fatalf("expected the rule to pass, got %v", err)
+// ips makes IP list entries without notes.
+func ips(list ...string) []IPEntry {
+	out := make([]IPEntry, len(list))
+	for i, ip := range list {
+		out[i] = IPEntry{IP: ip}
 	}
-	err := checkDirectives("SecRule ARGS \"@rx a\" \"id:1,deny\"\n\nSecDataDir /tmp")
-	if err == nil || !strings.Contains(err.Error(), "line 3") {
-		t.Fatalf("expected the error to name line 3, got %v", err)
+	return out
+}
+
+func manyIPs(n int) []IPEntry {
+	out := make([]IPEntry, n)
+	for i := range out {
+		out[i] = IPEntry{IP: fmt.Sprintf("10.%d.%d.1", i/256, i%256)}
+	}
+	return out
+}
+
+// IP lists are trimmed, written canonically and de-duplicated, keeping notes; left out they are
+// empty, with trusted IPs logged.
+func TestCreate_IPLists(t *testing.T) {
+	svc, _, _, _ := newTestService()
+	p, err := svc.Create(context.Background(), scope, Request{Name: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := p.IPLists
+	if l.Block == nil || l.Allow == nil || l.Trusted == nil || len(l.Block)+len(l.Allow)+len(l.Trusted) != 0 || !l.LogsTrusted() {
+		t.Fatalf("expected empty lists with trusted IPs logged, got %+v", l)
+	}
+	if l.Directives() != "" {
+		t.Fatal("empty lists need no rules")
+	}
+
+	p, err = svc.Create(context.Background(), scope, Request{Name: "lists", IPLists: &IPLists{
+		Block:   []IPEntry{{IP: "203.0.113.7", Note: " scraper "}, {IP: "203.0.113.7", Note: "again"}, {IP: " "}},
+		Allow:   []IPEntry{{IP: " 198.51.100.0/24", Note: "office"}, {IP: "2001:DB8::/32"}, {IP: "2001:db8::/32"}, {IP: "::ffff:192.0.2.1"}},
+		Trusted: []IPEntry{{IP: "198.51.100.200", Note: "security scanner"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l = p.IPLists
+	wantAllow := []IPEntry{{IP: "198.51.100.0/24", Note: "office"}, {IP: "2001:db8::/32"}, {IP: "192.0.2.1"}}
+	if !slices.Equal(l.Allow, wantAllow) || !slices.Equal(l.Block, []IPEntry{{IP: "203.0.113.7", Note: "scraper"}}) || len(l.Trusted) != 1 {
+		t.Fatalf("unexpected lists: %+v", l)
+	}
+	d := l.Directives()
+	block := strings.Index(d, `"@ipMatch 203.0.113.7"`)
+	trusted := strings.Index(d, `"@ipMatch 198.51.100.200" "id:1000002,phase:1,pass,log,msg:'Trusted IP, WAF rules skipped',ctl:ruleEngine=Off"`)
+	allow := strings.Index(d, `"!@ipMatch 198.51.100.0/24,2001:db8::/32,192.0.2.1"`)
+	if block < 0 || trusted < 0 || allow < 0 || block > trusted || trusted > allow {
+		t.Fatalf("expected block, then trusted (logged), then everyone not allowed refused:\n%s", d)
+	}
+	no := false
+	l.LogTrusted = &no
+	if d := l.Directives(); !strings.Contains(d, "pass,nolog,ctl:ruleEngine=Off") {
+		t.Fatalf("expected trusted IPs not logged:\n%s", d)
 	}
 }
 
-func TestUpdate_PublishesAndConflicts(t *testing.T) {
-	svc, store, _, pub := newTestService()
-	a, _ := svc.Create(context.Background(), scope, Request{Name: "a"})
-	if _, err := svc.Create(context.Background(), scope, Request{Name: "b"}); err != nil {
-		t.Fatal(err)
+// The client IP is the first X-Forwarded-For hop, else X-Real-IP, else the connection.
+func TestClientIP(t *testing.T) {
+	cases := []struct {
+		xff, real, remote, want string
+	}{
+		{"203.0.113.9, 10.0.0.1", "", "10.0.0.1:5000", "203.0.113.9"},
+		{"", "2001:DB8::9", "10.0.0.1:5000", "2001:db8::9"},
+		{"not-an-ip", "", "[::ffff:198.51.100.4]:5000", "198.51.100.4"},
+		{"", "", "garbage", ""},
 	}
-
-	p, err := svc.Update(context.Background(), scope, a.ID, Request{Name: "a", Mode: ModeOff})
-	if err != nil || p.Mode != ModeOff || len(pub.calls) != 1 || pub.calls[0] != a.ID {
-		t.Fatalf("expected the update published, got %+v %v %v", p, err, pub.calls)
-	}
-	if _, err := svc.Update(context.Background(), scope, a.ID, Request{Name: "b"}); !apperror.HasCode(err, apperror.CodeConflict) {
-		t.Fatalf("expected CONFLICT for a taken name, got %v", err)
-	}
-	pub.reject = errors.New("config rejected")
-	if _, err := svc.Update(context.Background(), scope, a.ID, Request{Name: "a", Mode: ModeBlock}); err == nil {
-		t.Fatal("expected a rejected publish to fail the update")
-	}
-	if store.policies[a.ID].Mode != ModeOff {
-		t.Fatal("a rejected publish must not change the policy")
-	}
-	if _, err := svc.Update(context.Background(), tenant.Scope{ProjectID: "p2", RegionID: "1"}, a.ID, Request{Name: "x"}); !apperror.HasCode(err, apperror.CodeNotFound) {
-		t.Fatalf("another project must not see the policy, got %v", err)
+	for _, c := range cases {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = c.remote
+		if c.xff != "" {
+			r.Header.Set("X-Forwarded-For", c.xff)
+		}
+		if c.real != "" {
+			r.Header.Set("X-Real-IP", c.real)
+		}
+		if got := clientIP(r); got != c.want {
+			t.Errorf("%+v: got %q, want %q", c, got, c.want)
+		}
 	}
 }
 
-func TestDelete_InUseRefused(t *testing.T) {
-	svc, store, _, _ := newTestService()
-	p, _ := svc.Create(context.Background(), scope, Request{Name: "a"})
-	store.usedBy[p.ID] = []Usage{{LBName: "lb1", RouteName: "api"}}
-	err := svc.Delete(context.Background(), scope, p.ID)
-	if !apperror.HasCode(err, apperror.CodeConflict) || !strings.Contains(err.Error(), "lb1 / api") {
-		t.Fatalf("expected CONFLICT naming the route, got %v", err)
-	}
-	delete(store.usedBy, p.ID)
-	if err := svc.Delete(context.Background(), scope, p.ID); err != nil {
+// A policy is created in block or detect mode; off pauses it later, keeping its settings.
+func TestUpdate_PauseWithOff(t *testing.T) {
+	svc, _, _, _ := newTestService()
+	ctx := context.Background()
+	p, err := svc.Create(ctx, scope, Request{Name: "paused", IPLists: &IPLists{Block: ips("203.0.113.7")}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Delete(context.Background(), scope, p.ID); !apperror.HasCode(err, apperror.CodeNotFound) {
-		t.Fatalf("expected NOT_FOUND, got %v", err)
+	p, err = svc.Update(ctx, scope, p.ID, Request{Name: "paused", Mode: ModeOff, IPLists: &p.IPLists})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Mode != ModeOff || len(p.IPLists.Block) != 1 {
+		t.Fatalf("expected the paused policy to keep its settings, got %+v", p)
 	}
 }

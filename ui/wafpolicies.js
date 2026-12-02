@@ -14,8 +14,13 @@ const wafPoliciesUI = (() => {
   const MODES = [
     ['block', 'Block attacks', 'Requests the rules flag get 403. Use this once you have checked for false positives.'],
     ['detect', 'Detect only', 'Requests are only logged, never blocked. Good for trying a new policy on live traffic.'],
-    ['off', 'Off', 'No rules run for any route that uses this policy, as if it had no WAF.'],
+    ['off', 'Paused (off)', 'No rules run on routes using this policy, as if they had no WAF. Settings are kept for when you turn it back on.'],
   ];
+  // The sections a paused policy keeps but does not use: read-only until the mode changes.
+  const PAUSABLE = ['ips', 'managed', 'advanced'];
+  const pausable = inner => `<div class="notice warn sf-paused-note" hidden><strong>This policy is paused.</strong>
+      These settings are kept but not used. Set the mode to Block or Detect to change them.</div>
+    <fieldset class="sf-pausable">${inner}</fieldset>`;
   const modeLabel = m => (MODES.find(x => x[0] === m) || [m, m])[1];
 
   function esc(v) {
@@ -51,6 +56,7 @@ const wafPoliciesUI = (() => {
     if (!extra.length && !missing.length) return 'GET, HEAD, POST, OPTIONS <span class="faint">(default)</span>';
     return m.map(esc).join(', ');
   };
+  const ipText = p => ipListsUI.short(p);
   const crsText = p => p.managed_rules?.enabled ? '<span class="badge good">On</span>' : '<span class="badge">Off</span>';
   const usedText = p => (p.used_by || []).length
     ? [...new Set(p.used_by.map(u => u.lb_name))].map(esc).join(', ')
@@ -82,11 +88,12 @@ const wafPoliciesUI = (() => {
         <td>${wafBadge(p.mode)}</td>
         <td>${crsText(p)}</td>
         <td>${p.managed_rules?.enabled ? methodsText(p) : '<span class="faint">—</span>'}</td>
+        <td>${ipText(p)}</td>
         <td class="num">${ruleLines(p)}</td>
         <td>${usedText(p)}</td>
       </tr>`).join('');
     renderInto(seq, head + `<div class="card card-flush"><div class="table-wrap"><table class="table">
-      <thead><tr><th>Name</th><th>Mode</th><th>OWASP Core Rule Set</th><th>Allowed methods</th><th class="num">Custom rules</th><th>Used by</th></tr></thead>
+      <thead><tr><th>Name</th><th>Mode</th><th>OWASP Core Rule Set</th><th>Allowed methods</th><th>IP lists</th><th class="num">Custom rules</th><th>Used by</th></tr></thead>
       <tbody>${rows}</tbody></table></div></div>`);
   }
 
@@ -109,7 +116,8 @@ const wafPoliciesUI = (() => {
         `${p.description ? esc(p.description) + ' · ' : ''}<span class="mono">${esc(p.id)}</span> · updated ${ago(p.updated_at)}`,
         `<a class="btn" href="#/waf-policies/${enc(p.id)}/edit">${icon.edit}Edit</a>
          <button class="btn btn-danger" data-act="delete">${icon.trash}Delete</button>`)}
-      ${p.mode === 'off' ? '<div class="notice warn"><strong>This policy is off.</strong> Routes that use it run no WAF rules.</div>' : ''}
+      ${p.mode === 'off' ? `<div class="notice warn"><strong>This policy is paused.</strong> Routes that use it run no WAF rules. Its settings are kept:
+          <a href="#/waf-policies/${enc(p.id)}/edit?section=mode">set the mode to Block or Detect</a> to turn it back on.</div>` : ''}
       <div class="grid grid-2">
         <div class="card">
           <div class="card-head"><span class="card-title">Mode</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=mode">Change</a></div>
@@ -126,6 +134,10 @@ const wafPoliciesUI = (() => {
             <dt>Other methods</dt><dd>Blocked (403)${p.mode === 'detect' ? ' <span class="faint">once the mode is Block</span>' : ''}</dd>` : ''}
           </dl>
         </div>
+      </div>
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head"><span class="card-title">IP lists</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=ips">Change</a></div>
+        ${ipListsUI.details(ipListsUI.of(p), p.mode === 'off')}
       </div>
       <div class="card" style="margin-bottom:16px">
         <div class="card-head"><span class="card-title">Advanced: custom rules</span><span class="card-sub">SecLang, run after the managed rules</span></div>
@@ -153,8 +165,9 @@ const wafPoliciesUI = (() => {
 
   // --- Page: create / edit ---------------------------------------------------------
 
-  // The form's sections. Steps 2+ of the WAF work add IP lists, a rule builder and exclusions.
-  function sections() {
+  // The form's sections. Later steps of the WAF work add a rule builder and exclusions.
+  // A new policy is created in block or detect mode: off only pauses a policy that exists.
+  function sections(editing) {
     return [
       {
         key: 'basics', title: 'Name',
@@ -176,21 +189,29 @@ const wafPoliciesUI = (() => {
         key: 'mode', title: 'Mode',
         sub: 'What the WAF does with a request its rules flag, on every route that uses this policy.',
         html: s => `<div class="option-cards" role="radiogroup" aria-label="Mode">
-            ${MODES.map(([v, l, d]) => `<label class="option-card"><input type="radio" name="mode" value="${v}" ${s.mode === v ? 'checked' : ''} />
+            ${MODES.filter(([v]) => editing || v !== 'off').map(([v, l, d]) => `<label class="option-card"><input type="radio" name="mode" value="${v}" ${s.mode === v ? 'checked' : ''} />
               <span class="option-card-body"><span class="option-card-title">${esc(l)}</span><span class="option-card-text">${esc(d)}</span></span></label>`).join('')}
           </div>`,
         read: (el, s) => { s.mode = el.querySelector('[name=mode]:checked')?.value || 'block'; },
         summary: s => `<dl class="dl"><dt>Mode</dt><dd>${wafBadge(s.mode)}</dd></dl>`,
       },
       {
+        key: 'ips', title: 'IP lists',
+        sub: 'Who reaches the routes that use this policy. Checked before every other rule.',
+        html: s => pausable(ipListsUI.html(s.ip_lists)),
+        init: el => ipListsUI.init(el),
+        read: (el, s) => { s.ip_lists = ipListsUI.read(el); },
+        summary: s => ipListsUI.details(s.ip_lists),
+      },
+      {
         key: 'managed', title: 'Managed rules',
         sub: 'The OWASP Core Rule Set catches SQL injection, cross-site scripting, path traversal, scanners and more, with no rules to write.',
-        html: s => `
+        html: s => pausable(`
           <label class="checkbox"><input type="checkbox" name="crs" ${s.managed_rules.enabled ? 'checked' : ''} /> Use the OWASP Core Rule Set (recommended)</label>
           <div class="field waf-methods"><span class="field-label">Allowed HTTP methods</span>
             <div class="choice-group">${METHODS.map(m => `<label class="choice"><input type="checkbox" name="method" value="${m}" ${s.managed_rules.allowed_methods.includes(m) ? 'checked' : ''} /><span>${m}</span></label>`).join('')}</div>
             <span class="field-hint">Any other method is blocked (403). The Core Rule Set allows GET, HEAD, POST and OPTIONS by default; tick PUT, PATCH and DELETE for a REST API. TRACE and CONNECT are never allowed.</span>
-          </div>`,
+          </div>`),
         init: el => {
           const crs = el.querySelector('[name=crs]');
           const sync = () => { el.querySelector('.waf-methods').hidden = !crs.checked; };
@@ -209,10 +230,10 @@ const wafPoliciesUI = (() => {
       {
         key: 'advanced', title: 'Advanced',
         sub: 'Your own rules in SecLang, the ModSecurity rule language, run after the managed rules. Leave empty if you do not need them.',
-        html: s => `
+        html: s => pausable(`
           <label class="field"><span class="field-label">Custom rules <span class="faint">(optional)</span></span>
             <textarea class="textarea" name="directives" rows="8" spellcheck="false" placeholder='SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"'>${esc(s.custom_directives)}</textarea>
-            <span class="field-hint">Give each rule its own id. Saving loads the rules in the same WAF the load balancer runs and refuses them if they do not load. Include, file and log directives, and SecRuleEngine (use the Mode step), are not allowed.</span></label>`,
+            <span class="field-hint">Give each rule its own id. Saving loads the rules in the same WAF the load balancer runs and refuses them if they do not load. Include, file and log directives, and SecRuleEngine (use the Mode step), are not allowed.</span></label>`),
         read: (el, s) => { s.custom_directives = el.querySelector('[name=directives]').value.trim(); },
         summary: s => s.custom_directives ? `<pre class="code" style="max-height:160px">${esc(s.custom_directives)}</pre>` : '<p class="faint">No custom rules.</p>',
       },
@@ -229,8 +250,10 @@ const wafPoliciesUI = (() => {
       ...(editing ? [{ label: existing.name, href: `#/waf-policies/${enc(id)}` }, { label: 'Edit' }] : [{ label: 'New WAF policy' }])]);
     const state = existing
       ? { name: existing.name, description: existing.description || '', mode: existing.mode, custom_directives: existing.custom_directives || '',
-          managed_rules: { enabled: existing.managed_rules?.enabled, allowed_methods: [...(existing.managed_rules?.allowed_methods || DEFAULT_METHODS)] } }
-      : { name: '', description: '', mode: 'block', custom_directives: '', managed_rules: { enabled: true, allowed_methods: [...DEFAULT_METHODS] } };
+          managed_rules: { enabled: existing.managed_rules?.enabled, allowed_methods: [...(existing.managed_rules?.allowed_methods || DEFAULT_METHODS)] },
+          ip_lists: ipListsUI.of(existing) }
+      : { name: '', description: '', mode: 'block', custom_directives: '', managed_rules: { enabled: true, allowed_methods: [...DEFAULT_METHODS] },
+          ip_lists: ipListsUI.empty() };
     const back = editing ? `#/waf-policies/${enc(id)}` : '#/waf-policies';
 
     if (!renderInto(seq, `${pageHead(editing ? `Edit ${esc(existing.name)}` : 'Create WAF policy',
@@ -242,22 +265,24 @@ const wafPoliciesUI = (() => {
 
     const sf = sectionForm.mount(document.getElementById('waf-form'), {
       mode: editing ? 'edit' : 'create',
-      sections: sections(),
+      sections: sections(editing),
       state,
       submitLabel: editing ? 'Save and publish' : 'Create WAF policy',
       cancelHref: back,
-      errorSection: msg => /custom_directives|rules do not load|^line \d/i.test(msg) ? 'advanced'
+      errorSection: msg => /ip_lists/.test(msg) ? 'ips'
+        : /custom_directives|rules do not load|^line \d/i.test(msg) ? 'advanced'
         : /allowed_methods/.test(msg) ? 'managed'
           : /mode/.test(msg) ? 'mode'
             : /name|description/.test(msg) ? 'basics' : '',
       onSubmit: async s => {
-        const body = { name: s.name, description: s.description, mode: s.mode, managed_rules: s.managed_rules, custom_directives: s.custom_directives };
+        const body = { name: s.name, description: s.description, mode: s.mode, managed_rules: s.managed_rules, ip_lists: s.ip_lists, custom_directives: s.custom_directives };
         let saved;
         try {
           saved = editing ? await update(id, body) : await create(body);
         } catch (err) {
           // "custom_directives line 1: Include is not allowed: ..." reads better as "Line 1: ...".
-          throw new Error(err.message.replace(/^custom_directives:?\s*(\w)/, (_, c) => c.toUpperCase()));
+          // "ip_lists.trusted: ..." reads better as "Trusted IPs: ...".
+          throw new Error(ipListsUI.apiMessage(err.message.replace(/^custom_directives:?\s*(\w)/, (_, c) => c.toUpperCase())));
         }
         toast('good', editing ? `WAF policy "${saved.name}" saved${(saved.used_by || []).length ? ' and published to the load balancers using it' : ''}` : `WAF policy "${saved.name}" created`);
         location.hash = `#/waf-policies/${enc(saved.id)}`;
@@ -265,9 +290,24 @@ const wafPoliciesUI = (() => {
     });
     // "Change" links on the detail page open one section: #/waf-policies/{id}/edit?section=mode
     const want = new URLSearchParams(location.hash.split('?')[1] || '').get('section');
-    const at = sections().findIndex(s => s.key === want);
+    const keys = sections(editing).map(x => x.key);
+    const at = keys.indexOf(want);
     if (editing && at > 0) sf.go(at);
+
+    // A paused policy keeps its settings, read-only, with a "paused" tag in the side list.
+    const syncPaused = () => {
+      const paused = sf.form.querySelector('[name=mode]:checked')?.value === 'off';
+      PAUSABLE.forEach(k => {
+        const i = keys.indexOf(k);
+        const panel = sf.form.querySelector(`.sf-panel[data-i="${i}"]`);
+        panel.querySelector('.sf-paused-note').hidden = !paused;
+        panel.querySelector('.sf-pausable').disabled = paused;
+        sf.form.querySelector(`.sf-step[data-go="${i}"]`).classList.toggle('paused', paused);
+      });
+    };
+    sf.form.addEventListener('change', e => { if (e.target.name === 'mode') syncPaused(); });
+    syncPaused();
   }
 
-  return { list, options, modeLabel, renderList, renderDetail, renderForm };
+  return { list, options, modeLabel, ipText, renderList, renderDetail, renderForm };
 })();

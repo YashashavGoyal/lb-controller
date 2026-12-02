@@ -29,6 +29,14 @@ func normalize(req *Request) {
 		mr.AllowedMethods = methods
 		req.ManagedRules = &mr
 	}
+	if req.IPLists == nil {
+		l := DefaultIPLists()
+		req.IPLists = &l
+	} else {
+		l := *req.IPLists
+		normalizeIPLists(&l)
+		req.IPLists = &l
+	}
 	req.CustomDirectives = strings.TrimSpace(strings.ReplaceAll(req.CustomDirectives, "\r\n", "\n"))
 }
 
@@ -62,7 +70,13 @@ func validate(req *Request) error {
 	}
 	slices.SortFunc(mr.AllowedMethods, func(a, b string) int { return slices.Index(Methods, a) - slices.Index(Methods, b) })
 
-	return checkDirectives(req.CustomDirectives)
+	if err := validateIPLists(req.IPLists); err != nil {
+		return err
+	}
+	if err := checkDirectives(req.CustomDirectives); err != nil {
+		return err
+	}
+	return checkReservedIDs(req.CustomDirectives)
 }
 
 // blockedDirectives can read or write files on the load balancer VM, fetch rules from the
