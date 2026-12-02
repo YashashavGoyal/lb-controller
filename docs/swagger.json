@@ -2337,6 +2337,47 @@
                 }
             }
         },
+        "/api/v1/waf-policies/crs-rules": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Every rule an exclusion can name, with its message, category and paranoia level,\nfor the console's rule picker.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "waf-policies"
+                ],
+                "summary": "The Core Rule Set's detection rules",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "OpenStack project ID",
+                        "name": "project_id",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Region ID",
+                        "name": "region_id",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/wafpolicies.CRSRulesResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/v1/waf-policies/{waf_id}": {
             "get": {
                 "security": [
@@ -3881,6 +3922,50 @@
                 }
             }
         },
+        "wafpolicies.CRSRuleInfo": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "example": "SQL injection"
+                },
+                "id": {
+                    "type": "integer",
+                    "example": 942100
+                },
+                "level": {
+                    "description": "The paranoia level that turns the rule on (1 runs by default).",
+                    "type": "integer",
+                    "example": 1
+                },
+                "message": {
+                    "type": "string",
+                    "example": "SQL Injection Attack Detected via libinjection"
+                }
+            }
+        },
+        "wafpolicies.CRSRulesResponse": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.CRSRuleInfo"
+                    }
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Core Rule Set rules"
+                },
+                "meta": {
+                    "$ref": "#/definitions/wafpolicies.ListMeta"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
         "wafpolicies.ClientIPResponse": {
             "type": "object",
             "properties": {
@@ -3889,6 +3974,100 @@
                     "example": "198.51.100.20"
                 }
             }
+        },
+        "wafpolicies.Exclusion": {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "description": "The field's name (rule_field and field): a query or body argument (a JSON body's field\n\"content\" is json.content), a header or a cookie. Case does not matter.",
+                    "type": "string",
+                    "maxLength": 128,
+                    "example": "content"
+                },
+                "field_type": {
+                    "description": "Where the field is (rule_field and field). Default arg.",
+                    "enum": [
+                        "arg",
+                        "header",
+                        "cookie"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.FieldType"
+                        }
+                    ],
+                    "example": "arg"
+                },
+                "kind": {
+                    "enum": [
+                        "rule_field",
+                        "rule",
+                        "field",
+                        "waf"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.ExclusionKind"
+                        }
+                    ],
+                    "example": "rule_field"
+                },
+                "note": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "example": "users post code snippets"
+                },
+                "path": {
+                    "description": "Request path, with * as the only wildcard (/api/* also covers /api). Empty for every path.",
+                    "type": "string",
+                    "maxLength": 256,
+                    "example": "/blog/post"
+                },
+                "rule_id": {
+                    "description": "A Core Rule Set rule id (rule_field and rule).",
+                    "type": "integer",
+                    "example": 942100
+                }
+            }
+        },
+        "wafpolicies.ExclusionKind": {
+            "type": "string",
+            "enum": [
+                "rule_field",
+                "rule",
+                "field",
+                "waf"
+            ],
+            "x-enum-comments": {
+                "ExcludeField": "no Core Rule Set rule checks one field",
+                "ExcludeRule": "one Core Rule Set rule is skipped",
+                "ExcludeRuleField": "one Core Rule Set rule stops checking one field",
+                "ExcludeWAF": "no WAF rule runs on the path (IP lists still do)"
+            },
+            "x-enum-varnames": [
+                "ExcludeRuleField",
+                "ExcludeRule",
+                "ExcludeField",
+                "ExcludeWAF"
+            ]
+        },
+        "wafpolicies.FieldType": {
+            "type": "string",
+            "enum": [
+                "arg",
+                "header",
+                "cookie"
+            ],
+            "x-enum-comments": {
+                "FieldArg": "query string or form/JSON body argument (ARGS)",
+                "FieldCookie": "cookie (REQUEST_COOKIES)",
+                "FieldHeader": "request header (REQUEST_HEADERS)"
+            },
+            "x-enum-varnames": [
+                "FieldArg",
+                "FieldHeader",
+                "FieldCookie"
+            ]
         },
         "wafpolicies.IPEntry": {
             "type": "object",
@@ -4025,6 +4204,13 @@
                 "description": {
                     "type": "string"
                 },
+                "exclusions": {
+                    "description": "Parts of the WAF turned off to fix false positives, in order.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.Exclusion"
+                    }
+                },
                 "id": {
                     "type": "string"
                 },
@@ -4082,6 +4268,13 @@
                 "description": {
                     "type": "string",
                     "maxLength": 512
+                },
+                "exclusions": {
+                    "description": "Leave out for none.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.Exclusion"
+                    }
                 },
                 "ip_lists": {
                     "description": "Leave out for none (every list empty).",

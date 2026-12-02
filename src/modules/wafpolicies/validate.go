@@ -37,6 +37,7 @@ func normalize(req *Request) {
 		normalizeIPLists(&l)
 		req.IPLists = &l
 	}
+	req.Exclusions = normalizeExclusions(req.Exclusions)
 	req.CustomDirectives = strings.TrimSpace(strings.ReplaceAll(req.CustomDirectives, "\r\n", "\n"))
 }
 
@@ -71,6 +72,9 @@ func validate(req *Request) error {
 	slices.SortFunc(mr.AllowedMethods, func(a, b string) int { return slices.Index(Methods, a) - slices.Index(Methods, b) })
 
 	if err := validateIPLists(req.IPLists); err != nil {
+		return err
+	}
+	if err := validateExclusions(&req.Exclusions); err != nil {
 		return err
 	}
 	if err := checkDirectives(req.CustomDirectives); err != nil {

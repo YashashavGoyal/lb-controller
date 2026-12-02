@@ -956,3 +956,22 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .sf-pausable:disabled { opacity: 0.6; }
 .sf-paused-note { margin: 0 0 4px; }
 .sf-step.paused .sf-step-title::after { content: 'paused'; margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 500; background: var(--warn-soft, #fef3c7); color: var(--warn, #b45309); }
+
+/* WAF policy exclusions (ui/exclusions.js) */
+.exclusions { display: flex; flex-direction: column; gap: 12px; }
+.ex-rows { display: flex; flex-direction: column; gap: 10px; }
+.ex-rows:empty { display: none; }
+.ex-row { display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); }
+.ex-row.ex-inactive { opacity: 0.6; }
+.ex-row-head { display: flex; align-items: flex-end; gap: 8px; }
+.ex-row-head .ex-kind { flex: 1; margin: 0; }
+.ex-row > .field-hint { margin: -4px 0 0; }
+.ex-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.ex-fields .field { margin: 0; }
+.ex-fields .ex-note, .ex-fields [data-show=field] { grid-column: 1 / -1; }
+.ex-field-pair { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 6px; }
+.ex-sentence { margin: 0; font-size: 13px; }
+.ex-list { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+@media (max-width: 640px) {
+  .ex-fields { grid-template-columns: minmax(0, 1fr); }
+}

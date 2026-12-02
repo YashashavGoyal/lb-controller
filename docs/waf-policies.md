@@ -30,11 +30,12 @@ WAF policy (project + region)          Route (on a load balancer)
 | | `ip_lists.allow` | When not empty, only these IPs (and trusted ones) get in; the WAF still checks them |
 | | `ip_lists.trusted` | Always let in, and skip every WAF rule |
 | | `ip_lists.log_trusted` | Log each request from a trusted IP. Default `true` |
+| Exclusions | `exclusions` | Parts of the WAF turned off to fix false positives: one rule for one field, one rule, one field for every rule, or the whole WAF on a path. See [Exclusions](#exclusions) |
 | Advanced | `custom_directives` | Raw SecLang, after the managed rules |
 
-Coming next, each as its own section: rule-set strictness (paranoia level, anomaly threshold),
-rule exclusions for false positives, and a rule builder with templates that compile to SecLang
-(see [roadmap](roadmap.md) step 4).
+Coming next, in this order: a rule builder, rule templates that compile to SecLang, and a protection level (Relaxed / Standard / Strict /
+Very strict, see [WAF protection levels](waf-protection-levels.md)). See [roadmap](roadmap.md)
+step 4.
 
 ## Pausing a policy (mode off)
 
@@ -95,6 +96,67 @@ and checks what is logged.
   the trusted list). Your IP comes from `GET /api/v1/waf-policies/client-ip`: the first
   `X-Forwarded-For` hop, else the connection's address. It is a hint only and never grants access.
 
+## Exclusions
+
+When the Core Rule Set blocks normal requests (a false positive), an exclusion turns off only the
+part that misfires, where it misfires, and keeps everything else checked. Up to 200 per policy.
+
+| `kind` | What is turned off | Needs | Use for |
+| --- | --- | --- | --- |
+| `rule_field` | One rule stops checking one field | `rule_id`, `field` | Most false positives: the most precise fix, try it first |
+| `rule` | One rule is skipped | `rule_id` | A rule that misfires on many fields of a page |
+| `field` | No Core Rule Set rule checks one field | `field` | Random data: passwords, tokens |
+| `waf` | No WAF rule runs (Core Rule Set and custom rules) | `path` | Health checks, webhooks you trust |
+
+```json
+"exclusions": [
+  {"kind": "rule_field", "path": "/blog/post", "rule_id": 942100, "field_type": "arg", "field": "content", "note": "users post code"},
+  {"kind": "field", "field_type": "arg", "field": "password"},
+  {"kind": "waf", "path": "/health"}
+]
+```
+
+- **`path`** is optional (empty is every path) except for `waf`, where it is required and may not
+  cover every path (`/*`): pausing the policy does that. Paths work like route rules: `*` is the
+  only wildcard, `/api/*` also covers `/api`, no regex, case does not matter. A request whose
+  decoded path has a `.` or `..` segment, `//` or `\` never matches an exclusion, so
+  `/hooks/../admin` is checked as usual.
+- **`rule_id`** must be a Core Rule Set detection rule (files 911 to 944 and 950 to 956), not the
+  blocking evaluation (949110), setup or correlation rules, nor the console's own rules.
+  `GET /api/v1/waf-policies/crs-rules` lists them with their message, category and paranoia level.
+- **`field_type`** is `arg` (query string or form field; a JSON body's field is `json.content`,
+  nested `json.post.content`), `header` or `cookie`. Default `arg`. **`field`** is its name:
+  letters, digits and `_ . - [ ]`, up to 128. Case does not matter.
+- **IP lists still apply** on an excluded path: a blocked IP stays blocked.
+- **The Core Rule Set off**: `rule_field`, `rule` and `field` exclusions are kept but not compiled
+  (they name Core Rule Set rules); `waf` ones still apply to custom rules.
+- A repeated exclusion is dropped, keeping the first. Exclusions are not logged (they are not
+  refusals); the rules they leave on still log as usual.
+
+Each exclusion compiles to a rule that changes what later rules do for the request (`ctl`), after
+the IP lists and before the Core Rule Set, with ids from 1000100:
+
+```
+SecRule REQUEST_FILENAME "@rx ^/blog/post$" "id:1000100,phase:1,pass,nolog,t:none,t:urlDecodeUni,t:lowercase,chain"
+    SecRule REQUEST_FILENAME "!@rx (?:^|/)\.\.?(?:/|$)|//|\\" "t:none,t:urlDecodeUni,ctl:ruleRemoveTargetById=942100;ARGS:content"
+SecAction "id:1000101,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:password"
+```
+
+`ruleRemoveById` (kind `rule`) and `ruleEngine=Off` (kind `waf`) are used the same way. Coraza's
+`t:normalizePath` is not used: it cleans paths with the operating system's separator.
+`internal/caddy/waf_exclusions_test.go` sends requests through the compiled rules to check each
+kind, other fields and paths, case, dot segments and the block list.
+
+### In the console
+
+- An **Exclusions** section between Managed rules and Advanced, with a box per exclusion:
+  **What to skip** shows only the inputs that kind needs (path, rule, field).
+- The rule box suggests every Core Rule Set rule with its category and message.
+- Each box says what it does in a sentence, for example *On /blog/post, rule 942100 (SQL
+  injection: …) does not check argument content*, or what is wrong while you type.
+- With the Core Rule Set unticked, the boxes that need it are greyed with a note.
+- The detail page lists the sentences; the policy list counts the exclusions.
+
 ## Checks before saving
 
 1. **Directives that touch the load balancer VM are refused**: `Include`, `SecRemoteRules`,
@@ -109,12 +171,13 @@ and checks what is logged.
 Migration `000011` drops the old one-row-per-route `waf_policies` table (its rows are not
 converted), creates `waf_policies` per project and region, and adds `caddy_routes.waf_policy_id`
 (`ON DELETE RESTRICT`). Migration `000012` adds `ip_block`, `ip_allow` and `ip_trusted` (JSONB
-arrays of `{ip, note}`) and `ip_log_trusted` to `waf_policies`.
+arrays of `{ip, note}`) and `ip_log_trusted` to `waf_policies`. Migration `000013` adds
+`exclusions` (a JSONB array, checked by the controller).
 
 ## Console
 
 - **WAF policies** in the sidebar: list, detail, and a form in sections (Name, Mode, IP lists, Managed
-  rules, Advanced). Creating is step by step with a review at the end; editing opens any section
+  rules, Exclusions, Advanced). Creating is step by step with a review at the end; editing opens any section
   from the side list. The form is `ui/sectionform.js`, shared with other forms.
 - A route picks its policy in the route form's Security section and on the load balancer's
   Security tab. The route form uses the same sections form: Name, Where traffic arrives, Where

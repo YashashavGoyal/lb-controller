@@ -110,6 +110,8 @@ type Policy struct {
 	Mode         Mode         `json:"mode" enums:"block,detect,off"`
 	ManagedRules ManagedRules `json:"managed_rules"`
 	IPLists      IPLists      `json:"ip_lists"`
+	// Parts of the WAF turned off to fix false positives, in order.
+	Exclusions []Exclusion `json:"exclusions"`
 	// Raw SecLang rules, added after the managed rules (Advanced).
 	CustomDirectives string `json:"custom_directives"`
 	// The routes that use this policy (filled on list and get).
@@ -128,6 +130,8 @@ type Request struct {
 	ManagedRules *ManagedRules `json:"managed_rules,omitempty"`
 	// Leave out for none (every list empty).
 	IPLists *IPLists `json:"ip_lists,omitempty"`
+	// Leave out for none.
+	Exclusions []Exclusion `json:"exclusions,omitempty"`
 	// Raw SecLang rules (Advanced). Include, file and log directives are refused.
 	CustomDirectives string `json:"custom_directives,omitempty" example:"SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""`
 }

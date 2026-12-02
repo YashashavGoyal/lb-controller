@@ -83,7 +83,7 @@ WAF settings are WAF policies, shared in the project like target groups; a route
 | 38 | Block and detection-only modes | ✅ | Per policy: block, detect or off |
 | 39 | Custom rules | 🟡 | Raw SecLang in a policy's Advanced section, loaded before saving; Include, file and log directives refused. Still to do: a rule builder with templates |
 | 40 | IP allow and block lists | ✅ | Per policy: block, allowed (only these get in) and trusted (skip the WAF) lists of IPv4/IPv6 addresses and ranges with notes. Refusals and trusted requests are logged |
-| 41 | Rule exclusions to fix false positives | ❌ | |
+| 41 | Rule exclusions to fix false positives | ✅ | Per policy: one rule for one field, one rule, one field for every rule, or the whole WAF on a path; with a Core Rule Set rule picker |
 | 42 | Request body inspection (JSON, forms, uploads) | 🟡 | Coraza defaults are on; no settings exposed |
 
 ### Step 5: Logs and monitoring

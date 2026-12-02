@@ -17,7 +17,7 @@ const wafPoliciesUI = (() => {
     ['off', 'Paused (off)', 'No rules run on routes using this policy, as if they had no WAF. Settings are kept for when you turn it back on.'],
   ];
   // The sections a paused policy keeps but does not use: read-only until the mode changes.
-  const PAUSABLE = ['ips', 'managed', 'advanced'];
+  const PAUSABLE = ['ips', 'managed', 'exclusions', 'advanced'];
   const pausable = inner => `<div class="notice warn sf-paused-note" hidden><strong>This policy is paused.</strong>
       These settings are kept but not used. Set the mode to Block or Detect to change them.</div>
     <fieldset class="sf-pausable">${inner}</fieldset>`;
@@ -89,11 +89,12 @@ const wafPoliciesUI = (() => {
         <td>${crsText(p)}</td>
         <td>${p.managed_rules?.enabled ? methodsText(p) : '<span class="faint">—</span>'}</td>
         <td>${ipText(p)}</td>
+        <td class="num">${exclusionsUI.short(p)}</td>
         <td class="num">${ruleLines(p)}</td>
         <td>${usedText(p)}</td>
       </tr>`).join('');
     renderInto(seq, head + `<div class="card card-flush"><div class="table-wrap"><table class="table">
-      <thead><tr><th>Name</th><th>Mode</th><th>OWASP Core Rule Set</th><th>Allowed methods</th><th>IP lists</th><th class="num">Custom rules</th><th>Used by</th></tr></thead>
+      <thead><tr><th>Name</th><th>Mode</th><th>OWASP Core Rule Set</th><th>Allowed methods</th><th>IP lists</th><th class="num">Exclusions</th><th class="num">Custom rules</th><th>Used by</th></tr></thead>
       <tbody>${rows}</tbody></table></div></div>`);
   }
 
@@ -140,6 +141,10 @@ const wafPoliciesUI = (() => {
         ${ipListsUI.details(ipListsUI.of(p), p.mode === 'off')}
       </div>
       <div class="card" style="margin-bottom:16px">
+        <div class="card-head"><span class="card-title">Exclusions</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=exclusions">Change</a></div>
+        ${exclusionsUI.details(exclusionsUI.of(p), crsOn, p.mode === 'off')}
+      </div>
+      <div class="card" style="margin-bottom:16px">
         <div class="card-head"><span class="card-title">Advanced: custom rules</span><span class="card-sub">SecLang, run after the managed rules</span></div>
         ${(p.custom_directives || '').trim() ? `<pre class="code" style="max-height:280px">${esc(p.custom_directives)}</pre>` : '<p class="faint">None.</p>'}
       </div>
@@ -165,7 +170,7 @@ const wafPoliciesUI = (() => {
 
   // --- Page: create / edit ---------------------------------------------------------
 
-  // The form's sections. Later steps of the WAF work add a rule builder and exclusions.
+  // The form's sections. A later step of the WAF work adds a rule builder.
   // A new policy is created in block or detect mode: off only pauses a policy that exists.
   function sections(editing) {
     return [
@@ -228,6 +233,14 @@ const wafPoliciesUI = (() => {
           ${s.managed_rules.enabled ? `<dt>Allowed methods</dt><dd>${s.managed_rules.allowed_methods.map(esc).join(', ')}</dd>` : ''}</dl>`,
       },
       {
+        key: 'exclusions', title: 'Exclusions',
+        sub: 'Fix false positives: turn off one rule, one field or the whole WAF where it blocks normal requests, and keep everything else checked. Leave empty if nothing is blocked by mistake.',
+        html: s => pausable(exclusionsUI.html(s.exclusions)),
+        init: el => exclusionsUI.init(el),
+        read: (el, s) => { s.exclusions = exclusionsUI.read(el); },
+        summary: s => exclusionsUI.details(s.exclusions, s.managed_rules.enabled),
+      },
+      {
         key: 'advanced', title: 'Advanced',
         sub: 'Your own rules in SecLang, the ModSecurity rule language, run after the managed rules. Leave empty if you do not need them.',
         html: s => pausable(`
@@ -251,9 +264,9 @@ const wafPoliciesUI = (() => {
     const state = existing
       ? { name: existing.name, description: existing.description || '', mode: existing.mode, custom_directives: existing.custom_directives || '',
           managed_rules: { enabled: existing.managed_rules?.enabled, allowed_methods: [...(existing.managed_rules?.allowed_methods || DEFAULT_METHODS)] },
-          ip_lists: ipListsUI.of(existing) }
+          ip_lists: ipListsUI.of(existing), exclusions: exclusionsUI.of(existing) }
       : { name: '', description: '', mode: 'block', custom_directives: '', managed_rules: { enabled: true, allowed_methods: [...DEFAULT_METHODS] },
-          ip_lists: ipListsUI.empty() };
+          ip_lists: ipListsUI.empty(), exclusions: [] };
     const back = editing ? `#/waf-policies/${enc(id)}` : '#/waf-policies';
 
     if (!renderInto(seq, `${pageHead(editing ? `Edit ${esc(existing.name)}` : 'Create WAF policy',
@@ -270,19 +283,20 @@ const wafPoliciesUI = (() => {
       submitLabel: editing ? 'Save and publish' : 'Create WAF policy',
       cancelHref: back,
       errorSection: msg => /ip_lists/.test(msg) ? 'ips'
+        : /^exclusion/i.test(msg) ? 'exclusions'
         : /custom_directives|rules do not load|^line \d/i.test(msg) ? 'advanced'
         : /allowed_methods/.test(msg) ? 'managed'
           : /mode/.test(msg) ? 'mode'
             : /name|description/.test(msg) ? 'basics' : '',
       onSubmit: async s => {
-        const body = { name: s.name, description: s.description, mode: s.mode, managed_rules: s.managed_rules, ip_lists: s.ip_lists, custom_directives: s.custom_directives };
+        const body = { name: s.name, description: s.description, mode: s.mode, managed_rules: s.managed_rules, ip_lists: s.ip_lists, exclusions: s.exclusions, custom_directives: s.custom_directives };
         let saved;
         try {
           saved = editing ? await update(id, body) : await create(body);
         } catch (err) {
           // "custom_directives line 1: Include is not allowed: ..." reads better as "Line 1: ...".
           // "ip_lists.trusted: ..." reads better as "Trusted IPs: ...".
-          throw new Error(ipListsUI.apiMessage(err.message.replace(/^custom_directives:?\s*(\w)/, (_, c) => c.toUpperCase())));
+          throw new Error(exclusionsUI.apiMessage(ipListsUI.apiMessage(err.message.replace(/^custom_directives:?\s*(\w)/, (_, c) => c.toUpperCase()))));
         }
         toast('good', editing ? `WAF policy "${saved.name}" saved${(saved.used_by || []).length ? ' and published to the load balancers using it' : ''}` : `WAF policy "${saved.name}" created`);
         location.hash = `#/waf-policies/${enc(saved.id)}`;

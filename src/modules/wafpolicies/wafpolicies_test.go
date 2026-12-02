@@ -179,6 +179,24 @@ func TestCreate_Invalid(t *testing.T) {
 		"long note":         {Name: "a", IPLists: &IPLists{Block: []IPEntry{{IP: "1.2.3.4", Note: strings.Repeat("n", 129)}}}},
 		"note line break":   {Name: "a", IPLists: &IPLists{Block: []IPEntry{{IP: "1.2.3.4", Note: "a\nb"}}}},
 		"too many ips":      {Name: "a", IPLists: &IPLists{Block: manyIPs(maxIPEntries + 1)}},
+		"exclusion kind":    exclude(Exclusion{Kind: "all"}),
+		"unknown rule":      exclude(Exclusion{Kind: ExcludeRule, RuleID: 123}),
+		"blocking rule":     exclude(Exclusion{Kind: ExcludeRule, RuleID: 949110}),
+		"own ip rule":       exclude(Exclusion{Kind: ExcludeRule, RuleID: 1000001}),
+		"rule missing":      exclude(Exclusion{Kind: ExcludeRuleField, Field: "q"}),
+		"field missing":     exclude(Exclusion{Kind: ExcludeRuleField, RuleID: 942100}),
+		"rule with field":   exclude(Exclusion{Kind: ExcludeRule, RuleID: 942100, Field: "q"}),
+		"field with rule":   exclude(Exclusion{Kind: ExcludeField, RuleID: 942100, Field: "q"}),
+		"bad field":         exclude(Exclusion{Kind: ExcludeField, Field: "a b"}),
+		"bad field type":    exclude(Exclusion{Kind: ExcludeField, Field: "q", FieldType: "body"}),
+		"waf no path":       exclude(Exclusion{Kind: ExcludeWAF}),
+		"waf every path":    exclude(Exclusion{Kind: ExcludeWAF, Path: "/*"}),
+		"waf with rule":     exclude(Exclusion{Kind: ExcludeWAF, Path: "/health", RuleID: 942100}),
+		"regex path":        exclude(Exclusion{Kind: ExcludeWAF, Path: "/api/.*"}),
+		"path no slash":     exclude(Exclusion{Kind: ExcludeWAF, Path: "health"}),
+		"path quote":        exclude(Exclusion{Kind: ExcludeWAF, Path: `/a"b`}),
+		"path query":        exclude(Exclusion{Kind: ExcludeWAF, Path: "/a?b=1"}),
+		"exclusion note":    exclude(Exclusion{Kind: ExcludeWAF, Path: "/a", Note: "a\nb"}),
 	}
 	for name, req := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -193,6 +211,83 @@ func TestCreate_Invalid(t *testing.T) {
 				t.Fatal("a refused policy must not be saved")
 			}
 		})
+	}
+}
+
+func exclude(e ...Exclusion) Request { return Request{Name: "a", Exclusions: e} }
+
+func TestCreate_Exclusions(t *testing.T) {
+	svc, _, _, _ := newTestService()
+	p, err := svc.Create(context.Background(), scope, Request{Name: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Exclusions == nil || len(p.Exclusions) != 0 {
+		t.Fatalf("expected no exclusions, got %+v", p.Exclusions)
+	}
+
+	p, err = svc.Create(context.Background(), scope, exclude(
+		Exclusion{Kind: " Rule_Field ", Path: " /blog/post ", RuleID: 942100, Field: " content ", Note: " code snippets "},
+		Exclusion{Kind: ExcludeRuleField, Path: "/blog/post", RuleID: 942100, Field: "CONTENT"}, // repeat
+		Exclusion{Kind: ExcludeField, FieldType: "Header", Field: "X-Token"},
+		Exclusion{Kind: ExcludeWAF, Path: "/health"},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Exclusion{
+		{Kind: ExcludeRuleField, Path: "/blog/post", RuleID: 942100, FieldType: FieldArg, Field: "content", Note: "code snippets"},
+		{Kind: ExcludeField, FieldType: FieldHeader, Field: "X-Token"},
+		{Kind: ExcludeWAF, Path: "/health"},
+	}
+	if !slices.Equal(p.Exclusions, want) {
+		t.Fatalf("expected trimmed exclusions without the repeat, got %+v", p.Exclusions)
+	}
+
+	d := ExclusionDirectives(p.Exclusions, true)
+	for _, s := range []string{
+		`SecRule REQUEST_FILENAME "@rx ^/blog/post$" "id:1000100,phase:1,pass,nolog,t:none,t:urlDecodeUni,t:lowercase,chain"`,
+		`"t:none,t:urlDecodeUni,ctl:ruleRemoveTargetById=942100;ARGS:content"`,
+		`SecAction "id:1000101,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;REQUEST_HEADERS:X-Token"`,
+		`"@rx ^/health$" "id:1000102,`,
+	} {
+		if !strings.Contains(d, s) {
+			t.Fatalf("expected %s in:\n%s", s, d)
+		}
+	}
+	if d := ExclusionDirectives(p.Exclusions, false); strings.Contains(d, "942100") || strings.Contains(d, "X-Token") || !strings.Contains(d, "ruleEngine=Off") {
+		t.Fatalf("expected only the waf exclusion without the Core Rule Set:\n%s", d)
+	}
+}
+
+func TestPathRegex(t *testing.T) {
+	cases := map[string]string{
+		"/health":      `^/health$`,
+		"/API/*":       `^/api(/.*)?$`,
+		"*.png":        `^.*\.png$`,
+		"/a/*/b":       `^/a/.*/b$`,
+		"/v1/(beta)|x": `^/v1/\(beta\)\|x$`,
+	}
+	for in, want := range cases {
+		if got := pathRegex(in); got != want {
+			t.Errorf("pathRegex(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestCRSRules(t *testing.T) {
+	rules := CRSRules()
+	if len(rules) < 200 {
+		t.Fatalf("expected the Core Rule Set's detection rules, got %d", len(rules))
+	}
+	r, ok := CRSRule(942100)
+	if !ok || r.Category != "SQL injection" || r.Level != 1 || r.Message == "" {
+		t.Fatalf("unexpected 942100: %+v", r)
+	}
+	for _, id := range []int{949110, 959100, 980170, 901001, 900200} {
+		if _, ok := CRSRule(id); ok {
+			t.Errorf("%d is not a detection rule", id)
+		}
 	}
 }
 

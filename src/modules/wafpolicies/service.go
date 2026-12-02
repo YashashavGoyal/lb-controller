@@ -93,6 +93,7 @@ func (s *Service) build(p *Policy, req Request) error {
 	}
 	p.Name, p.Description, p.Mode = req.Name, req.Description, req.Mode
 	p.ManagedRules, p.IPLists, p.CustomDirectives = *req.ManagedRules, *req.IPLists, req.CustomDirectives
+	p.Exclusions = req.Exclusions
 	p.UpdatedAt = time.Now().UTC()
 	if err := s.checker.CheckWAFPolicy(p); err != nil {
 		return apperror.Validation("the WAF rules do not load: " + err.Error())

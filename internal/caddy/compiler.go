@@ -200,6 +200,8 @@ func compileWAF(p *wafpolicies.Policy) *WAFHandler {
 	sb.WriteString("Include @coraza.conf-recommended\n")
 	// IP lists before every other rule: a blocked IP is refused, and a trusted one skips the rest.
 	sb.WriteString(p.IPLists.Directives())
+	// Exclusions next: they change what the rules after them do for a request (IP lists still apply).
+	sb.WriteString(wafpolicies.ExclusionDirectives(p.Exclusions, p.ManagedRules.Enabled))
 	if mr := p.ManagedRules; mr.Enabled {
 		sb.WriteString("Include @crs-setup.conf.example\n")
 		if !slices.Equal(mr.AllowedMethods, wafpolicies.DefaultMethods) {

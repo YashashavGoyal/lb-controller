@@ -17,6 +17,7 @@ type testWAF struct {
 	coraza.WAF
 	mu   sync.Mutex
 	logs []string
+	ids  []int // ids of the logged rules of the last request
 }
 
 func newTestWAF(t *testing.T, p *wafpolicies.Policy) *testWAF {
@@ -27,6 +28,7 @@ func newTestWAF(t *testing.T, p *wafpolicies.Policy) *testWAF {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			w.logs = append(w.logs, m.Message())
+			w.ids = append(w.ids, m.Rule().ID())
 		})
 	waf, err := coraza.NewWAF(cfg)
 	if err != nil {
@@ -40,7 +42,7 @@ func newTestWAF(t *testing.T, p *wafpolicies.Policy) *testWAF {
 // it gets through) and the messages logged for it.
 func (w *testWAF) send(ip, uri string) (int, []string) {
 	w.mu.Lock()
-	w.logs = nil
+	w.logs, w.ids = nil, nil
 	w.mu.Unlock()
 	tx := w.NewTransaction()
 	tx.ProcessConnection(ip, 40000, "10.0.0.10", 80)

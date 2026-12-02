@@ -44,6 +44,7 @@ func MountRoutes(r chi.Router, h *Handler) {
 		r.Get("/", h.List)
 		r.Post("/", h.Create)
 		r.Get("/client-ip", h.ClientIP)
+		r.Get("/crs-rules", h.CRSRules)
 		r.Get("/{waf_id}", h.Get)
 		r.Put("/{waf_id}", h.Update)
 		r.Delete("/{waf_id}", h.Delete)
@@ -235,6 +236,31 @@ func clientIP(r *http.Request) string {
 		}
 	}
 	return ""
+}
+
+// CRSRulesResponse is the body of GET /api/v1/waf-policies/crs-rules, for the Swagger docs.
+type CRSRulesResponse struct {
+	Success bool          `json:"success" example:"true"`
+	Message string        `json:"message" example:"Core Rule Set rules"`
+	Data    []CRSRuleInfo `json:"data"`
+	Meta    ListMeta      `json:"meta"`
+}
+
+// CRSRules godoc
+//
+//	@Summary		The Core Rule Set's detection rules
+//	@Description	Every rule an exclusion can name, with its message, category and paranoia level,
+//	@Description	for the console's rule picker.
+//	@Tags			waf-policies
+//	@Produce		json
+//	@Param			project_id	query		string	true	"OpenStack project ID"
+//	@Param			region_id	query		string	true	"Region ID"
+//	@Success		200			{object}	CRSRulesResponse
+//	@Security		BearerAuth
+//	@Router			/api/v1/waf-policies/crs-rules [get]
+func (h *Handler) CRSRules(w http.ResponseWriter, r *http.Request) {
+	list := CRSRules()
+	response.WriteOK(w, "Core Rule Set rules", list, ListMeta{Count: len(list)})
 }
 
 // Delete godoc
