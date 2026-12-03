@@ -156,6 +156,7 @@ func TestCreate_Invalid(t *testing.T) {
 		"no methods":        {Name: "a", ManagedRules: &ManagedRules{Enabled: true}},
 		"trace":             {Name: "a", ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "TRACE"}}},
 		"method twice":      {Name: "a", ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "get"}}},
+		"bad protection":    {Name: "a", ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{"GET"}, Protection: "paranoid"}},
 		"include":           {Name: "a", CustomDirectives: "Include /etc/passwd"},
 		"include lowercase": {Name: "a", CustomDirectives: "# ok\n  include @owasp_crs/*.conf"},
 		"audit log":         {Name: "a", CustomDirectives: "SecAuditLog /tmp/x"},
@@ -476,5 +477,36 @@ func TestUpdate_PauseWithOff(t *testing.T) {
 	}
 	if p.Mode != ModeOff || len(p.IPLists.Block) != 1 {
 		t.Fatalf("expected the paused policy to keep its settings, got %+v", p)
+	}
+}
+
+func TestCreate_Protection(t *testing.T) {
+	svc, _, _, _ := newTestService()
+	p, err := svc.Create(context.Background(), scope, Request{Name: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.ManagedRules.Protection != ProtectionStandard || p.ManagedRules.ProtectionPreview {
+		t.Fatalf("expected standard without preview, got %+v", p.ManagedRules)
+	}
+	// Left out inside managed_rules: standard. Case and spaces tidied.
+	for in, want := range map[Protection]Protection{"": ProtectionStandard, " Very_Strict ": ProtectionVeryStrict, "relaxed": ProtectionRelaxed} {
+		p, err := svc.Create(context.Background(), scope, Request{Name: "p" + strings.TrimSpace(string(in)),
+			ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{"GET"}, Protection: in, ProtectionPreview: true}})
+		if err != nil {
+			t.Fatalf("%q: %v", in, err)
+		}
+		if p.ManagedRules.Protection != want || !p.ManagedRules.ProtectionPreview {
+			t.Fatalf("%q: got %+v, want %s with preview", in, p.ManagedRules, want)
+		}
+	}
+}
+
+func TestProtectionSettings(t *testing.T) {
+	want := map[Protection][2]int{ProtectionRelaxed: {1, 10}, ProtectionStandard: {1, 5}, ProtectionStrict: {2, 5}, ProtectionVeryStrict: {3, 5}}
+	for _, p := range Protections {
+		if l, th := p.Settings(); [2]int{l, th} != want[p] {
+			t.Errorf("%s: got %d/%d, want %v", p, l, th, want[p])
+		}
 	}
 }

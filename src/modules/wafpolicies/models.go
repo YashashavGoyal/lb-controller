@@ -45,11 +45,49 @@ type ManagedRules struct {
 	Enabled bool `json:"enabled" example:"true"`
 	// Methods the Core Rule Set lets through; any other gets blocked (rule 911100).
 	AllowedMethods []string `json:"allowed_methods" enums:"GET,HEAD,POST,OPTIONS,PUT,PATCH,DELETE" example:"GET,HEAD,POST,OPTIONS"`
+	// How strict the Core Rule Set is. Default standard.
+	Protection Protection `json:"protection" enums:"relaxed,standard,strict,very_strict" example:"standard"`
+	// Also run the next level's rules, logging what they would block without blocking it.
+	ProtectionPreview bool `json:"protection_preview" example:"false"`
 }
 
 // DefaultManagedRules is used when a request leaves managed_rules out.
 func DefaultManagedRules() ManagedRules {
-	return ManagedRules{Enabled: true, AllowedMethods: append([]string(nil), DefaultMethods...)}
+	return ManagedRules{Enabled: true, AllowedMethods: append([]string(nil), DefaultMethods...), Protection: ProtectionStandard}
+}
+
+// Protection is how strict the Core Rule Set is: a name for a CRS paranoia level (which rules
+// run) and inbound anomaly score threshold (how many points block a request). The map is ours,
+// so a level can be tuned here for every policy; see docs/waf-protection-levels.md.
+type Protection string
+
+const (
+	ProtectionRelaxed    Protection = "relaxed"     // level 1, blocks at 10: two serious matches
+	ProtectionStandard   Protection = "standard"    // level 1, blocks at 5: the CRS defaults
+	ProtectionStrict     Protection = "strict"      // level 2, blocks at 5
+	ProtectionVeryStrict Protection = "very_strict" // level 3, blocks at 5
+)
+
+// Protections are the levels, loosest first.
+var Protections = []Protection{ProtectionRelaxed, ProtectionStandard, ProtectionStrict, ProtectionVeryStrict}
+
+// CRS defaults: what a policy gets when it sets nothing.
+const (
+	DefaultParanoiaLevel    = 1
+	DefaultAnomalyThreshold = 5
+)
+
+// Settings returns the CRS paranoia level and inbound anomaly score threshold of p.
+func (p Protection) Settings() (paranoiaLevel, threshold int) {
+	switch p {
+	case ProtectionRelaxed:
+		return 1, 10
+	case ProtectionStrict:
+		return 2, 5
+	case ProtectionVeryStrict:
+		return 3, 5
+	}
+	return DefaultParanoiaLevel, DefaultAnomalyThreshold
 }
 
 // Limits of the IP lists.

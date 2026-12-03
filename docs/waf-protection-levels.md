@@ -1,7 +1,6 @@
 # WAF protection levels
 
-> **Status: planned** (WAF step C, the last WAF step). This page describes
-> the agreed design; nothing here is built yet.
+> **Status: built** (WAF step C, the last WAF step).
 
 A WAF policy's **Managed rules** section has one setting for how strict the OWASP Core Rule Set
 (CRS) is: **Relaxed**, **Standard**, **Strict** or **Very strict**. Users pick a name; the
@@ -90,11 +89,23 @@ Raising the threshold (Relaxed) loosens the whole rule set. When one rule blocks
 an **exclusion** for that rule and path is the better fix: everything else stays as strict as it
 was.
 
-## Implementation (when built)
+## Implementation
 
-- Column `protection TEXT NOT NULL DEFAULT 'standard'` and `protection_preview BOOLEAN NOT NULL
-  DEFAULT FALSE` on `waf_policies` (schema only; the value is checked in code).
-- The compiler looks the level up and writes CRS settings 900000 (blocking paranoia level),
-  900001 (detection paranoia level) and 900110 (inbound anomaly threshold) before the CRS rules,
-  like `allowed_methods` (900200).
-- Greyed out when the Core Rule Set is off, and read-only while the policy is paused.
+- API: `managed_rules.protection` (`relaxed`, `standard`, `strict`, `very_strict`; left out or
+  empty means `standard`) and `managed_rules.protection_preview` (boolean).
+- Migration `000015` adds `crs_protection TEXT NOT NULL DEFAULT 'standard'` and
+  `crs_protection_preview BOOLEAN NOT NULL DEFAULT FALSE` to `waf_policies` (schema only; the
+  value is checked in code).
+- The map is `Protection.Settings()` in `src/modules/wafpolicies/models.go`. The compiler writes
+  CRS settings 900000 (blocking paranoia level), 900001 (detection paranoia level, preview only)
+  and 900110 (inbound anomaly threshold) after `crs-setup.conf` and before the CRS rules, like
+  `allowed_methods` (900200), and only those that differ from the CRS defaults: a Standard
+  policy without preview compiles exactly as before.
+- Tests in `internal/caddy/waf_protection_test.go` send requests through Coraza and the real CRS:
+  `select name from users` (rule 942260) passes at Standard and is blocked at Strict, `~~~~~~~~`
+  (942431) passes at Strict and is blocked at Very strict, `' OR 1=1--` (one critical match)
+  passes at Relaxed and is blocked at Standard, and `sleep(5)` (two matches) is blocked even at
+  Relaxed. With preview on, the next level's rules log without blocking.
+- Console: radio cards in the Managed rules section, greyed out when the Core Rule Set is off
+  and read-only while the policy is paused. The detail page shows "Protection: Strict
+  (previewing Very strict in logs)".

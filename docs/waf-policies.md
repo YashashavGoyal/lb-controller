@@ -26,6 +26,8 @@ WAF policy (project + region)          Route (on a load balancer)
 | Mode | `mode` | `block` (403), `detect` (log only) or `off`: paused, no rules run for routes using it and the settings are kept. A policy is created in `block` or `detect`; `off` is only for pausing one (PUT) |
 | Managed rules | `managed_rules.enabled` | OWASP Core Rule Set, on by default |
 | | `managed_rules.allowed_methods` | Methods the Core Rule Set lets through (rule 911100). Default `GET HEAD POST OPTIONS`; `PUT PATCH DELETE` can be added. TRACE and CONNECT are never allowed. Set with CRS setting 900200, before the CRS rules |
+| | `managed_rules.protection` | How strict the Core Rule Set is: `relaxed`, `standard` (default), `strict` or `very_strict`. See [WAF protection levels](waf-protection-levels.md) |
+| | `managed_rules.protection_preview` | Also run the next level's rules, logging only. Default `false` |
 | IP lists | `ip_lists.block` | Always refused (403). Wins over the other lists |
 | | `ip_lists.allow` | When not empty, only these IPs (and trusted ones) get in; the WAF still checks them |
 | | `ip_lists.trusted` | Always let in, and skip every WAF rule |
@@ -34,9 +36,7 @@ WAF policy (project + region)          Route (on a load balancer)
 | Custom rules | `custom_rules` | Rules built from conditions (field, operator, values) that block, allow or log, run in order before the managed rules. See [Custom rules](#custom-rules) |
 | Advanced | `custom_directives` | Raw SecLang, after the managed rules |
 
-Coming next: a protection level (Relaxed / Standard / Strict /
-Very strict, see [WAF protection levels](waf-protection-levels.md)). See [roadmap](roadmap.md)
-step 4.
+This is every WAF step planned; see [roadmap](roadmap.md) for what may come later.
 
 ## Pausing a policy (mode off)
 
@@ -269,7 +269,8 @@ converted), creates `waf_policies` per project and region, and adds `caddy_route
 (`ON DELETE RESTRICT`). Migration `000012` adds `ip_block`, `ip_allow` and `ip_trusted` (JSONB
 arrays of `{ip, note}`) and `ip_log_trusted` to `waf_policies`. Migration `000013` adds
 `exclusions` (a JSONB array, checked by the controller). Migration `000014` adds `custom_rules`
-(a JSONB array, checked by the controller).
+(a JSONB array, checked by the controller). Migration `000015` adds `crs_protection` (text,
+default `standard`, checked by the controller) and `crs_protection_preview` (boolean).
 
 ## Console
 

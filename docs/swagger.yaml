@@ -1119,6 +1119,21 @@ definitions:
           scanners, ...).
         example: true
         type: boolean
+      protection:
+        allOf:
+        - $ref: '#/definitions/wafpolicies.Protection'
+        description: How strict the Core Rule Set is. Default standard.
+        enum:
+        - relaxed
+        - standard
+        - strict
+        - very_strict
+        example: standard
+      protection_preview:
+        description: Also run the next level's rules, logging what they would block
+          without blocking it.
+        example: false
+        type: boolean
     type: object
   wafpolicies.Mode:
     enum:
@@ -1182,6 +1197,23 @@ definitions:
           $ref: '#/definitions/wafpolicies.Usage'
         type: array
     type: object
+  wafpolicies.Protection:
+    enum:
+    - relaxed
+    - standard
+    - strict
+    - very_strict
+    type: string
+    x-enum-comments:
+      ProtectionRelaxed: 'level 1, blocks at 10: two serious matches'
+      ProtectionStandard: 'level 1, blocks at 5: the CRS defaults'
+      ProtectionStrict: level 2, blocks at 5
+      ProtectionVeryStrict: level 3, blocks at 5
+    x-enum-varnames:
+    - ProtectionRelaxed
+    - ProtectionStandard
+    - ProtectionStrict
+    - ProtectionVeryStrict
   wafpolicies.Request:
     properties:
       custom_directives:

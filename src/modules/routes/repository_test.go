@@ -48,7 +48,7 @@ func TestRepository_Integration(t *testing.T) {
 	}
 	defer tgs.Delete(context.WithoutCancel(ctx), scope, group.ID)
 	policy := &wafpolicies.Policy{ID: "waf-repo-test", ProjectID: scope.ProjectID, RegionID: scope.RegionID, Name: "repo-test",
-		Mode: wafpolicies.ModeDetect, ManagedRules: wafpolicies.ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "PUT"}},
+		Mode: wafpolicies.ModeDetect, ManagedRules: wafpolicies.ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "PUT"}, Protection: wafpolicies.ProtectionStrict, ProtectionPreview: true},
 		IPLists: wafpolicies.IPLists{Allow: []wafpolicies.IPEntry{{IP: "198.51.100.0/24", Note: "office"}}, Block: []wafpolicies.IPEntry{{IP: "203.0.113.7"}},
 			Trusted: []wafpolicies.IPEntry{{IP: "198.51.100.20", Note: "scanner"}}, LogTrusted: new(bool)},
 		CustomDirectives: "SecRule ARGS:test \"@streq neon\" \"id:9901,deny,status:403\"", CreatedAt: now, UpdatedAt: now}
@@ -102,7 +102,7 @@ func TestRepository_Integration(t *testing.T) {
 	}
 	for _, r := range active {
 		if r.ID == testRoute.ID {
-			if p := r.WAFPolicy; p == nil || p.Mode != wafpolicies.ModeDetect || len(p.ManagedRules.AllowedMethods) != 2 || p.CustomDirectives != policy.CustomDirectives ||
+			if p := r.WAFPolicy; p == nil || p.Mode != wafpolicies.ModeDetect || len(p.ManagedRules.AllowedMethods) != 2 || p.ManagedRules.Protection != wafpolicies.ProtectionStrict || !p.ManagedRules.ProtectionPreview || p.CustomDirectives != policy.CustomDirectives ||
 				len(p.IPLists.Allow) != 1 || p.IPLists.Allow[0].Note != "office" || len(p.IPLists.Block) != 1 || p.IPLists.Block[0].IP != "203.0.113.7" ||
 				len(p.IPLists.Trusted) != 1 || p.IPLists.Trusted[0].Note != "scanner" || p.IPLists.LogsTrusted() {
 				t.Fatalf("expected the route's WAF policy loaded, got %+v", p)

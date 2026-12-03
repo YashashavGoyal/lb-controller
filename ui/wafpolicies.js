@@ -16,6 +16,18 @@ const wafPoliciesUI = (() => {
     ['detect', 'Detect only', 'Requests are only logged, never blocked. Good for trying a new policy on live traffic.'],
     ['off', 'Paused (off)', 'No rules run on routes using this policy, as if they had no WAF. Settings are kept for when you turn it back on.'],
   ];
+  // How strict the Core Rule Set is. The CRS paranoia level and anomaly threshold behind each
+  // name live in the controller (docs/waf-protection-levels.md).
+  const PROTECTIONS = [
+    ['relaxed', 'Relaxed', 'For sites with a lot of free text from users, like blogs and forums. Fewest false positives: one suspicious match is not enough to block.'],
+    ['standard', 'Standard', 'For most websites and apps. False positives are rare.'],
+    ['strict', 'Strict', 'For APIs, login pages and admin panels. Some false positives: check the logs after switching.'],
+    ['very_strict', 'Very strict', 'For payments and sensitive data. Many false positives: start in Detect mode, then add exclusions.'],
+  ];
+  const protectionLabel = v => (PROTECTIONS.find(x => x[0] === (v || 'standard')) || [v, v])[1];
+  const nextProtection = v => { const i = PROTECTIONS.findIndex(x => x[0] === (v || 'standard')); return PROTECTIONS[i + 1]?.[1]; };
+  const protectionText = mr => esc(protectionLabel(mr?.protection))
+    + (mr?.protection_preview ? ` <span class="faint">(previewing ${nextProtection(mr.protection) ? esc(nextProtection(mr.protection)) : 'level 4'} in logs)</span>` : '');
   // The sections a paused policy keeps but does not use: read-only until the mode changes.
   const PAUSABLE = ['ips', 'managed', 'exclusions', 'rules', 'advanced'];
   const pausable = inner => `<div class="notice warn sf-paused-note" hidden><strong>This policy is paused.</strong>
@@ -131,7 +143,8 @@ const wafPoliciesUI = (() => {
           <div class="card-head"><span class="card-title">Managed rules</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=managed">Change</a></div>
           <dl class="dl">
             <dt>OWASP Core Rule Set</dt><dd>${crsText(p)}</dd>
-            ${crsOn ? `<dt>Allowed methods</dt><dd>${methodsText(p)}</dd>
+            ${crsOn ? `<dt>Protection</dt><dd>${protectionText(p.managed_rules)}</dd>
+            <dt>Allowed methods</dt><dd>${methodsText(p)}</dd>
             <dt>Other methods</dt><dd>Blocked (403)${p.mode === 'detect' ? ' <span class="faint">once the mode is Block</span>' : ''}</dd>` : ''}
           </dl>
         </div>
@@ -217,24 +230,44 @@ const wafPoliciesUI = (() => {
         sub: 'The OWASP Core Rule Set catches SQL injection, cross-site scripting, path traversal, scanners and more, with no rules to write.',
         html: s => pausable(`
           <label class="checkbox"><input type="checkbox" name="crs" ${s.managed_rules.enabled ? 'checked' : ''} /> Use the OWASP Core Rule Set (recommended)</label>
+          <fieldset class="sf-pausable waf-crs-settings">
+          <div class="field"><span class="field-label">Protection level</span>
+            <div class="option-cards" role="radiogroup" aria-label="Protection level">
+              ${PROTECTIONS.map(([v, l, d]) => `<label class="option-card"><input type="radio" name="protection" value="${v}" ${(s.managed_rules.protection || 'standard') === v ? 'checked' : ''} />
+                <span class="option-card-body"><span class="option-card-title">${esc(l)}${v === 'standard' ? ' <span class="faint">(default)</span>' : ''}</span><span class="option-card-text">${esc(d)}</span></span></label>`).join('')}
+            </div>
+            <label class="checkbox"><input type="checkbox" name="protection_preview" ${s.managed_rules.protection_preview ? 'checked' : ''} /> Preview the next level in logs</label>
+            <span class="field-hint" data-k="preview-hint"></span>
+          </div>
           <div class="field waf-methods"><span class="field-label">Allowed HTTP methods</span>
             <div class="choice-group">${METHODS.map(m => `<label class="choice"><input type="checkbox" name="method" value="${m}" ${s.managed_rules.allowed_methods.includes(m) ? 'checked' : ''} /><span>${m}</span></label>`).join('')}</div>
             <span class="field-hint">Any other method is blocked (403). The Core Rule Set allows GET, HEAD, POST and OPTIONS by default; tick PUT, PATCH and DELETE for a REST API. TRACE and CONNECT are never allowed.</span>
-          </div>`),
+          </div>
+          </fieldset>`),
         init: el => {
           const crs = el.querySelector('[name=crs]');
-          const sync = () => { el.querySelector('.waf-methods').hidden = !crs.checked; };
-          crs.addEventListener('change', sync);
+          const settings = el.querySelector('.waf-crs-settings');
+          const sync = () => {
+            settings.disabled = !crs.checked; // a paused policy's outer fieldset already disables it
+            const level = el.querySelector('[name=protection]:checked')?.value;
+            const next = nextProtection(level);
+            el.querySelector('[data-k=preview-hint]').textContent = next
+              ? `Also runs the ${next} rules, logging what they would block without blocking it, so you can see what moving up would change. Uses a little more CPU.`
+              : 'Also runs the next CRS level, logging what it would block without blocking it. Very strict is the highest level offered.';
+          };
+          el.addEventListener('change', sync);
           sync();
         },
         read: (el, s) => {
           const methods = [...el.querySelectorAll('[name=method]:checked')].map(c => c.value);
           const enabled = el.querySelector('[name=crs]').checked;
           if (enabled && !methods.length) throw sectionForm.invalid('Allow at least one HTTP method.', el.querySelector('[name=method]'));
-          s.managed_rules = { enabled, allowed_methods: methods.length ? methods : DEFAULT_METHODS };
+          s.managed_rules = { enabled, allowed_methods: methods.length ? methods : DEFAULT_METHODS,
+            protection: el.querySelector('[name=protection]:checked')?.value || 'standard',
+            protection_preview: el.querySelector('[name=protection_preview]').checked };
         },
         summary: s => `<dl class="dl"><dt>OWASP Core Rule Set</dt><dd>${s.managed_rules.enabled ? 'On' : 'Off'}</dd>
-          ${s.managed_rules.enabled ? `<dt>Allowed methods</dt><dd>${s.managed_rules.allowed_methods.map(esc).join(', ')}</dd>` : ''}</dl>`,
+          ${s.managed_rules.enabled ? `<dt>Protection</dt><dd>${protectionText(s.managed_rules)}</dd><dt>Allowed methods</dt><dd>${s.managed_rules.allowed_methods.map(esc).join(', ')}</dd>` : ''}</dl>`,
       },
       {
         key: 'exclusions', title: 'Exclusions',
@@ -275,9 +308,10 @@ const wafPoliciesUI = (() => {
       ...(editing ? [{ label: existing.name, href: `#/waf-policies/${enc(id)}` }, { label: 'Edit' }] : [{ label: 'New WAF policy' }])]);
     const state = existing
       ? { name: existing.name, description: existing.description || '', mode: existing.mode, custom_directives: existing.custom_directives || '',
-          managed_rules: { enabled: existing.managed_rules?.enabled, allowed_methods: [...(existing.managed_rules?.allowed_methods || DEFAULT_METHODS)] },
+          managed_rules: { enabled: existing.managed_rules?.enabled, allowed_methods: [...(existing.managed_rules?.allowed_methods || DEFAULT_METHODS)],
+            protection: existing.managed_rules?.protection || 'standard', protection_preview: !!existing.managed_rules?.protection_preview },
           ip_lists: ipListsUI.of(existing), exclusions: exclusionsUI.of(existing), custom_rules: customRulesUI.of(existing) }
-      : { name: '', description: '', mode: 'block', custom_directives: '', managed_rules: { enabled: true, allowed_methods: [...DEFAULT_METHODS] },
+      : { name: '', description: '', mode: 'block', custom_directives: '', managed_rules: { enabled: true, allowed_methods: [...DEFAULT_METHODS], protection: 'standard', protection_preview: false },
           ip_lists: ipListsUI.empty(), exclusions: [], custom_rules: [] };
     const back = editing ? `#/waf-policies/${enc(id)}` : '#/waf-policies';
 
@@ -298,7 +332,7 @@ const wafPoliciesUI = (() => {
         : /^exclusion/i.test(msg) ? 'exclusions'
         : /^(custom_rules|rule \d)/i.test(msg) ? 'rules'
         : /custom_directives|rules do not load|^line \d/i.test(msg) ? 'advanced'
-        : /allowed_methods/.test(msg) ? 'managed'
+        : /allowed_methods|protection/.test(msg) ? 'managed'
           : /mode/.test(msg) ? 'mode'
             : /name|description/.test(msg) ? 'basics' : '',
       onSubmit: async s => {

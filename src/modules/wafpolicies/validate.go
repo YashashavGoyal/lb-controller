@@ -27,6 +27,10 @@ func normalize(req *Request) {
 			methods = append(methods, strings.ToUpper(strings.TrimSpace(m)))
 		}
 		mr.AllowedMethods = methods
+		mr.Protection = Protection(strings.ToLower(strings.TrimSpace(string(mr.Protection))))
+		if mr.Protection == "" {
+			mr.Protection = ProtectionStandard
+		}
 		req.ManagedRules = &mr
 	}
 	if req.IPLists == nil {
@@ -69,6 +73,9 @@ func validate(req *Request) error {
 		if slices.Contains(mr.AllowedMethods[:i], m) {
 			return fmt.Errorf("managed_rules.allowed_methods: %s is listed twice", m)
 		}
+	}
+	if !slices.Contains(Protections, mr.Protection) {
+		return fmt.Errorf("managed_rules.protection: invalid %q: use relaxed, standard, strict or very_strict", mr.Protection)
 	}
 	slices.SortFunc(mr.AllowedMethods, func(a, b string) int { return slices.Index(Methods, a) - slices.Index(Methods, b) })
 

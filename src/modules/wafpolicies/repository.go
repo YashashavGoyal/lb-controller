@@ -40,7 +40,7 @@ func (r *Repository) LockChanges(ctx context.Context, key string) error {
 
 const selectPolicies = `
 	SELECT id, project_id, region_id, name, description, mode, crs_enabled, allowed_methods,
-	       ip_block, ip_allow, ip_trusted, ip_log_trusted, exclusions, custom_rules, custom_directives, created_at, updated_at
+	       crs_protection, crs_protection_preview, ip_block, ip_allow, ip_trusted, ip_log_trusted, exclusions, custom_rules, custom_directives, created_at, updated_at
 	FROM waf_policies`
 
 // query runs a select of policies, with the routes using them if withUsage.
@@ -52,7 +52,8 @@ func (r *Repository) query(ctx context.Context, withUsage bool, where string, ar
 	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Policy, error) {
 		var p Policy
 		err := row.Scan(&p.ID, &p.ProjectID, &p.RegionID, &p.Name, &p.Description, &p.Mode,
-			&p.ManagedRules.Enabled, &p.ManagedRules.AllowedMethods, &p.IPLists.Block, &p.IPLists.Allow,
+			&p.ManagedRules.Enabled, &p.ManagedRules.AllowedMethods,
+			&p.ManagedRules.Protection, &p.ManagedRules.ProtectionPreview, &p.IPLists.Block, &p.IPLists.Allow,
 			&p.IPLists.Trusted, &p.IPLists.LogTrusted, &p.Exclusions, &p.CustomRules, &p.CustomDirectives, &p.CreatedAt, &p.UpdatedAt)
 		p.UsedBy = []Usage{}
 		return p, err
@@ -137,11 +138,13 @@ func (r *Repository) LBsUsing(ctx context.Context, id string) ([]string, error) 
 func (r *Repository) Insert(ctx context.Context, p *Policy) error {
 	_, err := r.db.Conn(ctx).Exec(ctx, `
 		INSERT INTO waf_policies (id, project_id, region_id, name, description, mode, crs_enabled,
-			allowed_methods, ip_block, ip_allow, ip_trusted, ip_log_trusted, exclusions, custom_rules, custom_directives, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+			allowed_methods, ip_block, ip_allow, ip_trusted, ip_log_trusted, exclusions, custom_rules, custom_directives, created_at, updated_at,
+			crs_protection, crs_protection_preview)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
 		p.ID, p.ProjectID, p.RegionID, p.Name, p.Description, string(p.Mode), p.ManagedRules.Enabled,
 		p.ManagedRules.AllowedMethods, nonNil(p.IPLists.Block), nonNil(p.IPLists.Allow), nonNil(p.IPLists.Trusted),
-		p.IPLists.LogsTrusted(), nonNil(p.Exclusions), nonNil(p.CustomRules), p.CustomDirectives, p.CreatedAt, p.UpdatedAt)
+		p.IPLists.LogsTrusted(), nonNil(p.Exclusions), nonNil(p.CustomRules), p.CustomDirectives, p.CreatedAt, p.UpdatedAt,
+		string(p.ManagedRules.Protection), p.ManagedRules.ProtectionPreview)
 	return mapErr(err)
 }
 
@@ -150,11 +153,13 @@ func (r *Repository) Update(ctx context.Context, p *Policy) error {
 	tag, err := r.db.Conn(ctx).Exec(ctx, `
 		UPDATE waf_policies SET name = $4, description = $5, mode = $6, crs_enabled = $7,
 			allowed_methods = $8, ip_block = $9, ip_allow = $10, ip_trusted = $11, ip_log_trusted = $12,
-			exclusions = $13, custom_rules = $14, custom_directives = $15, updated_at = $16
+			exclusions = $13, custom_rules = $14, custom_directives = $15, updated_at = $16,
+			crs_protection = $17, crs_protection_preview = $18
 		WHERE id = $1 AND project_id = $2 AND region_id = $3`,
 		p.ID, p.ProjectID, p.RegionID, p.Name, p.Description, string(p.Mode), p.ManagedRules.Enabled,
 		p.ManagedRules.AllowedMethods, nonNil(p.IPLists.Block), nonNil(p.IPLists.Allow), nonNil(p.IPLists.Trusted),
-		p.IPLists.LogsTrusted(), nonNil(p.Exclusions), nonNil(p.CustomRules), p.CustomDirectives, p.UpdatedAt)
+		p.IPLists.LogsTrusted(), nonNil(p.Exclusions), nonNil(p.CustomRules), p.CustomDirectives, p.UpdatedAt,
+		string(p.ManagedRules.Protection), p.ManagedRules.ProtectionPreview)
 	if err != nil {
 		return mapErr(err)
 	}

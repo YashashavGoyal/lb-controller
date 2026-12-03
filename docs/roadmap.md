@@ -79,7 +79,7 @@ WAF settings are WAF policies, shared in the project like target groups; a route
 
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 37 | OWASP Core Rule Set protection | ✅ | On by default in a policy. Allowed methods are ticked per policy (default GET, HEAD, POST, OPTIONS; PUT, PATCH, DELETE can be added) through CRS setting 900200 |
+| 37 | OWASP Core Rule Set protection | ✅ | On by default in a policy. Allowed methods are ticked per policy (default GET, HEAD, POST, OPTIONS; PUT, PATCH, DELETE can be added) through CRS setting 900200. Protection level Relaxed / Standard / Strict / Very strict (CRS paranoia level and anomaly threshold, 900000/900110), with a preview of the next level in logs (900001); see [WAF protection levels](waf-protection-levels.md) |
 | 38 | Block and detection-only modes | ✅ | Per policy: block, detect or off |
 | 39 | Custom rules | ✅ | Rule builder per policy, with 11 templates (block a path, allow a path only from some IPs, require an API key header, block attack tools, ...): conditions on path, host, method, query string, User-Agent, header, cookie, argument or client IP, joined by AND; block (403/401/404/429), allow (skip the WAF) or log; run in order before the Core Rule Set. Raw SecLang in Advanced |
 | 40 | IP allow and block lists | ✅ | Per policy: block, allowed (only these get in) and trusted (skip the WAF) lists of IPv4/IPv6 addresses and ranges with notes. Refusals and trusted requests are logged |

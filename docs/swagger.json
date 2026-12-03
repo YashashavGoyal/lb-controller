@@ -4220,6 +4220,26 @@
                     "description": "Load the OWASP Core Rule Set (SQL injection, XSS, path traversal, scanners, ...).",
                     "type": "boolean",
                     "example": true
+                },
+                "protection": {
+                    "description": "How strict the Core Rule Set is. Default standard.",
+                    "enum": [
+                        "relaxed",
+                        "standard",
+                        "strict",
+                        "very_strict"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.Protection"
+                        }
+                    ],
+                    "example": "standard"
+                },
+                "protection_preview": {
+                    "description": "Also run the next level's rules, logging what they would block without blocking it.",
+                    "type": "boolean",
+                    "example": false
                 }
             }
         },
@@ -4310,6 +4330,27 @@
                     }
                 }
             }
+        },
+        "wafpolicies.Protection": {
+            "type": "string",
+            "enum": [
+                "relaxed",
+                "standard",
+                "strict",
+                "very_strict"
+            ],
+            "x-enum-comments": {
+                "ProtectionRelaxed": "level 1, blocks at 10: two serious matches",
+                "ProtectionStandard": "level 1, blocks at 5: the CRS defaults",
+                "ProtectionStrict": "level 2, blocks at 5",
+                "ProtectionVeryStrict": "level 3, blocks at 5"
+            },
+            "x-enum-varnames": [
+                "ProtectionRelaxed",
+                "ProtectionStandard",
+                "ProtectionStrict",
+                "ProtectionVeryStrict"
+            ]
         },
         "wafpolicies.Request": {
             "type": "object",
