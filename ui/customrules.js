@@ -35,6 +35,38 @@ const customRulesUI = (() => {
   ];
   const STATUSES = [[403, '403 Forbidden'], [401, '401 Unauthorized'], [404, '404 Not Found'], [429, '429 Too Many Requests']];
   const field = f => FIELDS.find(x => x[0] === f) || [f, f, ''];
+
+  // TEMPLATES are ready-made rules for common needs. Picking one adds a normal rule card,
+  // pre-filled; the empty values are the blanks the user fills in. Nothing is stored about the
+  // template: the result is an ordinary custom rule.
+  const C = (f, operator, values = [''], name = '') => ({ field: f, name, operator, values });
+  const TEMPLATES = [
+    { key: 'block-path', title: 'Block a path', text: 'Refuse every request to a path, like /wp-admin on a site that is not WordPress.',
+      rule: { name: 'block path', action: 'block', status: 403, conditions: [C('path', 'starts_with')] } },
+    { key: 'restrict-path', title: 'Allow a path only from some IPs', text: 'Only the IPs you list reach the path, like /admin from the office. Everyone else is refused.',
+      rule: { name: 'path from allowed IPs', action: 'block', status: 403, conditions: [C('path', 'starts_with', ['/admin']), C('client_ip', 'not_in')] } },
+    { key: 'api-key', title: 'Require an API key header', text: "Refuse requests to a path that come without the header (401). The header's value is checked by your app.",
+      rule: { name: 'api key required', action: 'block', status: 401, conditions: [C('path', 'starts_with', ['/api']), C('header', 'not_exists', [], 'X-Api-Key')] } },
+    { key: 'attack-tools', title: 'Block attack tools', text: 'Refuse scanners by their User-Agent: sqlmap, nikto, nmap, nuclei, wpscan and more. Works without the Core Rule Set.',
+      rule: { name: 'attack tools', action: 'block', status: 403, conditions: [C('user_agent', 'contains',
+        ['sqlmap', 'nikto', 'nmap', 'masscan', 'zgrab', 'nuclei', 'wpscan', 'dirbuster', 'gobuster', 'ffuf', 'acunetix', 'nessus', 'havij', 'w3af', 'netsparker', 'jaeles'])] } },
+    { key: 'scripts', title: 'Block scripts and HTTP tools', text: 'Refuse curl, wget, python-requests and similar clients. Check first that none of your own API clients use them.',
+      rule: { name: 'scripts and tools', action: 'block', status: 403, conditions: [C('user_agent', 'contains',
+        ['curl/', 'wget/', 'python-requests', 'python-urllib', 'go-http-client', 'libwww-perl', 'scrapy', 'httpclient', 'okhttp', 'aiohttp'])] } },
+    { key: 'no-ua', title: 'Block requests without a User-Agent', text: 'Browsers always send one; many bots do not.',
+      rule: { name: 'no user agent', action: 'block', status: 403, conditions: [C('header', 'not_exists', [], 'User-Agent')] } },
+    { key: 'methods', title: 'Allow only some methods on a path', text: 'Refuse other methods on the path, like only GET and POST on /api.',
+      rule: { name: 'api methods', action: 'block', status: 403, conditions: [C('path', 'starts_with', ['/api']), C('method', 'not_equals', ['GET', 'POST'])] } },
+    { key: 'hide-path', title: 'Hide a path (404)', text: 'Answer 404 so the path looks like it does not exist, like /internal or /actuator.',
+      rule: { name: 'hide path', action: 'block', status: 404, conditions: [C('path', 'starts_with')] } },
+    { key: 'sensitive-files', title: 'Block sensitive files', text: 'Refuse paths to files that should never be public: .git, .env, backups and dumps.',
+      rule: { name: 'sensitive files', action: 'block', status: 404, conditions: [C('path', 'contains',
+        ['/.git', '/.env', '/.svn', '/.hg', '/.htaccess', '/.htpasswd', '/.ds_store', '.sql', '.bak', '/backup', '/wp-config.php'])] } },
+    { key: 'webhook', title: 'Let a webhook through', text: "Requests from the sender's IPs to the webhook path skip the WAF, so its payloads are not mistaken for attacks.",
+      rule: { name: 'webhook', action: 'allow', conditions: [C('path', 'starts_with', ['/hooks/']), C('client_ip', 'in')] } },
+    { key: 'watch-path', title: 'Watch a path (log only)', text: 'Log every request to a path without blocking anything, to see who uses it.',
+      rule: { name: 'watch path', action: 'log', conditions: [C('path', 'starts_with')] } },
+  ];
   const named = f => f === 'header' || f === 'cookie' || f === 'arg';
   const noValues = op => op === 'exists' || op === 'not_exists';
 
@@ -171,7 +203,15 @@ const customRulesUI = (() => {
   function html(list) {
     return `<div class="custom-rules">
       <div class="cr-rules">${list.map(ruleCard).join('')}</div>
-      <div class="ip-actions"><button class="btn btn-sm" type="button" data-act="cr-add-rule">${icon.plus}Add rule</button>
+      <div class="cr-gallery" ${list.length ? 'hidden' : ''}>
+        <div class="cr-gallery-head"><span class="field-label">Start from a template</span>
+          <button class="btn btn-ghost btn-sm" type="button" data-act="cr-close-gallery" hidden>Close</button></div>
+        <div class="cr-templates">${TEMPLATES.map(t => `<button class="cr-template" type="button" data-act="cr-template" data-key="${t.key}">
+          <span class="cr-template-title">${esc(t.title)}</span><span class="cr-template-text">${esc(t.text)}</span></button>`).join('')}</div>
+      </div>
+      <div class="ip-actions">
+        <button class="btn btn-sm" type="button" data-act="cr-add-rule">${icon.plus}<span data-k="add-label">Add rule</span></button>
+        <button class="btn btn-ghost btn-sm" type="button" data-act="cr-open-gallery">From a template</button>
         <span class="field-hint" data-k="count"></span></div>
       <details class="field-hint hint-more"><summary>How custom rules run <span class="hint-more-toggle">More</span></summary>
         <ul>
@@ -180,6 +220,7 @@ const customRulesUI = (() => {
           <li>Text is compared without regard to case. Values are plain text: no wildcards or regex.</li>
           <li>A missing header, cookie or argument "does not equal" any value, and "does not exist".</li>
           <li>In Detect mode a Block rule only logs.</li>
+          <li>A template only fills in a new rule: change it as you like before saving.</li>
           <li>To only send a path somewhere else, or answer it with a fixed page, use a route rule instead.</li>
         </ul></details>
     </div>`;
@@ -207,6 +248,8 @@ const customRulesUI = (() => {
   // init wires the editor in panel.
   function init(panel) {
     const rulesEl = panel.querySelector('.cr-rules');
+    const gallery = panel.querySelector('.cr-gallery');
+    let galleryOpen = false; // opened with "From a template" while rules exist
 
     function refresh() {
       const cards = [...rulesEl.querySelectorAll('.cr-rule')];
@@ -229,6 +272,12 @@ const customRulesUI = (() => {
       });
       panel.querySelector('[data-k=count]').textContent = cards.length ? `${cards.length} of ${MAX_RULES}` : '';
       panel.querySelector('[data-act=cr-add-rule]').disabled = cards.length >= MAX_RULES;
+      // Templates first while there is no rule; after that, one click away.
+      gallery.hidden = cards.length > 0 && !galleryOpen;
+      gallery.querySelector('[data-act=cr-close-gallery]').hidden = !cards.length;
+      panel.querySelector('[data-act=cr-open-gallery]').hidden = !gallery.hidden;
+      panel.querySelector('[data-k=add-label]').textContent = cards.length ? 'Add rule' : 'Start from a blank rule';
+      gallery.querySelectorAll('[data-act=cr-template]').forEach(b => { b.disabled = cards.length >= MAX_RULES; });
     }
 
     // Changing a condition's field or operator redraws its row, keeping what still fits.
@@ -253,6 +302,22 @@ const customRulesUI = (() => {
       if (act === 'cr-add-rule') {
         rulesEl.insertAdjacentHTML('beforeend', ruleCard());
         rulesEl.lastElementChild.querySelector('[data-k=rname]').focus();
+      }
+      if (act === 'cr-open-gallery') galleryOpen = true;
+      if (act === 'cr-close-gallery') galleryOpen = false;
+      if (act === 'cr-template') {
+        const t = TEMPLATES.find(x => x.key === e.target.closest('[data-key]').dataset.key);
+        const taken = new Set([...rulesEl.querySelectorAll('[data-k=rname]')].map(i => i.value.trim().toLowerCase()));
+        let name = t.rule.name;
+        for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${t.rule.name} ${n}`;
+        const rule = JSON.parse(JSON.stringify({ ...t.rule, name, note: '', enabled: true }));
+        rulesEl.insertAdjacentHTML('beforeend', ruleCard(rule));
+        galleryOpen = false;
+        // Focus the first blank to fill in, else the name.
+        const card = rulesEl.lastElementChild;
+        const blank = [...card.querySelectorAll('[data-k=value], [data-k=name]')].find(i => !i.closest('[hidden]') && !i.value);
+        card.scrollIntoView({ block: 'nearest' });
+        (blank || card.querySelector('[data-k=rname]')).focus();
       }
       if (act === 'cr-remove-rule' && confirmRemove(card)) card.remove();
       if (act === 'cr-up' && card.previousElementSibling) card.previousElementSibling.before(card);
@@ -322,5 +387,5 @@ const customRulesUI = (() => {
   // apiMessage rewrites "custom_rules[2] (name): ..." from the server as "Rule 3 (name): ...".
   const apiMessage = msg => msg.replace(/^custom_rules\[(\d+)\]/, (_, i) => `Rule ${+i + 1}`).replace(/^custom_rules:/, 'Custom rules:');
 
-  return { of, count, details, html, init, read, apiMessage, sentence };
+  return { of, count, details, html, init, read, apiMessage, sentence, TEMPLATES };
 })();

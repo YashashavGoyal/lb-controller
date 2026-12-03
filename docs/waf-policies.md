@@ -34,7 +34,7 @@ WAF policy (project + region)          Route (on a load balancer)
 | Custom rules | `custom_rules` | Rules built from conditions (field, operator, values) that block, allow or log, run in order before the managed rules. See [Custom rules](#custom-rules) |
 | Advanced | `custom_directives` | Raw SecLang, after the managed rules |
 
-Coming next, in this order: rule templates that fill in custom rules, and a protection level (Relaxed / Standard / Strict /
+Coming next: a protection level (Relaxed / Standard / Strict /
 Very strict, see [WAF protection levels](waf-protection-levels.md)). See [roadmap](roadmap.md)
 step 4.
 
@@ -230,6 +230,28 @@ field and operator, AND and order, every action and status, detect mode and the 
 - Each card says what it does, for example *If path starts with /api and header X-Api-Key does
   not exist → Block (401)*, or what is wrong while you type.
 - The detail page lists the rules in order; the policy list counts them.
+
+### Templates
+
+Ready-made rules for common needs, in the console only (`TEMPLATES` in `ui/customrules.js`).
+Picking one adds a normal rule card, pre-filled, with the cursor on the first blank to fill in;
+the result is an ordinary custom rule and nothing records which template it came from. While a
+policy has no custom rules the section opens on the templates, with "Start from a blank rule"
+below; once it has some, "From a template" next to "Add rule" opens them.
+
+| Template | Rule it adds |
+| --- | --- |
+| Block a path | path starts with _(blank)_ → block 403 |
+| Allow a path only from some IPs | path starts with `/admin` and client IP not in _(blank)_ → block 403 |
+| Require an API key header | path starts with `/api` and header `X-Api-Key` does not exist → block 401 |
+| Block attack tools | User-Agent contains sqlmap, nikto, nmap, masscan, zgrab, nuclei, wpscan, dirbuster, gobuster, ffuf, acunetix, nessus, havij, w3af, netsparker, jaeles → block 403 |
+| Block scripts and HTTP tools | User-Agent contains `curl/`, `wget/`, python-requests, python-urllib, go-http-client, libwww-perl, scrapy, httpclient, okhttp, aiohttp → block 403 |
+| Block requests without a User-Agent | header `User-Agent` does not exist → block 403 |
+| Allow only some methods on a path | path starts with `/api` and method is not GET or POST → block 403 |
+| Hide a path (404) | path starts with _(blank)_ → block 404 |
+| Block sensitive files | path contains `/.git`, `/.env`, `/.svn`, `/.hg`, `/.htaccess`, `/.htpasswd`, `/.ds_store`, `.sql`, `.bak`, `/backup`, `/wp-config.php` → block 404 |
+| Let a webhook through | path starts with `/hooks/` and client IP in _(blank)_ → allow |
+| Watch a path (log only) | path starts with _(blank)_ → log |
 
 ## Checks before saving
 

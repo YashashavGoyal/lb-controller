@@ -1,6 +1,6 @@
 # WAF protection levels
 
-> **Status: planned** (WAF step C, after exclusions and the rule builder). This page describes
+> **Status: planned** (WAF step C, the last WAF step). This page describes
 > the agreed design; nothing here is built yet.
 
 A WAF policy's **Managed rules** section has one setting for how strict the OWASP Core Rule Set
