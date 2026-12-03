@@ -975,3 +975,20 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 @media (max-width: 640px) {
   .ex-fields { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* WAF policy custom rules (ui/customrules.js); conditions reuse the route editor's .cond styles */
+.custom-rules { display: flex; flex-direction: column; gap: 12px; }
+.cr-rules { display: flex; flex-direction: column; gap: 12px; }
+.cr-rules:empty { display: none; }
+.cr-rule.cr-disabled > :not(.cr-head) { opacity: 0.6; }
+.cr-head { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.cr-num { align-self: center; min-width: 24px; height: 24px; border-radius: 999px; display: inline-grid; place-items: center; font-size: 12px; font-weight: 600; background: var(--surface-3, var(--border)); }
+.cr-name { flex: 1; min-width: 180px; margin: 0; }
+.cr-enabled { margin-bottom: 8px; }
+.cr-move { display: flex; gap: 4px; margin-left: auto; }
+.cr-cond .cond-head .select { width: auto; max-width: 200px; }
+.cr-values { display: flex; flex-direction: column; gap: 6px; }
+.cr-add-cond { align-self: flex-start; }
+.cr-sentence { margin: 0; font-size: 13px; }
+.cr-list { margin: 0; padding-left: 20px; display: grid; gap: 10px; }
+.cr-list .cr-sentence { margin-top: 2px; }

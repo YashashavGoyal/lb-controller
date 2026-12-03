@@ -202,6 +202,8 @@ func compileWAF(p *wafpolicies.Policy) *WAFHandler {
 	sb.WriteString(p.IPLists.Directives())
 	// Exclusions next: they change what the rules after them do for a request (IP lists still apply).
 	sb.WriteString(wafpolicies.ExclusionDirectives(p.Exclusions, p.ManagedRules.Enabled))
+	// Custom rules before the Core Rule Set, so an allow rule skips it.
+	sb.WriteString(wafpolicies.CustomRuleDirectives(p.CustomRules))
 	if mr := p.ManagedRules; mr.Enabled {
 		sb.WriteString("Include @crs-setup.conf.example\n")
 		if !slices.Equal(mr.AllowedMethods, wafpolicies.DefaultMethods) {

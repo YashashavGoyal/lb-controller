@@ -13,7 +13,7 @@ import (
 // The console's own WAF rules use IDs ReservedIDMin to ReservedIDMax; custom rules may not.
 const (
 	ReservedIDMin = 1000000
-	ReservedIDMax = 1000999
+	ReservedIDMax = 1099999
 
 	idIPBlock   = 1000001 // block list: deny
 	idIPTrusted = 1000002 // trusted list: skip every later rule

@@ -297,5 +297,5 @@ const ipListsUI = (() => {
   // apiMessage rewrites "ip_lists.trusted: ..." from the server as "Trusted IPs: ...".
   const apiMessage = msg => msg.replace(/^ip_lists\.(block|allow|trusted):/, (_, k) => `${listTitle(k)}:`);
 
-  return { of, empty, short, summary, details, html, init, read, apiMessage };
+  return { of, empty, short, summary, details, html, init, read, apiMessage, problem };
 })();

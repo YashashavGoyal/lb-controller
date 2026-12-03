@@ -931,6 +931,44 @@ definitions:
         example: 198.51.100.20
         type: string
     type: object
+  wafpolicies.CustomRule:
+    properties:
+      action:
+        allOf:
+        - $ref: '#/definitions/wafpolicies.RuleAction'
+        enum:
+        - block
+        - allow
+        - log
+        example: block
+      conditions:
+        items:
+          $ref: '#/definitions/wafpolicies.RuleCondition'
+        type: array
+      enabled:
+        default: true
+        description: A disabled rule is kept but not run. Defaults to true.
+        type: boolean
+      name:
+        description: Shown in the WAF log of the requests the rule acts on. Unique
+          in the policy.
+        example: admin only from the office
+        maxLength: 64
+        type: string
+      note:
+        maxLength: 128
+        type: string
+      status:
+        description: 'The status a block rule answers with: 403 (default), 401, 404
+          or 429.'
+        enum:
+        - 403
+        - 401
+        - 404
+        - 429
+        example: 403
+        type: integer
+    type: object
   wafpolicies.Exclusion:
     properties:
       field:
@@ -1103,6 +1141,11 @@ definitions:
       custom_directives:
         description: Raw SecLang rules, added after the managed rules (Advanced).
         type: string
+      custom_rules:
+        description: Rules built in the console, run in order before the managed rules.
+        items:
+          $ref: '#/definitions/wafpolicies.CustomRule'
+        type: array
       description:
         type: string
       exclusions:
@@ -1146,6 +1189,11 @@ definitions:
           are refused.
         example: SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"
         type: string
+      custom_rules:
+        description: Leave out for none.
+        items:
+          $ref: '#/definitions/wafpolicies.CustomRule'
+        type: array
       description:
         maxLength: 512
         type: string
@@ -1178,6 +1226,133 @@ definitions:
     required:
     - name
     type: object
+  wafpolicies.RuleAction:
+    enum:
+    - block
+    - allow
+    - log
+    type: string
+    x-enum-comments:
+      ActionAllow: 'let it through: no later WAF rule runs (the Core Rule Set included)'
+      ActionBlock: refuse it with the rule's status (403 by default)
+      ActionLog: log it and carry on
+    x-enum-varnames:
+    - ActionBlock
+    - ActionAllow
+    - ActionLog
+  wafpolicies.RuleCondition:
+    properties:
+      field:
+        allOf:
+        - $ref: '#/definitions/wafpolicies.RuleField'
+        enum:
+        - path
+        - host
+        - method
+        - query_string
+        - user_agent
+        - header
+        - cookie
+        - arg
+        - client_ip
+        example: path
+      name:
+        description: |-
+          The header, cookie or argument's name (fields header, cookie and arg). Case does not
+          matter for headers.
+        example: ""
+        maxLength: 128
+        type: string
+      operator:
+        allOf:
+        - $ref: '#/definitions/wafpolicies.RuleOperator'
+        enum:
+        - equals
+        - not_equals
+        - contains
+        - not_contains
+        - starts_with
+        - not_starts_with
+        - ends_with
+        - not_ends_with
+        - exists
+        - not_exists
+        - in
+        - not_in
+        example: starts_with
+      values:
+        description: |-
+          The values to compare with, up to 50. None for exists and not_exists. Text is compared
+          without regard to case; client_ip takes addresses and CIDR ranges; method takes methods.
+        example:
+        - /admin
+        items:
+          type: string
+        type: array
+    type: object
+  wafpolicies.RuleField:
+    enum:
+    - path
+    - host
+    - method
+    - query_string
+    - user_agent
+    - header
+    - cookie
+    - arg
+    - client_ip
+    type: string
+    x-enum-comments:
+      FieldArgNamed: one query or body argument, by name
+      FieldClientIP: the client's address
+      FieldCookieNamed: one cookie, by name
+      FieldHeaderNamed: one header, by name
+      FieldHost: Host header (a port is ignored)
+      FieldMethod: GET, POST, ...
+      FieldPath: URL path, without the query string
+      FieldQueryString: the whole query string
+      FieldUserAgent: User-Agent header
+    x-enum-varnames:
+    - FieldPath
+    - FieldHost
+    - FieldMethod
+    - FieldQueryString
+    - FieldUserAgent
+    - FieldHeaderNamed
+    - FieldCookieNamed
+    - FieldArgNamed
+    - FieldClientIP
+  wafpolicies.RuleOperator:
+    enum:
+    - equals
+    - not_equals
+    - contains
+    - not_contains
+    - starts_with
+    - not_starts_with
+    - ends_with
+    - not_ends_with
+    - exists
+    - not_exists
+    - in
+    - not_in
+    type: string
+    x-enum-comments:
+      OpIn: 'client_ip: on the list of addresses and ranges'
+      OpNotIn: 'client_ip: not on it'
+    x-enum-varnames:
+    - OpEquals
+    - OpNotEquals
+    - OpContains
+    - OpNotContains
+    - OpStartsWith
+    - OpNotStartsWith
+    - OpEndsWith
+    - OpNotEndsWith
+    - OpExists
+    - OpNotExists
+    - OpIn
+    - OpNotIn
   wafpolicies.Usage:
     properties:
       lb_id:

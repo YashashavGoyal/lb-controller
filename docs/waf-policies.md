@@ -31,9 +31,10 @@ WAF policy (project + region)          Route (on a load balancer)
 | | `ip_lists.trusted` | Always let in, and skip every WAF rule |
 | | `ip_lists.log_trusted` | Log each request from a trusted IP. Default `true` |
 | Exclusions | `exclusions` | Parts of the WAF turned off to fix false positives: one rule for one field, one rule, one field for every rule, or the whole WAF on a path. See [Exclusions](#exclusions) |
+| Custom rules | `custom_rules` | Rules built from conditions (field, operator, values) that block, allow or log, run in order before the managed rules. See [Custom rules](#custom-rules) |
 | Advanced | `custom_directives` | Raw SecLang, after the managed rules |
 
-Coming next, in this order: a rule builder, rule templates that compile to SecLang, and a protection level (Relaxed / Standard / Strict /
+Coming next, in this order: rule templates that fill in custom rules, and a protection level (Relaxed / Standard / Strict /
 Very strict, see [WAF protection levels](waf-protection-levels.md)). See [roadmap](roadmap.md)
 step 4.
 
@@ -79,8 +80,9 @@ entry repeated on its own list is dropped. Refused: hostnames, IPv6 zones (`fe80
 range with bits set after the prefix (`10.0.0.5/8`: the error suggests `10.0.0.0/8`), a range
 covering every address (`0.0.0.0/0`, `::/0`), and the same IP on two lists.
 
-They compile to SecLang rules with IDs 1000001 to 1000003. IDs 1000000 to 1000999 are reserved
-for the console's own rules, so custom rules may not use them. `internal/caddy/waf_traffic_test.go`
+They compile to SecLang rules with IDs 1000001 to 1000003. IDs 1000000 to 1099999 are reserved
+for the console's own rules (IP lists, exclusions, custom rules), so SecLang rules in Advanced
+may not use them. `internal/caddy/waf_traffic_test.go`
 sends requests through the compiled rules in the data plane's Coraza and Core Rule Set versions,
 and checks what is logged.
 
@@ -157,6 +159,78 @@ kind, other fields and paths, case, dot segments and the block list.
 - With the Core Rule Set unticked, the boxes that need it are greyed with a note.
 - The detail page lists the sentences; the policy list counts the exclusions.
 
+## Custom rules
+
+Rules built from conditions instead of SecLang. When a request meets **every** condition (AND),
+the rule's action runs. Within one condition any of its values will do (OR). Up to 100 rules,
+10 conditions per rule and 50 values per condition.
+
+```json
+"custom_rules": [
+  {"name": "office admin", "action": "allow", "conditions": [
+    {"field": "path", "operator": "starts_with", "values": ["/admin"]},
+    {"field": "client_ip", "operator": "in", "values": ["198.51.100.0/24"]}]},
+  {"name": "hide admin", "action": "block", "status": 404, "conditions": [
+    {"field": "path", "operator": "starts_with", "values": ["/admin"]}]},
+  {"name": "api key required", "action": "block", "status": 401, "note": "partners only", "conditions": [
+    {"field": "path", "operator": "starts_with", "values": ["/api"]},
+    {"field": "header", "name": "X-Api-Key", "operator": "not_exists"}]}
+]
+```
+
+| `field` | What it is | Operators |
+| --- | --- | --- |
+| `path` | URL path, without the query string (URL-decoded) | text |
+| `host` | Host header; a port is ignored | text |
+| `query_string` | The whole query string (URL-decoded) | text |
+| `user_agent` | User-Agent header | text |
+| `header`, `cookie`, `arg` | One header, cookie or argument by `name`. An argument is a query or form field; a JSON body's field is `json.name` | text, `exists`, `not_exists` |
+| `method` | GET, POST, ... | `equals`, `not_equals` |
+| `client_ip` | The client's address; values are addresses and CIDR ranges | `in`, `not_in` |
+
+Text operators: `equals`, `contains`, `starts_with`, `ends_with` and their `not_` forms.
+
+- **Text is compared without regard to case**, and values are plain text: `.`, `*`, `|` and `( )`
+  match themselves. No regex (Advanced has SecLang for that). Values may not hold quotes,
+  backslashes, line breaks or `%{`.
+- **A missing header, cookie or argument** matches `not_exists` and every `not_` operator (it does
+  not equal the value), and nothing else.
+- **Actions**: `block` answers with `status` (403 by default, or 401, 404, 429); `allow` lets the
+  request through with no later WAF rule run, the Core Rule Set included; `log` logs it and the
+  next rules still check it. Every action is logged with the rule's name
+  (`Custom rule: hide admin`). In detect mode a block only logs.
+- **Order**: rules run top to bottom, after the IP lists and exclusions and before the Core Rule
+  Set. The block list therefore always wins, and an allow rule skips the Core Rule Set. They run
+  with the Core Rule Set off too.
+- `enabled: false` keeps a rule without running it. Names are unique in the policy (letters,
+  digits, spaces and `_ . : / -`, up to 64).
+
+Each rule compiles to one chain, with ids from 1001000 (20 per rule):
+
+```
+SecRule REQUEST_FILENAME "@rx ^(?:/admin)" "id:1001000,phase:1,t:none,t:urlDecodeUni,t:lowercase,pass,log,msg:'Custom rule: office admin (allowed, WAF rules skipped)',chain"
+    SecRule REMOTE_ADDR "@ipMatch 198.51.100.0/24" "t:none,ctl:ruleEngine=Off"
+```
+
+- The action and message go on the first link; `ctl` goes on the last, because Coraza runs a
+  link's `ctl` as soon as that link matches, even when a later condition does not.
+- A rule with an `arg` condition runs in phase 2, where body arguments are read.
+- A `not_` condition on a header, cookie or argument gets a rule before the chain that sets a
+  flag when the field matches; the chain checks the flag is not set (a negated operator never
+  matches a missing field in SecLang).
+
+`internal/caddy/waf_customrules_test.go` sends requests through the compiled rules for every
+field and operator, AND and order, every action and status, detect mode and the block list.
+
+### In the console
+
+- A **Custom rules** section between Exclusions and Advanced: a card per rule with its name,
+  Enabled, ↑ ↓ to reorder, conditions joined by AND (field, name, operator, values joined by
+  OR, Enter adds a value), Then (Block with a status, Allow, Log only) and a note.
+- Each card says what it does, for example *If path starts with /api and header X-Api-Key does
+  not exist → Block (401)*, or what is wrong while you type.
+- The detail page lists the rules in order; the policy list counts them.
+
 ## Checks before saving
 
 1. **Directives that touch the load balancer VM are refused**: `Include`, `SecRemoteRules`,
@@ -172,12 +246,13 @@ Migration `000011` drops the old one-row-per-route `waf_policies` table (its row
 converted), creates `waf_policies` per project and region, and adds `caddy_routes.waf_policy_id`
 (`ON DELETE RESTRICT`). Migration `000012` adds `ip_block`, `ip_allow` and `ip_trusted` (JSONB
 arrays of `{ip, note}`) and `ip_log_trusted` to `waf_policies`. Migration `000013` adds
-`exclusions` (a JSONB array, checked by the controller).
+`exclusions` (a JSONB array, checked by the controller). Migration `000014` adds `custom_rules`
+(a JSONB array, checked by the controller).
 
 ## Console
 
 - **WAF policies** in the sidebar: list, detail, and a form in sections (Name, Mode, IP lists, Managed
-  rules, Exclusions, Advanced). Creating is step by step with a review at the end; editing opens any section
+  rules, Exclusions, Custom rules, Advanced). Creating is step by step with a review at the end; editing opens any section
   from the side list. The form is `ui/sectionform.js`, shared with other forms.
 - A route picks its policy in the route form's Security section and on the load balancer's
   Security tab. The route form uses the same sections form: Name, Where traffic arrives, Where

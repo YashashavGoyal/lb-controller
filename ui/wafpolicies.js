@@ -17,7 +17,7 @@ const wafPoliciesUI = (() => {
     ['off', 'Paused (off)', 'No rules run on routes using this policy, as if they had no WAF. Settings are kept for when you turn it back on.'],
   ];
   // The sections a paused policy keeps but does not use: read-only until the mode changes.
-  const PAUSABLE = ['ips', 'managed', 'exclusions', 'advanced'];
+  const PAUSABLE = ['ips', 'managed', 'exclusions', 'rules', 'advanced'];
   const pausable = inner => `<div class="notice warn sf-paused-note" hidden><strong>This policy is paused.</strong>
       These settings are kept but not used. Set the mode to Block or Detect to change them.</div>
     <fieldset class="sf-pausable">${inner}</fieldset>`;
@@ -90,7 +90,7 @@ const wafPoliciesUI = (() => {
         <td>${p.managed_rules?.enabled ? methodsText(p) : '<span class="faint">—</span>'}</td>
         <td>${ipText(p)}</td>
         <td class="num">${exclusionsUI.short(p)}</td>
-        <td class="num">${ruleLines(p)}</td>
+        <td class="num">${customRulesUI.count(p)}${ruleLines(p) ? ' <span class="faint">+ SecLang</span>' : ''}</td>
         <td>${usedText(p)}</td>
       </tr>`).join('');
     renderInto(seq, head + `<div class="card card-flush"><div class="table-wrap"><table class="table">
@@ -145,7 +145,11 @@ const wafPoliciesUI = (() => {
         ${exclusionsUI.details(exclusionsUI.of(p), crsOn, p.mode === 'off')}
       </div>
       <div class="card" style="margin-bottom:16px">
-        <div class="card-head"><span class="card-title">Advanced: custom rules</span><span class="card-sub">SecLang, run after the managed rules</span></div>
+        <div class="card-head"><span class="card-title">Custom rules</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=rules">Change</a></div>
+        ${customRulesUI.details(customRulesUI.of(p), p.mode === 'off')}
+      </div>
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head"><span class="card-title">Advanced: SecLang rules</span><span class="card-sub">SecLang, run after the managed rules</span></div>
         ${(p.custom_directives || '').trim() ? `<pre class="code" style="max-height:280px">${esc(p.custom_directives)}</pre>` : '<p class="faint">None.</p>'}
       </div>
       <div class="card card-flush">
@@ -170,7 +174,7 @@ const wafPoliciesUI = (() => {
 
   // --- Page: create / edit ---------------------------------------------------------
 
-  // The form's sections. A later step of the WAF work adds a rule builder.
+  // The form's sections. Rule templates (a later step) fill in Custom rules.
   // A new policy is created in block or detect mode: off only pauses a policy that exists.
   function sections(editing) {
     return [
@@ -241,10 +245,18 @@ const wafPoliciesUI = (() => {
         summary: s => exclusionsUI.details(s.exclusions, s.managed_rules.enabled),
       },
       {
+        key: 'rules', title: 'Custom rules',
+        sub: 'Your own rules, built from conditions: block, allow or log the requests that match. They run top to bottom, before the managed rules. Leave empty if you do not need them.',
+        html: s => pausable(customRulesUI.html(s.custom_rules)),
+        init: el => customRulesUI.init(el),
+        read: (el, s) => { s.custom_rules = customRulesUI.read(el); },
+        summary: s => customRulesUI.details(s.custom_rules),
+      },
+      {
         key: 'advanced', title: 'Advanced',
-        sub: 'Your own rules in SecLang, the ModSecurity rule language, run after the managed rules. Leave empty if you do not need them.',
+        sub: 'Rules in SecLang, the ModSecurity rule language, for what Custom rules cannot express (regex, scores). They run after the managed rules. Leave empty if you do not need them.',
         html: s => pausable(`
-          <label class="field"><span class="field-label">Custom rules <span class="faint">(optional)</span></span>
+          <label class="field"><span class="field-label">SecLang rules <span class="faint">(optional)</span></span>
             <textarea class="textarea" name="directives" rows="8" spellcheck="false" placeholder='SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"'>${esc(s.custom_directives)}</textarea>
             <span class="field-hint">Give each rule its own id. Saving loads the rules in the same WAF the load balancer runs and refuses them if they do not load. Include, file and log directives, and SecRuleEngine (use the Mode step), are not allowed.</span></label>`),
         read: (el, s) => { s.custom_directives = el.querySelector('[name=directives]').value.trim(); },
@@ -264,9 +276,9 @@ const wafPoliciesUI = (() => {
     const state = existing
       ? { name: existing.name, description: existing.description || '', mode: existing.mode, custom_directives: existing.custom_directives || '',
           managed_rules: { enabled: existing.managed_rules?.enabled, allowed_methods: [...(existing.managed_rules?.allowed_methods || DEFAULT_METHODS)] },
-          ip_lists: ipListsUI.of(existing), exclusions: exclusionsUI.of(existing) }
+          ip_lists: ipListsUI.of(existing), exclusions: exclusionsUI.of(existing), custom_rules: customRulesUI.of(existing) }
       : { name: '', description: '', mode: 'block', custom_directives: '', managed_rules: { enabled: true, allowed_methods: [...DEFAULT_METHODS] },
-          ip_lists: ipListsUI.empty(), exclusions: [] };
+          ip_lists: ipListsUI.empty(), exclusions: [], custom_rules: [] };
     const back = editing ? `#/waf-policies/${enc(id)}` : '#/waf-policies';
 
     if (!renderInto(seq, `${pageHead(editing ? `Edit ${esc(existing.name)}` : 'Create WAF policy',
@@ -284,19 +296,20 @@ const wafPoliciesUI = (() => {
       cancelHref: back,
       errorSection: msg => /ip_lists/.test(msg) ? 'ips'
         : /^exclusion/i.test(msg) ? 'exclusions'
+        : /^(custom_rules|rule \d)/i.test(msg) ? 'rules'
         : /custom_directives|rules do not load|^line \d/i.test(msg) ? 'advanced'
         : /allowed_methods/.test(msg) ? 'managed'
           : /mode/.test(msg) ? 'mode'
             : /name|description/.test(msg) ? 'basics' : '',
       onSubmit: async s => {
-        const body = { name: s.name, description: s.description, mode: s.mode, managed_rules: s.managed_rules, ip_lists: s.ip_lists, exclusions: s.exclusions, custom_directives: s.custom_directives };
+        const body = { name: s.name, description: s.description, mode: s.mode, managed_rules: s.managed_rules, ip_lists: s.ip_lists, exclusions: s.exclusions, custom_rules: s.custom_rules, custom_directives: s.custom_directives };
         let saved;
         try {
           saved = editing ? await update(id, body) : await create(body);
         } catch (err) {
           // "custom_directives line 1: Include is not allowed: ..." reads better as "Line 1: ...".
           // "ip_lists.trusted: ..." reads better as "Trusted IPs: ...".
-          throw new Error(exclusionsUI.apiMessage(ipListsUI.apiMessage(err.message.replace(/^custom_directives:?\s*(\w)/, (_, c) => c.toUpperCase()))));
+          throw new Error(customRulesUI.apiMessage(exclusionsUI.apiMessage(ipListsUI.apiMessage(err.message.replace(/^custom_directives:?\s*(\w)/, (_, c) => c.toUpperCase())))));
         }
         toast('good', editing ? `WAF policy "${saved.name}" saved${(saved.used_by || []).length ? ' and published to the load balancers using it' : ''}` : `WAF policy "${saved.name}" created`);
         location.hash = `#/waf-policies/${enc(saved.id)}`;

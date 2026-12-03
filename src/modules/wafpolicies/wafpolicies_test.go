@@ -180,6 +180,27 @@ func TestCreate_Invalid(t *testing.T) {
 		"note line break":   {Name: "a", IPLists: &IPLists{Block: []IPEntry{{IP: "1.2.3.4", Note: "a\nb"}}}},
 		"too many ips":      {Name: "a", IPLists: &IPLists{Block: manyIPs(maxIPEntries + 1)}},
 		"exclusion kind":    exclude(Exclusion{Kind: "all"}),
+		"rule no name":      rules(CustomRule{Action: ActionLog, Conditions: pathIs("/a")}),
+		"rule name quote":   rules(CustomRule{Name: "it's", Action: ActionLog, Conditions: pathIs("/a")}),
+		"rule names twice":  rules(CustomRule{Name: "a", Action: ActionLog, Conditions: pathIs("/a")}, CustomRule{Name: "A", Action: ActionLog, Conditions: pathIs("/b")}),
+		"rule no condition": rules(CustomRule{Name: "a", Action: ActionLog}),
+		"rule bad action":   rules(CustomRule{Name: "a", Action: "deny", Conditions: pathIs("/a")}),
+		"rule bad status":   rules(CustomRule{Name: "a", Action: ActionBlock, Status: 500, Conditions: pathIs("/a")}),
+		"status on allow":   rules(CustomRule{Name: "a", Action: ActionAllow, Status: 403, Conditions: pathIs("/a")}),
+		"bad rule field":    rules(CustomRule{Name: "a", Action: ActionLog, Conditions: []RuleCondition{{Field: "body", Operator: OpContains, Values: []string{"x"}}}}),
+		"op for field":      rules(CustomRule{Name: "a", Action: ActionLog, Conditions: []RuleCondition{{Field: FieldPath, Operator: OpExists}}}),
+		"ip op for path":    rules(CustomRule{Name: "a", Action: ActionLog, Conditions: []RuleCondition{{Field: FieldPath, Operator: OpIn, Values: []string{"/a"}}}}),
+		"header no name":    rules(CustomRule{Name: "a", Action: ActionLog, Conditions: []RuleCondition{{Field: FieldHeaderNamed, Operator: OpExists}}}),
+		"name on path":      rules(CustomRule{Name: "a", Action: ActionLog, Conditions: []RuleCondition{{Field: FieldPath, Name: "x", Operator: OpEquals, Values: []string{"/a"}}}}),
+		"no values":         rules(CustomRule{Name: "a", Action: ActionLog, Conditions: []RuleCondition{{Field: FieldPath, Operator: OpEquals}}}),
+		"values on exists":  rules(CustomRule{Name: "a", Action: ActionLog, Conditions: []RuleCondition{{Field: FieldCookieNamed, Name: "s", Operator: OpExists, Values: []string{"x"}}}}),
+		"value quote":       rules(CustomRule{Name: "a", Action: ActionLog, Conditions: pathIs(`/a"b`)}),
+		"value backslash":   rules(CustomRule{Name: "a", Action: ActionLog, Conditions: pathIs(`/a\b`)}),
+		"value macro":       rules(CustomRule{Name: "a", Action: ActionLog, Conditions: pathIs("/%{tx.x}")}),
+		"value line break":  rules(CustomRule{Name: "a", Action: ActionLog, Conditions: pathIs("/a\nb")}),
+		"bad method":        rules(CustomRule{Name: "a", Action: ActionLog, Conditions: []RuleCondition{{Field: FieldMethod, Operator: OpEquals, Values: []string{"FETCH"}}}}),
+		"bad rule ip":       rules(CustomRule{Name: "a", Action: ActionLog, Conditions: []RuleCondition{{Field: FieldClientIP, Operator: OpIn, Values: []string{"10.0.0.1/8"}}}}),
+		"too many rules":    rules(manyRules(maxCustomRules + 1)...),
 		"unknown rule":      exclude(Exclusion{Kind: ExcludeRule, RuleID: 123}),
 		"blocking rule":     exclude(Exclusion{Kind: ExcludeRule, RuleID: 949110}),
 		"own ip rule":       exclude(Exclusion{Kind: ExcludeRule, RuleID: 1000001}),
@@ -211,6 +232,71 @@ func TestCreate_Invalid(t *testing.T) {
 				t.Fatal("a refused policy must not be saved")
 			}
 		})
+	}
+}
+
+func rules(r ...CustomRule) Request { return Request{Name: "a", CustomRules: r} }
+
+func pathIs(v string) []RuleCondition {
+	return []RuleCondition{{Field: FieldPath, Operator: OpEquals, Values: []string{v}}}
+}
+
+func manyRules(n int) []CustomRule {
+	out := make([]CustomRule, n)
+	for i := range out {
+		out[i] = CustomRule{Name: fmt.Sprintf("r%d", i), Action: ActionLog, Conditions: pathIs("/a")}
+	}
+	return out
+}
+
+func TestCreate_CustomRules(t *testing.T) {
+	svc, _, _, _ := newTestService()
+	p, err := svc.Create(context.Background(), scope, Request{Name: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.CustomRules == nil || len(p.CustomRules) != 0 {
+		t.Fatalf("expected no custom rules, got %+v", p.CustomRules)
+	}
+
+	p, err = svc.Create(context.Background(), scope, rules(
+		CustomRule{Name: "  admin   only ", Action: " Block ", Note: " office ", Conditions: []RuleCondition{
+			{Field: " Path ", Operator: " Starts_With ", Values: []string{" /admin ", "", "/ADMIN"}},
+			{Field: FieldClientIP, Operator: OpNotIn, Values: []string{"2001:DB8::/32", "::ffff:192.0.2.1"}},
+			{Field: FieldMethod, Operator: OpEquals, Values: []string{"get", "Post"}},
+		}},
+		CustomRule{Name: "api key", Action: ActionLog, Conditions: []RuleCondition{{Field: FieldHeaderNamed, Name: " X-Api-Key ", Operator: OpNotExists}}},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := p.CustomRules[0]
+	if r.Name != "admin only" || r.Status != 403 || !r.IsEnabled() || r.Action != ActionBlock || r.Note != "office" {
+		t.Fatalf("expected the name tidied, status 403 and enabled, got %+v", r)
+	}
+	if c := r.Conditions[0]; c.Field != FieldPath || c.Operator != OpStartsWith || !slices.Equal(c.Values, []string{"/admin"}) {
+		t.Fatalf("expected trimmed values without the case-insensitive repeat, got %+v", c)
+	}
+	if c := r.Conditions[1]; !slices.Equal(c.Values, []string{"2001:db8::/32", "192.0.2.1"}) {
+		t.Fatalf("expected canonical IPs, got %+v", c.Values)
+	}
+	if c := r.Conditions[2]; !slices.Equal(c.Values, []string{"GET", "POST"}) {
+		t.Fatalf("expected upper-case methods, got %+v", c.Values)
+	}
+	if c := p.CustomRules[1].Conditions[0]; c.Name != "X-Api-Key" || p.CustomRules[1].Status != 0 {
+		t.Fatalf("unexpected second rule: %+v", p.CustomRules[1])
+	}
+
+	d := CustomRuleDirectives(p.CustomRules)
+	for _, s := range []string{
+		`SecRule REQUEST_FILENAME "@rx ^(?:/admin)" "id:1001000,phase:1,t:none,t:urlDecodeUni,t:lowercase,deny,status:403,log,msg:'Custom rule: admin only',chain"`,
+		`    SecRule REMOTE_ADDR "!@ipMatch 2001:db8::/32,192.0.2.1" "t:none,chain"`,
+		`    SecRule REQUEST_METHOD "@rx ^(?:GET|POST)$" "t:none"`,
+		`SecRule &REQUEST_HEADERS:X-Api-Key "@eq 0" "id:1001020,phase:1,t:none,pass,log,msg:'Custom rule: api key (log only)'"`,
+	} {
+		if !strings.Contains(d, s) {
+			t.Fatalf("expected %s in:\n%s", s, d)
+		}
 	}
 }
 

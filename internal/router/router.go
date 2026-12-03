@@ -93,6 +93,7 @@ func mountUI(r chi.Router, ui fs.FS) {
 	r.Get("/sectionform.js", fileServer.ServeHTTP)
 	r.Get("/iplists.js", fileServer.ServeHTTP)
 	r.Get("/exclusions.js", fileServer.ServeHTTP)
+	r.Get("/customrules.js", fileServer.ServeHTTP)
 	r.Get("/style.css", fileServer.ServeHTTP)
 	r.Get("/ui", http.RedirectHandler("/ui/", http.StatusMovedPermanently).ServeHTTP)
 	r.Handle("/ui/*", http.StripPrefix("/ui", fileServer))

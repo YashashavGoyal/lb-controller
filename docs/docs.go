@@ -3982,6 +3982,56 @@ const docTemplate = `{
                 }
             }
         },
+        "wafpolicies.CustomRule": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "enum": [
+                        "block",
+                        "allow",
+                        "log"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.RuleAction"
+                        }
+                    ],
+                    "example": "block"
+                },
+                "conditions": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.RuleCondition"
+                    }
+                },
+                "enabled": {
+                    "description": "A disabled rule is kept but not run. Defaults to true.",
+                    "type": "boolean",
+                    "default": true
+                },
+                "name": {
+                    "description": "Shown in the WAF log of the requests the rule acts on. Unique in the policy.",
+                    "type": "string",
+                    "maxLength": 64,
+                    "example": "admin only from the office"
+                },
+                "note": {
+                    "type": "string",
+                    "maxLength": 128
+                },
+                "status": {
+                    "description": "The status a block rule answers with: 403 (default), 401, 404 or 429.",
+                    "type": "integer",
+                    "enum": [
+                        403,
+                        401,
+                        404,
+                        429
+                    ],
+                    "example": 403
+                }
+            }
+        },
         "wafpolicies.Exclusion": {
             "type": "object",
             "properties": {
@@ -4208,6 +4258,13 @@ const docTemplate = `{
                     "description": "Raw SecLang rules, added after the managed rules (Advanced).",
                     "type": "string"
                 },
+                "custom_rules": {
+                    "description": "Rules built in the console, run in order before the managed rules.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.CustomRule"
+                    }
+                },
                 "description": {
                     "type": "string"
                 },
@@ -4272,6 +4329,13 @@ const docTemplate = `{
                     "type": "string",
                     "example": "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""
                 },
+                "custom_rules": {
+                    "description": "Leave out for none.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/wafpolicies.CustomRule"
+                    }
+                },
                 "description": {
                     "type": "string",
                     "maxLength": 512
@@ -4318,6 +4382,157 @@ const docTemplate = `{
                     "example": "api-strict"
                 }
             }
+        },
+        "wafpolicies.RuleAction": {
+            "type": "string",
+            "enum": [
+                "block",
+                "allow",
+                "log"
+            ],
+            "x-enum-comments": {
+                "ActionAllow": "let it through: no later WAF rule runs (the Core Rule Set included)",
+                "ActionBlock": "refuse it with the rule's status (403 by default)",
+                "ActionLog": "log it and carry on"
+            },
+            "x-enum-varnames": [
+                "ActionBlock",
+                "ActionAllow",
+                "ActionLog"
+            ]
+        },
+        "wafpolicies.RuleCondition": {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "enum": [
+                        "path",
+                        "host",
+                        "method",
+                        "query_string",
+                        "user_agent",
+                        "header",
+                        "cookie",
+                        "arg",
+                        "client_ip"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.RuleField"
+                        }
+                    ],
+                    "example": "path"
+                },
+                "name": {
+                    "description": "The header, cookie or argument's name (fields header, cookie and arg). Case does not\nmatter for headers.",
+                    "type": "string",
+                    "maxLength": 128,
+                    "example": ""
+                },
+                "operator": {
+                    "enum": [
+                        "equals",
+                        "not_equals",
+                        "contains",
+                        "not_contains",
+                        "starts_with",
+                        "not_starts_with",
+                        "ends_with",
+                        "not_ends_with",
+                        "exists",
+                        "not_exists",
+                        "in",
+                        "not_in"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/wafpolicies.RuleOperator"
+                        }
+                    ],
+                    "example": "starts_with"
+                },
+                "values": {
+                    "description": "The values to compare with, up to 50. None for exists and not_exists. Text is compared\nwithout regard to case; client_ip takes addresses and CIDR ranges; method takes methods.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "/admin"
+                    ]
+                }
+            }
+        },
+        "wafpolicies.RuleField": {
+            "type": "string",
+            "enum": [
+                "path",
+                "host",
+                "method",
+                "query_string",
+                "user_agent",
+                "header",
+                "cookie",
+                "arg",
+                "client_ip"
+            ],
+            "x-enum-comments": {
+                "FieldArgNamed": "one query or body argument, by name",
+                "FieldClientIP": "the client's address",
+                "FieldCookieNamed": "one cookie, by name",
+                "FieldHeaderNamed": "one header, by name",
+                "FieldHost": "Host header (a port is ignored)",
+                "FieldMethod": "GET, POST, ...",
+                "FieldPath": "URL path, without the query string",
+                "FieldQueryString": "the whole query string",
+                "FieldUserAgent": "User-Agent header"
+            },
+            "x-enum-varnames": [
+                "FieldPath",
+                "FieldHost",
+                "FieldMethod",
+                "FieldQueryString",
+                "FieldUserAgent",
+                "FieldHeaderNamed",
+                "FieldCookieNamed",
+                "FieldArgNamed",
+                "FieldClientIP"
+            ]
+        },
+        "wafpolicies.RuleOperator": {
+            "type": "string",
+            "enum": [
+                "equals",
+                "not_equals",
+                "contains",
+                "not_contains",
+                "starts_with",
+                "not_starts_with",
+                "ends_with",
+                "not_ends_with",
+                "exists",
+                "not_exists",
+                "in",
+                "not_in"
+            ],
+            "x-enum-comments": {
+                "OpIn": "client_ip: on the list of addresses and ranges",
+                "OpNotIn": "client_ip: not on it"
+            },
+            "x-enum-varnames": [
+                "OpEquals",
+                "OpNotEquals",
+                "OpContains",
+                "OpNotContains",
+                "OpStartsWith",
+                "OpNotStartsWith",
+                "OpEndsWith",
+                "OpNotEndsWith",
+                "OpExists",
+                "OpNotExists",
+                "OpIn",
+                "OpNotIn"
+            ]
         },
         "wafpolicies.Usage": {
             "type": "object",

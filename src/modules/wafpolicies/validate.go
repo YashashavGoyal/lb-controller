@@ -38,6 +38,7 @@ func normalize(req *Request) {
 		req.IPLists = &l
 	}
 	req.Exclusions = normalizeExclusions(req.Exclusions)
+	req.CustomRules = normalizeCustomRules(req.CustomRules)
 	req.CustomDirectives = strings.TrimSpace(strings.ReplaceAll(req.CustomDirectives, "\r\n", "\n"))
 }
 
@@ -75,6 +76,9 @@ func validate(req *Request) error {
 		return err
 	}
 	if err := validateExclusions(&req.Exclusions); err != nil {
+		return err
+	}
+	if err := validateCustomRules(req.CustomRules); err != nil {
 		return err
 	}
 	if err := checkDirectives(req.CustomDirectives); err != nil {

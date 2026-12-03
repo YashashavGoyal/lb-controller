@@ -1,6 +1,8 @@
 package caddy
 
 import (
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -41,20 +43,64 @@ func newTestWAF(t *testing.T, p *wafpolicies.Policy) *testWAF {
 // send runs a GET for uri from client ip and returns the status it was refused with (0 when
 // it gets through) and the messages logged for it.
 func (w *testWAF) send(ip, uri string) (int, []string) {
+	return w.request(testRequest{ip: ip, uri: uri})
+}
+
+// testRequest is a request for testWAF.request. Empty fields get a browser's defaults.
+type testRequest struct {
+	ip, method, uri, body string
+	headers               [][2]string // replace the default of the same name
+}
+
+// request runs r and returns the status it was refused with (0 when it gets through) and the
+// messages logged for it.
+func (w *testWAF) request(r testRequest) (int, []string) {
 	w.mu.Lock()
 	w.logs, w.ids = nil, nil
 	w.mu.Unlock()
+	if r.ip == "" {
+		r.ip = "192.0.2.1"
+	}
+	if r.method == "" {
+		r.method = "GET"
+	}
+	headers := [][2]string{{"Host", "app.example.com"}, {"User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Firefox/128.0"}, {"Accept", "text/html"}}
+	for _, h := range r.headers {
+		replaced := false
+		for i := range headers {
+			if strings.EqualFold(headers[i][0], h[0]) {
+				headers[i], replaced = h, true
+			}
+		}
+		if !replaced {
+			headers = append(headers, h)
+		}
+	}
+	if r.body != "" {
+		headers = append(headers, [2]string{"Content-Type", "application/x-www-form-urlencoded"}, [2]string{"Content-Length", strconv.Itoa(len(r.body))})
+	}
 	tx := w.NewTransaction()
-	tx.ProcessConnection(ip, 40000, "10.0.0.10", 80)
-	tx.ProcessURI(uri, "GET", "HTTP/1.1")
-	tx.AddRequestHeader("Host", "app.example.com")
-	tx.AddRequestHeader("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Firefox/128.0")
-	tx.AddRequestHeader("Accept", "text/html")
+	tx.ProcessConnection(r.ip, 40000, "10.0.0.10", 80)
+	tx.ProcessURI(r.uri, r.method, "HTTP/1.1")
+	for _, h := range headers {
+		if h[1] != "" {
+			tx.AddRequestHeader(h[0], h[1])
+		}
+	}
 	status := 0
 	if it := tx.ProcessRequestHeaders(); it != nil {
 		status = it.Status
-	} else if it, err := tx.ProcessRequestBody(); err == nil && it != nil {
-		status = it.Status
+	} else {
+		if r.body != "" {
+			if it, _, err := tx.WriteRequestBody([]byte(r.body)); err == nil && it != nil {
+				status = it.Status
+			}
+		}
+		if status == 0 {
+			if it, err := tx.ProcessRequestBody(); err == nil && it != nil {
+				status = it.Status
+			}
+		}
 	}
 	tx.ProcessLogging()
 	tx.Close()
