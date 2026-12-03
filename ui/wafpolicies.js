@@ -19,10 +19,10 @@ const wafPoliciesUI = (() => {
   // How strict the Core Rule Set is. The CRS paranoia level and anomaly threshold behind each
   // name live in the controller (docs/waf-protection-levels.md).
   const PROTECTIONS = [
-    ['relaxed', 'Relaxed', 'For sites with a lot of free text from users, like blogs and forums. Fewest false positives: one suspicious match is not enough to block.'],
-    ['standard', 'Standard', 'For most websites and apps. False positives are rare.'],
-    ['strict', 'Strict', 'For APIs, login pages and admin panels. Some false positives: check the logs after switching.'],
-    ['very_strict', 'Very strict', 'For payments and sensitive data. Many false positives: start in Detect mode, then add exclusions.'],
+    ['relaxed', 'Relaxed', 'Blogs, forums, lots of free text. Fewest false positives: one suspicious match alone does not block.'],
+    ['standard', 'Standard', 'Most websites and apps. False positives are rare.'],
+    ['strict', 'Strict', 'APIs, login pages, admin panels. Some false positives: check the logs after switching.'],
+    ['very_strict', 'Very strict', 'Payments, sensitive data. Many false positives: try it in Detect mode first.'],
   ];
   const protectionLabel = v => (PROTECTIONS.find(x => x[0] === (v || 'standard')) || [v, v])[1];
   const nextProtection = v => { const i = PROTECTIONS.findIndex(x => x[0] === (v || 'standard')); return PROTECTIONS[i + 1]?.[1]; };
@@ -140,29 +140,29 @@ const wafPoliciesUI = (() => {
           </dl>
         </div>
         <div class="card">
-          <div class="card-head"><span class="card-title">Managed rules</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=managed">Change</a></div>
-          <dl class="dl">
-            <dt>OWASP Core Rule Set</dt><dd>${crsText(p)}</dd>
-            ${crsOn ? `<dt>Protection</dt><dd>${protectionText(p.managed_rules)}</dd>
-            <dt>Allowed methods</dt><dd>${methodsText(p)}</dd>
-            <dt>Other methods</dt><dd>Blocked (403)${p.mode === 'detect' ? ' <span class="faint">once the mode is Block</span>' : ''}</dd>` : ''}
-          </dl>
+          <div class="card-head"><span class="card-title">IP lists</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=ips">Change</a></div>
+          ${ipListsUI.details(ipListsUI.of(p), p.mode === 'off')}
         </div>
-      </div>
-      <div class="card" style="margin-bottom:16px">
-        <div class="card-head"><span class="card-title">IP lists</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=ips">Change</a></div>
-        ${ipListsUI.details(ipListsUI.of(p), p.mode === 'off')}
-      </div>
-      <div class="card" style="margin-bottom:16px">
-        <div class="card-head"><span class="card-title">Exclusions</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=exclusions">Change</a></div>
-        ${exclusionsUI.details(exclusionsUI.of(p), crsOn, p.mode === 'off')}
       </div>
       <div class="card" style="margin-bottom:16px">
         <div class="card-head"><span class="card-title">Custom rules</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=rules">Change</a></div>
         ${customRulesUI.details(customRulesUI.of(p), p.mode === 'off')}
       </div>
       <div class="card" style="margin-bottom:16px">
-        <div class="card-head"><span class="card-title">Advanced: SecLang rules</span><span class="card-sub">SecLang, run after the managed rules</span></div>
+        <div class="card-head"><span class="card-title">Managed rules</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=managed">Change</a></div>
+        <dl class="dl">
+          <dt>OWASP Core Rule Set</dt><dd>${crsText(p)}</dd>
+          ${crsOn ? `<dt>Protection</dt><dd>${protectionText(p.managed_rules)}</dd>
+          <dt>Allowed methods</dt><dd>${methodsText(p)}</dd>
+          <dt>Other methods</dt><dd>Blocked (403)${p.mode === 'detect' ? ' <span class="faint">once the mode is Block</span>' : ''}</dd>` : ''}
+        </dl>
+      </div>
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head"><span class="card-title">Exclusions</span><a class="card-sub" href="#/waf-policies/${enc(p.id)}/edit?section=exclusions">Change</a></div>
+        ${exclusionsUI.details(exclusionsUI.of(p), crsOn, p.mode === 'off')}
+      </div>
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head"><span class="card-title">Advanced: SecLang rules</span><span class="card-sub">SecLang, run last</span></div>
         ${(p.custom_directives || '').trim() ? `<pre class="code" style="max-height:280px">${esc(p.custom_directives)}</pre>` : '<p class="faint">None.</p>'}
       </div>
       <div class="card card-flush">
@@ -226,24 +226,40 @@ const wafPoliciesUI = (() => {
         summary: s => ipListsUI.details(s.ip_lists),
       },
       {
+        key: 'rules', title: 'Custom rules',
+        sub: 'Your own rules, built from conditions: block, allow or log the requests that match. They run top to bottom, after the IP lists and before the managed rules. Leave empty if you do not need them.',
+        html: s => pausable(customRulesUI.html(s.custom_rules)),
+        init: el => customRulesUI.init(el),
+        read: (el, s) => { s.custom_rules = customRulesUI.read(el); },
+        summary: s => customRulesUI.details(s.custom_rules),
+      },
+      {
         key: 'managed', title: 'Managed rules',
         sub: 'The OWASP Core Rule Set catches SQL injection, cross-site scripting, path traversal, scanners and more, with no rules to write.',
         html: s => pausable(`
-          <label class="checkbox"><input type="checkbox" name="crs" ${s.managed_rules.enabled ? 'checked' : ''} /> Use the OWASP Core Rule Set (recommended)</label>
+          <div class="sf-groups">
+          <div class="sf-group">
+            <div class="sf-group-head"><label class="checkbox sf-group-title"><input type="checkbox" name="crs" ${s.managed_rules.enabled ? 'checked' : ''} /> Use the OWASP Core Rule Set</label><span class="badge good">Recommended</span></div>
+            <p class="field-hint">Ready-made rules for common attacks, kept up to date with the load balancer. Turn it off only if your own custom rules are all you need.</p>
+          </div>
           <fieldset class="sf-pausable waf-crs-settings">
-          <div class="field"><span class="field-label">Protection level</span>
-            <div class="option-cards" role="radiogroup" aria-label="Protection level">
+          <div class="sf-group">
+            <div class="sf-group-head"><span class="sf-group-title" id="waf-protection-title">Protection level</span></div>
+            <p class="field-hint">How strict the Core Rule Set is. Higher levels catch more attacks but may also block some normal requests.</p>
+            <div class="option-cards cols-2" role="radiogroup" aria-labelledby="waf-protection-title">
               ${PROTECTIONS.map(([v, l, d]) => `<label class="option-card"><input type="radio" name="protection" value="${v}" ${(s.managed_rules.protection || 'standard') === v ? 'checked' : ''} />
                 <span class="option-card-body"><span class="option-card-title">${esc(l)}${v === 'standard' ? ' <span class="faint">(default)</span>' : ''}</span><span class="option-card-text">${esc(d)}</span></span></label>`).join('')}
             </div>
             <label class="checkbox"><input type="checkbox" name="protection_preview" ${s.managed_rules.protection_preview ? 'checked' : ''} /> Preview the next level in logs</label>
-            <span class="field-hint" data-k="preview-hint"></span>
+            <p class="field-hint" data-k="preview-hint"></p>
           </div>
-          <div class="field waf-methods"><span class="field-label">Allowed HTTP methods</span>
+          <div class="sf-group">
+            <div class="sf-group-head"><span class="sf-group-title">Allowed HTTP methods</span></div>
+            <p class="field-hint">Any other method is blocked (403). GET, HEAD, POST and OPTIONS are the default; tick PUT, PATCH and DELETE for a REST API. TRACE and CONNECT are never allowed.</p>
             <div class="choice-group">${METHODS.map(m => `<label class="choice"><input type="checkbox" name="method" value="${m}" ${s.managed_rules.allowed_methods.includes(m) ? 'checked' : ''} /><span>${m}</span></label>`).join('')}</div>
-            <span class="field-hint">Any other method is blocked (403). The Core Rule Set allows GET, HEAD, POST and OPTIONS by default; tick PUT, PATCH and DELETE for a REST API. TRACE and CONNECT are never allowed.</span>
           </div>
-          </fieldset>`),
+          </fieldset>
+          </div>`),
         init: el => {
           const crs = el.querySelector('[name=crs]');
           const settings = el.querySelector('.waf-crs-settings');
@@ -252,7 +268,7 @@ const wafPoliciesUI = (() => {
             const level = el.querySelector('[name=protection]:checked')?.value;
             const next = nextProtection(level);
             el.querySelector('[data-k=preview-hint]').textContent = next
-              ? `Also runs the ${next} rules, logging what they would block without blocking it, so you can see what moving up would change. Uses a little more CPU.`
+              ? `Also runs the ${next} rules but only logs what they would block, so you can see what moving up would change. Uses a little more CPU.`
               : 'Also runs the next CRS level, logging what it would block without blocking it. Very strict is the highest level offered.';
           };
           el.addEventListener('change', sync);
@@ -276,14 +292,6 @@ const wafPoliciesUI = (() => {
         init: el => exclusionsUI.init(el),
         read: (el, s) => { s.exclusions = exclusionsUI.read(el); },
         summary: s => exclusionsUI.details(s.exclusions, s.managed_rules.enabled),
-      },
-      {
-        key: 'rules', title: 'Custom rules',
-        sub: 'Your own rules, built from conditions: block, allow or log the requests that match. They run top to bottom, before the managed rules. Leave empty if you do not need them.',
-        html: s => pausable(customRulesUI.html(s.custom_rules)),
-        init: el => customRulesUI.init(el),
-        read: (el, s) => { s.custom_rules = customRulesUI.read(el); },
-        summary: s => customRulesUI.details(s.custom_rules),
       },
       {
         key: 'advanced', title: 'Advanced',

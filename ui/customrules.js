@@ -40,28 +40,30 @@ const customRulesUI = (() => {
   // pre-filled; the empty values are the blanks the user fills in. Nothing is stored about the
   // template: the result is an ordinary custom rule.
   const C = (f, operator, values = [''], name = '') => ({ field: f, name, operator, values });
+  // The first FEATURED templates show at once; the rest behind "Show all".
+  const FEATURED = 4;
   const TEMPLATES = [
     { key: 'block-path', title: 'Block a path', text: 'Refuse every request to a path, like /wp-admin on a site that is not WordPress.',
       rule: { name: 'block path', action: 'block', status: 403, conditions: [C('path', 'starts_with')] } },
     { key: 'restrict-path', title: 'Allow a path only from some IPs', text: 'Only the IPs you list reach the path, like /admin from the office. Everyone else is refused.',
       rule: { name: 'path from allowed IPs', action: 'block', status: 403, conditions: [C('path', 'starts_with', ['/admin']), C('client_ip', 'not_in')] } },
-    { key: 'api-key', title: 'Require an API key header', text: "Refuse requests to a path that come without the header (401). The header's value is checked by your app.",
-      rule: { name: 'api key required', action: 'block', status: 401, conditions: [C('path', 'starts_with', ['/api']), C('header', 'not_exists', [], 'X-Api-Key')] } },
     { key: 'attack-tools', title: 'Block attack tools', text: 'Refuse scanners by their User-Agent: sqlmap, nikto, nmap, nuclei, wpscan and more. Works without the Core Rule Set.',
       rule: { name: 'attack tools', action: 'block', status: 403, conditions: [C('user_agent', 'contains',
         ['sqlmap', 'nikto', 'nmap', 'masscan', 'zgrab', 'nuclei', 'wpscan', 'dirbuster', 'gobuster', 'ffuf', 'acunetix', 'nessus', 'havij', 'w3af', 'netsparker', 'jaeles'])] } },
-    { key: 'scripts', title: 'Block scripts and HTTP tools', text: 'Refuse curl, wget, python-requests and similar clients. Check first that none of your own API clients use them.',
-      rule: { name: 'scripts and tools', action: 'block', status: 403, conditions: [C('user_agent', 'contains',
-        ['curl/', 'wget/', 'python-requests', 'python-urllib', 'go-http-client', 'libwww-perl', 'scrapy', 'httpclient', 'okhttp', 'aiohttp'])] } },
-    { key: 'no-ua', title: 'Block requests without a User-Agent', text: 'Browsers always send one; many bots do not.',
-      rule: { name: 'no user agent', action: 'block', status: 403, conditions: [C('header', 'not_exists', [], 'User-Agent')] } },
-    { key: 'methods', title: 'Allow only some methods on a path', text: 'Refuse other methods on the path, like only GET and POST on /api.',
-      rule: { name: 'api methods', action: 'block', status: 403, conditions: [C('path', 'starts_with', ['/api']), C('method', 'not_equals', ['GET', 'POST'])] } },
-    { key: 'hide-path', title: 'Hide a path (404)', text: 'Answer 404 so the path looks like it does not exist, like /internal or /actuator.',
-      rule: { name: 'hide path', action: 'block', status: 404, conditions: [C('path', 'starts_with')] } },
     { key: 'sensitive-files', title: 'Block sensitive files', text: 'Refuse paths to files that should never be public: .git, .env, backups and dumps.',
       rule: { name: 'sensitive files', action: 'block', status: 404, conditions: [C('path', 'contains',
         ['/.git', '/.env', '/.svn', '/.hg', '/.htaccess', '/.htpasswd', '/.ds_store', '.sql', '.bak', '/backup', '/wp-config.php'])] } },
+    { key: 'api-key', title: 'Require an API key header', text: "Refuse requests to a path that come without the header (401). The header's value is checked by your app.",
+      rule: { name: 'api key required', action: 'block', status: 401, conditions: [C('path', 'starts_with', ['/api']), C('header', 'not_exists', [], 'X-Api-Key')] } },
+    { key: 'hide-path', title: 'Hide a path (404)', text: 'Answer 404 so the path looks like it does not exist, like /internal or /actuator.',
+      rule: { name: 'hide path', action: 'block', status: 404, conditions: [C('path', 'starts_with')] } },
+    { key: 'methods', title: 'Allow only some methods on a path', text: 'Refuse other methods on the path, like only GET and POST on /api.',
+      rule: { name: 'api methods', action: 'block', status: 403, conditions: [C('path', 'starts_with', ['/api']), C('method', 'not_equals', ['GET', 'POST'])] } },
+    { key: 'no-ua', title: 'Block requests without a User-Agent', text: 'Browsers always send one; many bots do not.',
+      rule: { name: 'no user agent', action: 'block', status: 403, conditions: [C('header', 'not_exists', [], 'User-Agent')] } },
+    { key: 'scripts', title: 'Block scripts and HTTP tools', text: 'Refuse curl, wget, python-requests and similar clients. Check first that none of your own API clients use them.',
+      rule: { name: 'scripts and tools', action: 'block', status: 403, conditions: [C('user_agent', 'contains',
+        ['curl/', 'wget/', 'python-requests', 'python-urllib', 'go-http-client', 'libwww-perl', 'scrapy', 'httpclient', 'okhttp', 'aiohttp'])] } },
     { key: 'webhook', title: 'Let a webhook through', text: "Requests from the sender's IPs to the webhook path skip the WAF, so its payloads are not mistaken for attacks.",
       rule: { name: 'webhook', action: 'allow', conditions: [C('path', 'starts_with', ['/hooks/']), C('client_ip', 'in')] } },
     { key: 'watch-path', title: 'Watch a path (log only)', text: 'Log every request to a path without blocking anything, to see who uses it.',
@@ -205,9 +207,11 @@ const customRulesUI = (() => {
       <div class="cr-rules">${list.map(ruleCard).join('')}</div>
       <div class="cr-gallery" ${list.length ? 'hidden' : ''}>
         <div class="cr-gallery-head"><span class="field-label">Start from a template</span>
-          <button class="btn btn-ghost btn-sm" type="button" data-act="cr-close-gallery" hidden>Close</button></div>
-        <div class="cr-templates">${TEMPLATES.map(t => `<button class="cr-template" type="button" data-act="cr-template" data-key="${t.key}">
-          <span class="cr-template-title">${esc(t.title)}</span><span class="cr-template-text">${esc(t.text)}</span></button>`).join('')}</div>
+          <span class="cr-gallery-tools">
+            <button class="btn btn-ghost btn-sm" type="button" data-act="cr-more-templates" aria-expanded="false">Show all ${TEMPLATES.length}</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-act="cr-close-gallery" hidden>Close</button></span></div>
+        <div class="cr-templates">${TEMPLATES.map((t, i) => `<button class="cr-template" type="button" data-act="cr-template" data-key="${t.key}" ${i >= FEATURED ? 'data-more hidden' : ''}>
+          <span class="cr-template-title">${esc(t.title)}</span><span class="cr-template-text" title="${esc(t.text)}">${esc(t.text)}</span></button>`).join('')}</div>
       </div>
       <div class="ip-actions">
         <button class="btn btn-sm" type="button" data-act="cr-add-rule">${icon.plus}<span data-k="add-label">Add rule</span></button>
@@ -304,6 +308,13 @@ const customRulesUI = (() => {
         rulesEl.lastElementChild.querySelector('[data-k=rname]').focus();
       }
       if (act === 'cr-open-gallery') galleryOpen = true;
+      if (act === 'cr-more-templates') {
+        const btn = e.target.closest('[data-act]');
+        const open = btn.getAttribute('aria-expanded') !== 'true';
+        btn.setAttribute('aria-expanded', open);
+        btn.textContent = open ? 'Show fewer' : `Show all ${TEMPLATES.length}`;
+        gallery.querySelectorAll('[data-more]').forEach(b => { b.hidden = !open; });
+      }
       if (act === 'cr-close-gallery') galleryOpen = false;
       if (act === 'cr-template') {
         const t = TEMPLATES.find(x => x.key === e.target.closest('[data-key]').dataset.key);

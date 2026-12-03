@@ -151,7 +151,7 @@ kind, other fields and paths, case, dot segments and the block list.
 
 ### In the console
 
-- An **Exclusions** section between Managed rules and Advanced, with a box per exclusion:
+- An **Exclusions** section after Managed rules, with a numbered box per exclusion (the same style as a custom rule):
   **What to skip** shows only the inputs that kind needs (path, rule, field).
 - The rule box suggests every Core Rule Set rule with its category and message.
 - Each box says what it does in a sentence, for example *On /blog/post, rule 942100 (SQL
@@ -274,8 +274,9 @@ default `standard`, checked by the controller) and `crs_protection_preview` (boo
 
 ## Console
 
-- **WAF policies** in the sidebar: list, detail, and a form in sections (Name, Mode, IP lists, Managed
-  rules, Exclusions, Custom rules, Advanced). Creating is step by step with a review at the end; editing opens any section
+- **WAF policies** in the sidebar: list, detail, and a form in sections (Name, Mode, IP lists, Custom
+  rules, Managed rules, Exclusions, Advanced: the order a request is checked in, with Exclusions
+  next to the Core Rule Set they tune). Creating is step by step with a review at the end; editing opens any section
   from the side list. The form is `ui/sectionform.js`, shared with other forms.
 - A route picks its policy in the route form's Security section and on the load balancer's
   Security tab. The route form uses the same sections form: Name, Where traffic arrives, Where
