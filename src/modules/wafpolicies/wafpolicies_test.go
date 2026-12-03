@@ -144,6 +144,15 @@ func TestCreate_DefaultsAndOrder(t *testing.T) {
 	if p.Mode != ModeDetect || !slices.Equal(p.ManagedRules.AllowedMethods, []string{"GET", "PUT", "DELETE"}) {
 		t.Fatalf("expected methods upper-cased and in display order, got %+v", p)
 	}
+
+	// managed_rules sent without allowed_methods: the default methods, like protection.
+	p, err = svc.Create(context.Background(), scope, Request{Name: "partial", ManagedRules: &ManagedRules{Enabled: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.ManagedRules.AllowedMethods, DefaultMethods) || p.ManagedRules.Protection != ProtectionStandard {
+		t.Fatalf("expected default methods and protection, got %+v", p.ManagedRules)
+	}
 }
 
 func TestCreate_Invalid(t *testing.T) {
@@ -153,7 +162,7 @@ func TestCreate_Invalid(t *testing.T) {
 		"long description":  {Name: "a", Description: strings.Repeat("d", 513)},
 		"bad mode":          {Name: "a", Mode: "On"},
 		"created off":       {Name: "a", Mode: " Off "},
-		"no methods":        {Name: "a", ManagedRules: &ManagedRules{Enabled: true}},
+		"no methods":        {Name: "a", ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{}}},
 		"trace":             {Name: "a", ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "TRACE"}}},
 		"method twice":      {Name: "a", ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "get"}}},
 		"bad protection":    {Name: "a", ManagedRules: &ManagedRules{Enabled: true, AllowedMethods: []string{"GET"}, Protection: "paranoid"}},

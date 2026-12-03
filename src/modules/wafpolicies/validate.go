@@ -22,6 +22,10 @@ func normalize(req *Request) {
 		req.ManagedRules = &mr
 	} else {
 		mr := *req.ManagedRules
+		if mr.AllowedMethods == nil {
+			// Left out: the Core Rule Set's default, like protection below. An explicit [] is still refused.
+			mr.AllowedMethods = append([]string(nil), DefaultMethods...)
+		}
 		methods := make([]string, 0, len(mr.AllowedMethods))
 		for _, m := range mr.AllowedMethods {
 			methods = append(methods, strings.ToUpper(strings.TrimSpace(m)))
