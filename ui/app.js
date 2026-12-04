@@ -11,6 +11,7 @@
    #/lbs/{id}/routes/{rid}            route details
    #/lbs/{id}/routes/{rid}/edit       edit a route
    #/target-groups[/new|/{id}[/edit]] target groups: backends routes forward to (ui/targetgroups.js)
+   #/waf-policies[/new|/{id}[/edit]]  WAF policies: firewall settings routes use (ui/wafpolicies.js)
    #/security-groups[/new|/{id}]      security groups (ui/securitygroups.js)
    #/system                           control plane health
 
@@ -126,10 +127,24 @@ function podCounts(pods) {
   (pods || []).forEach(p => { c[p.state] = (c[p.state] || 0) + 1; });
   return c;
 }
-function wafCounts(routes) {
-  const c = { On: 0, DetectionOnly: 0, Off: 0 };
-  routes.forEach(r => { c[r.waf?.engine_mode || 'On'] = (c[r.waf?.engine_mode || 'On'] || 0) + 1; });
+// wafModeOf returns a route's WAF mode: its policy's mode (block, detect, off), or 'none' when
+// it has no policy. policyMap maps policy IDs to policies.
+function wafModeOf(r, policyMap) {
+  if (!r.waf_policy_id) return 'none';
+  const p = policyMap.get(r.waf_policy_id);
+  return p ? p.mode : 'unknown';
+}
+// wafCounts counts routes by WAF mode; routes without a WAF count as off.
+function wafCounts(routes, policyMap) {
+  const c = { block: 0, detect: 0, off: 0 };
+  routes.forEach(r => { const m = wafModeOf(r, policyMap); c[m === 'block' || m === 'detect' ? m : 'off']++; });
   return c;
+}
+// wafCell shows a route's WAF: the mode badge and the policy's name, linked.
+function wafCell(r, policyMap) {
+  const p = r.waf_policy_id && policyMap.get(r.waf_policy_id);
+  if (!p) return wafBadge(wafModeOf(r, policyMap));
+  return `${wafBadge(p.mode)} <a class="cell-sub" href="#/waf-policies/${enc(p.id)}" onclick="event.stopPropagation()">${esc(p.name)}</a>`;
 }
 // actionsOf returns a route's actions: its rules' in priority order, then the default.
 function actionsOf(r) { return [...(r.rules || []).map(x => x.action), r.default_action].filter(Boolean); }
@@ -182,10 +197,13 @@ function podBadge(state) {
   const label = { current: 'Up to date', updating: 'Updating', stale: 'Not reporting' }[state] || state;
   return `<span class="badge ${kind}">${esc(label)}</span>`;
 }
+// wafBadge shows a WAF mode: a policy's (block, detect, off), or 'none' for a route without one.
 function wafBadge(mode) {
-  if (mode === 'On') return `<span class="badge good">${icon.shield}Blocking</span>`;
-  if (mode === 'DetectionOnly') return `<span class="badge warn">${icon.shield}Detect only</span>`;
-  return `<span class="badge bad">${icon.shield}Off</span>`;
+  if (mode === 'block') return `<span class="badge good">${icon.shield}Blocking</span>`;
+  if (mode === 'detect') return `<span class="badge warn">${icon.shield}Detect only</span>`;
+  if (mode === 'off') return `<span class="badge bad">${icon.shield}Paused</span>`;
+  if (mode === 'none') return `<span class="badge">${icon.shield}No WAF</span>`;
+  return `<span class="badge">${icon.shield}Unknown policy</span>`;
 }
 const algoLabel = {
   round_robin: 'Round robin', weighted_round_robin: 'Weighted round robin', least_conn: 'Least connections',
@@ -194,6 +212,7 @@ const algoLabel = {
 const triggerLabel = {
   create: 'Route added', update: 'Route replaced', patch: 'Route changed', delete: 'Route removed',
   startup: 'Republished at startup', 'lb-create': 'Load balancer created', 'target-group': 'Target group changed',
+  'waf-policy': 'WAF policy changed',
 };
 
 // meter renders a part-of-whole bar with a labeled legend (labels carry the meaning, not color).
@@ -271,7 +290,7 @@ function saveScope(e) {
   storageSet('lb.regionId', scope.regionId);
   renderScopeChip();
   closeScopeDialog();
-  if (['#/lbs/', '#/security-groups/', '#/target-groups/'].some(p => location.hash.startsWith(p))) location.hash = '#/overview';
+  if (['#/lbs/', '#/security-groups/', '#/target-groups/', '#/waf-policies/'].some(p => location.hash.startsWith(p))) location.hash = '#/overview';
   else route();
 }
 function hasScope() { return Boolean(scope.projectId && scope.regionId); }
@@ -288,13 +307,17 @@ const pages = [
   [/^#\/lbs$/, renderLBList],
   [/^#\/lbs\/new$/, renderLBCreate],
   [/^#\/lbs\/([^/]+)\/routes\/new$/, (id) => renderRouteForm(id, null)],
-  [/^#\/lbs\/([^/]+)\/routes\/([^/]+)\/edit$/, (id, rid) => renderRouteForm(id, rid)],
+  [/^#\/lbs\/([^/]+)\/routes\/([^/]+)\/edit(?:\?.*)?$/, (id, rid) => renderRouteForm(id, rid)],
   [/^#\/lbs\/([^/]+)\/routes\/([^/]+)$/, renderRouteDetail],
   [/^#\/lbs\/([^/]+)(?:\/([a-z]+))?$/, renderLBDetail],
   [/^#\/target-groups$/, (seq) => targetGroupsUI.renderList(seq)],
   [/^#\/target-groups\/new$/, (seq) => targetGroupsUI.renderForm(null, seq)],
   [/^#\/target-groups\/([^/]+)\/edit$/, (id, seq) => targetGroupsUI.renderForm(id, seq)],
   [/^#\/target-groups\/([^/]+)$/, (id, seq) => targetGroupsUI.renderDetail(id, seq)],
+  [/^#\/waf-policies$/, (seq) => wafPoliciesUI.renderList(seq)],
+  [/^#\/waf-policies\/new$/, (seq) => wafPoliciesUI.renderForm(null, seq)],
+  [/^#\/waf-policies\/([^/]+)\/edit(?:\?.*)?$/, (id, seq) => wafPoliciesUI.renderForm(id, seq)],
+  [/^#\/waf-policies\/([^/?]+)$/, (id, seq) => wafPoliciesUI.renderDetail(id, seq)],
   [/^#\/security-groups$/, (seq) => securityGroupPicker.renderList(seq)],
   [/^#\/security-groups\/new(?:\?(.*))?$/, (qs, seq) => securityGroupPicker.renderCreate(qs, seq)],
   [/^#\/security-groups\/([^/?]+)$/, (id, seq) => securityGroupPicker.renderDetail(id, seq)],
@@ -347,18 +370,19 @@ async function renderOverview(seq) {
         '<a class="btn btn-primary" href="#/lbs/new">' + icon.plus + 'Create load balancer</a>')}</div>`);
   }
 
-  const [bundles, groups] = await Promise.all([Promise.all(lbs.map(loadLBBundle)), targetGroupsUI.list().catch(() => [])]);
+  const [bundles, groups, policies] = await Promise.all([Promise.all(lbs.map(loadLBBundle)), targetGroupsUI.list().catch(() => []), wafPoliciesUI.list().catch(() => [])]);
   const routes = bundles.flatMap(b => b.routes);
+  const policyMap = byId(policies);
   const usedIds = new Set(routes.flatMap(groupIdsOf));
   const usedGroups = groups.filter(g => usedIds.has(g.id));
   const targetCount = usedGroups.reduce((n, g) => n + (g.targets || []).length, 0);
   const allPods = bundles.flatMap(b => b.pods.pods || []);
   const pc = podCounts(allPods);
-  const wc = wafCounts(routes);
+  const wc = wafCounts(routes, policyMap);
   const active = lbs.filter(l => l.state === 'ACTIVE').length;
   const domains = new Set(routes.flatMap(r => r.domains || []));
-  const crs = routes.filter(r => r.waf?.enable_crs).length;
-  const customRules = routes.filter(r => (r.waf?.custom_directives || '').trim()).length;
+  const usedPolicies = new Set(routes.map(r => r.waf_policy_id).filter(Boolean));
+  const noWAF = routes.filter(r => !r.waf_policy_id).length;
   const algos = {};
   usedGroups.forEach(g => { algos[g.algorithm] = (algos[g.algorithm] || 0) + 1; });
 
@@ -402,7 +426,7 @@ async function renderOverview(seq) {
       ${kpi('Routes', `${routes.length}`, `${plural(domains.size, 'domain')} served`)}
       ${kpi('Backend servers', `${targetCount}`, `in ${plural(usedGroups.length, 'target group')} in use · <a href="#/target-groups">all groups</a>`)}
       ${kpi('Data-plane pods', `${pc.current}<small>/${allPods.length}</small>`, podFoot)}
-      ${kpi('WAF protection', `${pct(wc.On, routes.length)}<small>%</small>`, routes.length ? `${wc.On} of ${plural(routes.length, 'route')} blocking attacks` : 'No routes yet')}
+      ${kpi('WAF protection', `${pct(wc.block, routes.length)}<small>%</small>`, routes.length ? `${wc.block} of ${plural(routes.length, 'route')} blocking attacks` : 'No routes yet')}
     </div>
 
     <div class="grid grid-main">
@@ -420,11 +444,12 @@ async function renderOverview(seq) {
         </div>
         <div class="card">
           <div class="card-head"><span class="card-title">Security posture</span><span class="card-sub">WAF mode per route</span></div>
-          ${meter([{ label: 'Blocking', value: wc.On, kind: 'good' }, { label: 'Detect only', value: wc.DetectionOnly, kind: 'warn' }, { label: 'Off', value: wc.Off, kind: 'bad' }])}
-          <dl class="dl" style="margin-top:16px">
-            <dt>OWASP Core Rule Set</dt><dd>${crs} of ${plural(routes.length, 'route')}</dd>
-            <dt>Custom rules</dt><dd>${plural(customRules, 'route')}</dd>
-          </dl>
+          ${meter([{ label: 'Blocking', value: wc.block, kind: 'good' }, { label: 'Detect only', value: wc.detect, kind: 'warn' }, { label: 'Off or no WAF', value: wc.off, kind: 'bad' }])}
+          <div class="stack" style="gap:6px;margin-top:16px;font-size:13px">
+            <div class="bar-row-head"><span>WAF policies in use</span><span>${usedPolicies.size} of ${policies.length}</span></div>
+            <div class="bar-row-head"><span>Routes without a WAF</span><span>${noWAF}</span></div>
+            <a href="#/waf-policies">All WAF policies</a>
+          </div>
         </div>
       </div>
     </div>
@@ -583,7 +608,8 @@ async function renderLBDetail(id, tab, seq) {
 
   const lb = await data.getLB(id);
   setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name }]);
-  const [b, groups] = await Promise.all([loadLBBundle(lb), targetGroupsUI.list().catch(() => [])]);
+  const [b, groups, policies] = await Promise.all([loadLBBundle(lb), targetGroupsUI.list().catch(() => []), wafPoliciesUI.list().catch(() => [])]);
+  const policyMap = byId(policies);
   const c = podCounts(b.pods.pods);
   const used = new Set(b.routes.flatMap(groupIdsOf));
   const groupMap = byId(groups);
@@ -606,10 +632,10 @@ async function renderLBDetail(id, tab, seq) {
 
   let body = '';
   if (tab === 'targets') body = targetGroupsTab(lb, b.routes, groups);
-  else if (tab === 'security') body = securityTab(lb, b.routes);
+  else if (tab === 'security') body = securityTab(lb, b.routes, policies);
   else if (tab === 'history') body = historyTab(b.pods, await data.revisions(id, 50));
   else if (tab === 'config') body = '<div class="card"><div class="card-head"><span class="card-title">Compiled Caddy config</span><button class="btn btn-sm" onclick="copyConfig()">' + icon.copy + 'Copy</button></div><pre class="code" id="config-json">Loading…</pre></div>';
-  else body = routesTab(lb, b.routes, groupMap);
+  else body = routesTab(lb, b.routes, groupMap, policyMap);
 
   if (!renderInto(seq, head + lbProgress(lb) + createWarningsNotice(lb) + kpis + tabsHtml + body)) return;
   refreshWhile(isPending(lb.state) && tab !== 'config' && tab !== 'security', seq);
@@ -653,7 +679,7 @@ function matchText(conds) {
   }).join(' <b>and</b> ') || '—';
 }
 
-function routesTab(lb, routes, groupMap) {
+function routesTab(lb, routes, groupMap, policyMap) {
   if (!routes.length) {
     return `<div class="card">${empty(icon.route, 'No routes yet',
       'A route says which domains and ports this load balancer answers on, and where requests go: to target groups by rules on path, method, header or query, or a redirect or fixed answer.',
@@ -666,7 +692,7 @@ function routesTab(lb, routes, groupMap) {
       <td><div class="chips">${(r.listen_ports || []).map(p => `<span class="chip">${esc(p === ':443' ? 'HTTPS 443' : p === ':80' ? 'HTTP 80' : p)}</span>`).join('')}</div></td>
       <td class="num">${(r.rules || []).length}</td>
       <td>${actionText(r.default_action, groupMap)}</td>
-      <td>${wafBadge(r.waf?.engine_mode)}</td>
+      <td>${wafCell(r, policyMap)}</td>
     </tr>`).join('');
   return `<div class="card card-flush"><div class="table-wrap"><table class="table">
     <thead><tr><th>Route</th><th>Domains</th><th>Ports</th><th class="num">Rules</th><th>Default action</th><th>WAF</th></tr></thead>
@@ -700,34 +726,39 @@ function targetGroupsTab(lb, routes, groups) {
     <tbody>${rows}</tbody></table></div></div>`;
 }
 
-function securityTab(lb, routes) {
+function securityTab(lb, routes, policies) {
   const groups = `<div class="card" style="margin-bottom:16px">
       <div class="card-head"><span class="card-title">Security groups</span></div>
       <div id="lb-sg"><div class="faint">Loading security groups…</div></div>
     </div>`;
-  return groups + wafSection(lb, routes);
+  return groups + wafSection(lb, routes, policies);
 }
 
-function wafSection(lb, routes) {
-  if (!routes.length) return `<div class="card">${empty(icon.shield, 'No WAF settings yet', 'Each route has its own WAF settings. Add a route first.')}</div>`;
-  const wc = wafCounts(routes);
+// wafSection shows the WAF policy of each route, and lets you pick another.
+function wafSection(lb, routes, policies) {
+  const manage = `<a class="card-sub" href="#/waf-policies">Manage WAF policies</a>`;
+  if (!routes.length) return `<div class="card">${empty(icon.shield, 'No routes yet', 'Each route picks a WAF policy. Add a route first.')}</div>`;
+  const policyMap = byId(policies);
+  const wc = wafCounts(routes, policyMap);
   const rows = routes.map(r => {
-    const rules = (r.waf?.custom_directives || '').split('\n').filter(l => l.trim()).length;
+    const p = policyMap.get(r.waf_policy_id);
     return `<tr>
       <td><a class="cell-main" href="#/lbs/${enc(lb.id)}/routes/${enc(r.id)}">${esc(r.name)}</a></td>
-      <td><select class="select" style="width:auto" onchange="setWafMode('${esc(lb.id)}','${esc(r.id)}',this.value)" aria-label="WAF mode for ${esc(r.name)}">
-        ${['On', 'DetectionOnly', 'Off'].map(m => `<option value="${m}" ${r.waf?.engine_mode === m ? 'selected' : ''}>${{ On: 'Blocking', DetectionOnly: 'Detect only', Off: 'Off' }[m]}</option>`).join('')}
+      <td><select class="select" style="width:auto;max-width:280px" onchange="setRoutePolicy('${esc(lb.id)}','${esc(r.id)}',this)" aria-label="WAF policy for ${esc(r.name)}">
+        <option value="">No WAF</option>${wafPoliciesUI.options(policies, r.waf_policy_id)}
+        ${r.waf_policy_id && !p ? `<option value="${esc(r.waf_policy_id)}" selected>${esc(r.waf_policy_id)} (not found)</option>` : ''}
       </select></td>
-      <td>${r.waf?.enable_crs ? '<span class="badge good">On</span>' : '<span class="badge">Off</span>'}</td>
-      <td class="num">${rules}</td>
+      <td>${wafBadge(wafModeOf(r, policyMap))}</td>
+      <td>${p ? (p.managed_rules?.enabled ? '<span class="badge good">On</span>' : '<span class="badge">Off</span>') : '<span class="faint">—</span>'}</td>
     </tr>`;
   }).join('');
   return `<div class="card" style="margin-bottom:16px">
-      <div class="card-head"><span class="card-title">WAF mode per route</span></div>
-      ${meter([{ label: 'Blocking', value: wc.On, kind: 'good' }, { label: 'Detect only', value: wc.DetectionOnly, kind: 'warn' }, { label: 'Off', value: wc.Off, kind: 'bad' }])}
+      <div class="card-head"><span class="card-title">WAF per route</span>${manage}</div>
+      ${meter([{ label: 'Blocking', value: wc.block, kind: 'good' }, { label: 'Detect only', value: wc.detect, kind: 'warn' }, { label: 'Off or no WAF', value: wc.off, kind: 'bad' }])}
+      ${policies.length ? '' : `<p class="faint" style="margin-top:12px">No WAF policies in this project yet. <a href="#/waf-policies/new">Create one</a>, then pick it here.</p>`}
     </div>
     <div class="card card-flush"><div class="table-wrap"><table class="table">
-      <thead><tr><th>Route</th><th>Mode</th><th>OWASP Core Rule Set</th><th class="num">Custom rule lines</th></tr></thead>
+      <thead><tr><th>Route</th><th>WAF policy</th><th>Mode</th><th>OWASP Core Rule Set</th></tr></thead>
       <tbody>${rows}</tbody></table></div></div>`;
 }
 
@@ -756,15 +787,16 @@ function historyTab(rollout, revs) {
     <tbody>${rows}</tbody></table></div></div>`;
 }
 
-async function setWafMode(lbId, rid, mode) {
+// setRoutePolicy gives a route another WAF policy ("" for none), from the security tab.
+async function setRoutePolicy(lbId, rid, select) {
+  select.disabled = true;
   try {
-    await data.patchRoute(lbId, rid, { waf: { engine_mode: mode } });
-    toast('good', 'WAF mode saved. Pods pick it up within a few seconds.');
-    route();
+    await data.patchRoute(lbId, rid, { waf_policy_id: select.value });
+    toast('good', select.value ? 'WAF policy saved. Pods pick it up within a few seconds.' : 'WAF removed from the route. Pods pick it up within a few seconds.');
   } catch (e) {
-    toast('bad', 'Could not change the WAF mode: ' + e.message);
-    route();
+    toast('bad', 'Could not change the WAF policy: ' + e.message);
   }
+  rerender();
 }
 
 // removeLB asks before deleting a load balancer. If it has its own security group (made because
@@ -822,18 +854,20 @@ async function renderRouteDetail(id, rid, seq) {
   seq = renderSeq;
   setNav('lbs');
   if (!hasScope()) return renderInto(seq, needScopeView());
-  const [lb, r, groups] = await Promise.all([data.getLB(id), data.route(id, rid), targetGroupsUI.list().catch(() => [])]);
+  const [lb, r, groups, policies] = await Promise.all([data.getLB(id), data.route(id, rid), targetGroupsUI.list().catch(() => []), wafPoliciesUI.list().catch(() => [])]);
   setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name, href: `#/lbs/${enc(id)}` }, { label: r.name }]);
   const groupMap = byId(groups);
+  const policyMap = byId(policies);
+  const policy = policyMap.get(r.waf_policy_id);
 
   const rules = (r.rules || []).map(x => `<tr><td class="num mono">${x.priority}</td><td>${matchText(conditionsOf(x))}</td><td>${actionText(x.action, groupMap)}</td></tr>`).join('');
   renderInto(seq, `
-    ${pageHead(`<span class="title-row">${esc(r.name)} ${wafBadge(r.waf?.engine_mode)}</span>`, `Route on <a href="#/lbs/${enc(id)}">${esc(lb.name)}</a> · updated ${ago(r.updated_at)}`,
+    ${pageHead(`<span class="title-row">${esc(r.name)} ${wafBadge(wafModeOf(r, policyMap))}</span>`, `Route on <a href="#/lbs/${enc(id)}">${esc(lb.name)}</a> · updated ${ago(r.updated_at)}`,
       `<a class="btn" href="#/lbs/${enc(id)}/routes/${enc(rid)}/edit">${icon.edit}Edit</a>
        <button class="btn btn-danger" onclick="removeRoute('${esc(id)}','${esc(rid)}',${esc(JSON.stringify(r.name))})">${icon.trash}Delete</button>`)}
     <div class="grid grid-2">
       <div class="card">
-        <div class="card-head"><span class="card-title">Where traffic arrives</span></div>
+        <div class="card-head"><span class="card-title">Where traffic arrives</span><a class="card-sub" href="#/lbs/${enc(id)}/routes/${enc(rid)}/edit?section=traffic">Change</a></div>
         <dl class="dl">
           <dt>Domains</dt><dd><div class="chips">${(r.domains || []).length ? r.domains.map(d => `<span class="chip">${esc(d)}</span>`).join('') : '<span class="chip">any host (catch-all)</span>'}</div></dd>
           <dt>Ports</dt><dd><div class="chips">${(r.listen_ports || []).map(p => `<span class="chip">${esc(p)}</span>`).join('')}</div></dd>
@@ -841,18 +875,21 @@ async function renderRouteDetail(id, rid, seq) {
         </dl>
       </div>
       <div class="card">
-        <div class="card-head"><span class="card-title">Security</span></div>
+        <div class="card-head"><span class="card-title">Security</span><a class="card-sub" href="#/lbs/${enc(id)}/routes/${enc(rid)}/edit?section=security">Change</a></div>
         <dl class="dl">
-          <dt>WAF mode</dt><dd>${wafBadge(r.waf?.engine_mode)}</dd>
-          <dt>OWASP Core Rule Set</dt><dd>${r.waf?.enable_crs ? 'On' : 'Off'}</dd>
-          ${r.waf?.enable_crs && r.waf?.engine_mode !== 'Off' ? `<dt>PUT, PATCH, DELETE</dt><dd>${r.waf.allow_api_methods ? 'Allowed' : 'Blocked (403)'}</dd>` : ''}
-          <dt>Custom rules</dt><dd>${(r.waf?.custom_directives || '').trim() ? `<pre class="code" style="max-height:160px">${esc(r.waf.custom_directives)}</pre>` : '<span class="faint">None</span>'}</dd>
+          <dt>WAF policy</dt><dd>${policy ? `<a href="#/waf-policies/${enc(policy.id)}">${esc(policy.name)}</a>`
+            : r.waf_policy_id ? `<span class="warn-text">${esc(r.waf_policy_id)} not found</span>` : '<span class="faint">None: no WAF on this route</span>'}</dd>
+          <dt>Mode</dt><dd>${wafBadge(wafModeOf(r, policyMap))}</dd>
+          ${policy && policy.mode !== 'off' ? `<dt>OWASP Core Rule Set</dt><dd>${policy.managed_rules?.enabled ? 'On' : 'Off'}</dd>
+          ${policy.managed_rules?.enabled ? `<dt>Allowed methods</dt><dd>${(policy.managed_rules.allowed_methods || []).map(esc).join(', ')}</dd>` : ''}
+          <dt>IP lists</dt><dd>${wafPoliciesUI.ipText(policy)}</dd>
+          <dt>Custom rules</dt><dd>${(policy.custom_directives || '').trim() ? `${plural(policy.custom_directives.split('\n').filter(l => l.trim() && !l.trim().startsWith('#')).length, 'line')} · <a href="#/waf-policies/${enc(policy.id)}">view</a>` : '<span class="faint">None</span>'}</dd>` : ''}
         </dl>
       </div>
     </div>
     ${warningsNotice(r.warnings)}
     <div class="card card-flush">
-      <div class="card-head"><span class="card-title">Where requests go</span><span class="card-sub">rules by priority, first match wins</span></div>
+      <div class="card-head"><span class="card-title">Where requests go</span><span class="card-sub">rules by priority, first match wins · <a href="#/lbs/${enc(id)}/routes/${enc(rid)}/edit?section=rules">Change</a></span></div>
       <div class="table-wrap"><table class="table"><thead><tr><th class="num">Priority</th><th>When</th><th>Then</th></tr></thead>
         <tbody>${rules}<tr><td class="num faint">Default</td><td class="faint">${rules ? 'Anything no rule matches' : 'Every request'}</td><td>${actionText(r.default_action, groupMap)}</td></tr></tbody></table></div>
     </div>`);
@@ -904,7 +941,15 @@ function conditionRow(c) {
     </div>
     <div class="cond-values">${values.map(v => conditionValue(c.type, v)).join('')}</div>
     <button class="btn btn-ghost btn-sm cond-add-value" type="button" data-act="add-value">${icon.plus}Add OR value</button>
-    ${c.type === 'path' ? '<span class="field-hint">Exact (/login) or with * as the only wildcard (/api/*, *.png); /api/* also covers /api. No regex.</span>' : ''}
+    ${c.type === 'path' ? `<details class="field-hint hint-more">
+      <summary>Exact (/login) or with * as the wildcard (/api/*, *.png). No regex. <span class="hint-more-toggle">More</span></summary>
+      <ul>
+        <li>/api/* also covers /api.</li>
+        <li>Starts with / or *, 1 to 256 characters.</li>
+        <li>Valid: a-z, A-Z, 0-9 and URL characters such as - _ . ~ / ( ) | $</li>
+        <li>Not allowed: spaces, ?, ^, \\, { }</li>
+        <li>( ) and | match as plain text, not as regex.</li>
+      </ul></details>` : ''}
   </div>`;
 }
 
@@ -1032,189 +1077,221 @@ function readRule(el) {
   return { priority, conditions, action: readAction(el.querySelector('.action-edit'), what) };
 }
 
+// The route form, in sections (ui/sectionform.js): a wizard with a review when adding, any
+// section from the side list when editing. "Change" links on the route page open one section:
+// #/lbs/{id}/routes/{rid}/edit?section=rules
 async function renderRouteForm(id, rid, seq) {
   seq = renderSeq;
   setNav('lbs');
   if (!hasScope()) return renderInto(seq, needScopeView());
   const [lb, existing] = await Promise.all([data.getLB(id), rid ? data.route(id, rid) : Promise.resolve(null)]);
-  let groups = await targetGroupsUI.list().catch(() => []);
+  let [groups, policies] = await Promise.all([targetGroupsUI.list().catch(() => []), wafPoliciesUI.list().catch(() => [])]);
   const editing = Boolean(existing);
   setCrumbs([{ label: 'Load balancers', href: '#/lbs' }, { label: lb.name, href: `#/lbs/${enc(id)}` },
     ...(editing ? [{ label: existing.name, href: `#/lbs/${enc(id)}/routes/${enc(rid)}` }, { label: 'Edit' }] : [{ label: 'Add route' }])]);
 
-  const r = existing || { name: '', domains: [], listen_ports: [':80', ':443'], default_action: { type: 'forward', target_group_id: groups.length === 1 ? groups[0].id : '' }, rules: [], waf: { engine_mode: 'On', enable_crs: true, custom_directives: '' } };
+  const r = existing || { name: '', domains: [], listen_ports: [':80', ':443'], default_action: { type: 'forward', target_group_id: groups.length === 1 ? groups[0].id : '' }, rules: [], waf_policy_id: policies.length === 1 ? policies[0].id : '' };
   const ports = r.listen_ports || [];
   const oldPorts = ports.filter(p => p !== ':80' && p !== ':443'); // saved before only 80/443 were served; kept as they are
   const back = editing ? `#/lbs/${enc(id)}/routes/${enc(rid)}` : `#/lbs/${enc(id)}`;
-
-  if (!renderInto(seq, `
-    ${pageHead(editing ? `Edit ${esc(existing.name)}` : 'Add route', `On load balancer <a href="#/lbs/${enc(id)}">${esc(lb.name)}</a>. Saving checks the full config with the same Caddy + WAF code the load balancer runs, and publishes it only if it loads.`)}
-    <div class="card">
-      <form class="form" id="route-form" novalidate>
-        <div id="form-error" class="form-error" hidden></div>
-
-        <div class="form-section">
-          <div class="form-section-title">Basics</div>
-          <label class="field"><span class="field-label">Name</span>
-            <input class="input" name="name" required maxlength="128" value="${esc(r.name)}" placeholder="customer-portal-api" autocomplete="off" /></label>
-        </div>
-
-        <div class="form-section">
-          <div class="form-section-title">Where traffic arrives</div>
-          <label class="field"><span class="field-label">Domains</span>
-            <textarea class="textarea" name="domains" rows="3" placeholder="api.example.com&#10;www.example.com">${esc((r.domains || []).join('\n'))}</textarea>
-            <span class="field-hint">One per line. Leave empty to answer on the load balancer's IP for any host (HTTP only).</span></label>
-          <div class="field"><span class="field-label">Ports</span>
-            <div class="choice-group">
-              <label class="choice"><input type="checkbox" name="port80" ${ports.includes(':80') ? 'checked' : ''} /><span>HTTP · 80</span></label>
-              <label class="choice"><input type="checkbox" name="port443" ${ports.includes(':443') ? 'checked' : ''} /><span>HTTPS · 443</span></label>
-            </div>
-            <span class="field-hint">HTTPS gets an automatic certificate once the domain's DNS points at the load balancer. HTTP requests for an HTTPS-only domain are redirected.${oldPorts.length ? ` This route also keeps ${oldPorts.map(esc).join(', ')}, saved before only 80 and 443 were served.` : ''}</span>
-          </div>
-        </div>
-
-        <div class="form-section">
-          <div class="form-section-title">Where requests go</div>
-          <p class="form-section-sub">Rules send matching requests somewhere; everything else gets the default action.
-            Backends live in <a href="#/target-groups" target="_blank">target groups</a>:
-            <a href="#/target-groups/new" target="_blank">create one</a> in a new tab, then <button class="btn btn-ghost btn-sm" type="button" data-act="reload-groups">reload the list</button>.</p>
-          ${warningsNotice(existing?.warnings)}
-          <div id="rules" class="stack" style="gap:12px"></div>
-          <div><button class="btn btn-sm" type="button" data-act="add-rule">${icon.plus}Add rule</button></div>
-          <div class="rule-edit rule-default">
-            <div class="form-section-title" style="font-size:13px">Default action</div>
-            <span class="field-hint" style="margin-top:-8px">For requests no rule matches.</span>
-            <div id="default-action">${actionEditor(r.default_action, groups)}</div>
-          </div>
-        </div>
-
-        <div class="form-section">
-          <div class="form-section-title">Web application firewall</div>
-          <div class="choice-group" role="radiogroup" aria-label="WAF mode">
-            ${[['On', 'Block attacks'], ['DetectionOnly', 'Detect only (log, don\'t block)'], ['Off', 'Off']].map(([v, l]) =>
-              `<label class="choice"><input type="radio" name="waf" value="${v}" ${r.waf?.engine_mode === v ? 'checked' : ''} /><span>${l}</span></label>`).join('')}
-          </div>
-          <label class="checkbox"><input type="checkbox" name="crs" ${r.waf?.enable_crs ? 'checked' : ''} /> Use the OWASP Core Rule Set (recommended)</label>
-          <label class="checkbox"><input type="checkbox" name="apiMethods" ${r.waf?.allow_api_methods ? 'checked' : ''} /> Allow PUT, PATCH and DELETE</label>
-          <span class="field-hint">The Core Rule Set allows only GET, HEAD, POST and OPTIONS and answers other methods with 403. Tick this for a REST API that uses PUT, PATCH or DELETE.</span>
-          <label class="field"><span class="field-label">Custom rules <span class="faint">(optional, SecLang)</span></span>
-            <textarea class="textarea" name="directives" placeholder='SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"'>${esc(r.waf?.custom_directives || '')}</textarea></label>
-        </div>
-
-        <div class="form-actions">
-          <button class="btn btn-primary" type="submit">${editing ? 'Save and publish' : 'Add and publish'}</button>
-          <a class="btn btn-ghost" href="${back}">Cancel</a>
-        </div>
-      </form>
-    </div>`)) return;
-
-  const form = document.getElementById('route-form');
-  const rulesEl = document.getElementById('rules');
-  (r.rules || []).forEach(x => rulesEl.insertAdjacentHTML('beforeend', ruleEditor(x, groups)));
-  rulesEl.querySelectorAll('.rule-edit').forEach(refreshConditions);
+  const state = {
+    name: r.name, domains: r.domains || [], listen_ports: ports, rules: r.rules || [],
+    default_action: r.default_action, waf_policy_id: r.waf_policy_id || '',
+  };
 
   // A target group on another network than the load balancer may be unreachable: say so.
   const checkNetwork = sel => {
     const g = groups.find(x => x.id === sel.value);
     sel.closest('.field').querySelector('[data-k=net-warn]').hidden = !(g && lb.network_id && g.network_id !== lb.network_id);
   };
-  form.querySelectorAll('[data-k=tg]').forEach(checkNetwork);
-  form.addEventListener('change', e => {
-    if (e.target.matches('[data-k=add-cond]') && e.target.value) {
-      const ruleEl = e.target.closest('.rule-edit');
-      ruleEl.querySelector('.cond-list').insertAdjacentHTML('beforeend', conditionRow({ type: e.target.value }));
-      e.target.value = '';
-      refreshConditions(ruleEl);
-      const row = ruleEl.querySelector('.cond-list').lastElementChild;
-      (row.querySelector('[data-k=name]') || row.querySelector('[data-k=value]')).focus();
-    }
-    if (e.target.matches('[data-k=type]')) e.target.closest('.action-edit').dataset.type = e.target.value;
-    if (e.target.matches('[data-k=tg]')) checkNetwork(e.target);
-  });
-  form.addEventListener('click', async e => {
-    const act = e.target.closest('[data-act]')?.dataset.act;
-    if (act === 'add-rule') {
-      const used = [...rulesEl.querySelectorAll('[data-k=priority]')].map(i => parseInt(i.value, 10) || 0);
-      const next = (used.length ? Math.max(...used) : 0) + 10;
-      rulesEl.insertAdjacentHTML('beforeend', ruleEditor({ priority: next, conditions: [], action: { type: 'forward', target_group_id: '' } }, groups));
-      refreshConditions(rulesEl.lastElementChild);
-      rulesEl.lastElementChild.querySelector('[data-k=add-cond]').focus();
-    }
-    if (act === 'remove-rule') e.target.closest('.rule-edit').remove();
-    if (act === 'add-value' || act === 'remove-value' || act === 'remove-cond') {
-      const ruleEl = e.target.closest('.rule-edit'), cond = e.target.closest('.cond');
-      if (act === 'add-value') addConditionValue(cond);
-      if (act === 'remove-cond') cond.remove();
-      if (act === 'remove-value') {
-        // Removing the last value removes the condition.
-        if (cond.querySelectorAll('.cond-value').length > 1) e.target.closest('.cond-value').remove(); else cond.remove();
-      }
-      refreshConditions(ruleEl);
-    }
-    if (act === 'reload-groups') {
-      try {
-        groups = await targetGroupsUI.list();
-        form.querySelectorAll('[data-k=tg]').forEach(sel => {
-          const keep = sel.value;
-          sel.innerHTML = `<option value="">Choose a target group</option>${targetGroupsUI.options(groups, keep)}`;
-          checkNetwork(sel);
+  const policyOptions = keep => `<option value="">No WAF</option>${wafPoliciesUI.options(policies, keep)}
+    ${keep && !policies.some(p => p.id === keep) ? `<option value="${esc(keep)}" selected>${esc(keep)} (not found)</option>` : ''}`;
+  const chips = list => `<div class="chips">${list.map(x => `<span class="chip">${esc(x)}</span>`).join('')}</div>`;
+
+  const sections = [
+    {
+      key: 'basics', title: 'Name',
+      sub: 'How this route shows in the console.',
+      html: s => `<label class="field"><span class="field-label">Name</span>
+          <input class="input" name="name" required maxlength="128" value="${esc(s.name)}" placeholder="customer-portal-api" autocomplete="off" /></label>`,
+      read: (el, s) => {
+        const name = el.querySelector('[name=name]');
+        s.name = name.value.trim();
+        if (!s.name) throw sectionForm.invalid('Give the route a name.', name);
+      },
+      summary: s => `<dl class="dl"><dt>Name</dt><dd>${esc(s.name)}</dd></dl>`,
+    },
+    {
+      key: 'traffic', title: 'Where traffic arrives',
+      sub: 'The domains and ports this route answers on.',
+      html: s => `<label class="field"><span class="field-label">Domains</span>
+          <textarea class="textarea" name="domains" rows="3" placeholder="api.example.com&#10;www.example.com">${esc(s.domains.join('\n'))}</textarea>
+          <span class="field-hint">One per line. Leave empty to answer on the load balancer's IP for any host (HTTP only).</span></label>
+        <div class="field"><span class="field-label">Ports</span>
+          <div class="choice-group">
+            <label class="choice"><input type="checkbox" name="port80" ${s.listen_ports.includes(':80') ? 'checked' : ''} /><span>HTTP · 80</span></label>
+            <label class="choice"><input type="checkbox" name="port443" ${s.listen_ports.includes(':443') ? 'checked' : ''} /><span>HTTPS · 443</span></label>
+          </div>
+          <span class="field-hint">HTTPS gets an automatic certificate once the domain's DNS points at the load balancer. HTTP requests for an HTTPS-only domain are redirected.${oldPorts.length ? ` This route also keeps ${oldPorts.map(esc).join(', ')}, saved before only 80 and 443 were served.` : ''}</span>
+        </div>`,
+      read: (el, s) => {
+        s.domains = el.querySelector('[name=domains]').value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+        const p80 = el.querySelector('[name=port80]'), p443 = el.querySelector('[name=port443]');
+        s.listen_ports = [p80.checked && ':80', p443.checked && ':443', ...oldPorts].filter(Boolean);
+        if (!s.listen_ports.length) throw sectionForm.invalid('Pick at least one port.', p80);
+      },
+      summary: s => `<dl class="dl">
+          <dt>Domains</dt><dd>${s.domains.length ? chips(s.domains) : '<span class="faint">Any host (catch-all)</span>'}</dd>
+          <dt>Ports</dt><dd>${chips(s.listen_ports)}</dd></dl>`,
+    },
+    {
+      key: 'rules', title: 'Where requests go',
+      sub: `Rules send matching requests somewhere; everything else gets the default action.
+        Backends live in <a href="#/target-groups" target="_blank">target groups</a>:
+        <a href="#/target-groups/new" target="_blank">create one</a> in a new tab, then <button class="btn btn-ghost btn-sm" type="button" data-act="reload-groups">reload the list</button>.`,
+      html: s => `${warningsNotice(existing?.warnings)}
+        <div class="stack rule-list" style="gap:12px">${s.rules.map(x => ruleEditor(x, groups)).join('')}</div>
+        <div><button class="btn btn-sm" type="button" data-act="add-rule">${icon.plus}Add rule</button></div>
+        <div class="rule-edit rule-default">
+          <div class="form-section-title" style="font-size:13px">Default action</div>
+          <span class="field-hint" style="margin-top:-8px">For requests no rule matches.</span>
+          <div class="default-action">${actionEditor(s.default_action, groups)}</div>
+        </div>`,
+      init: (el) => {
+        const rulesEl = el.querySelector('.rule-list');
+        rulesEl.querySelectorAll('.rule-edit').forEach(refreshConditions);
+        el.querySelectorAll('[data-k=tg]').forEach(checkNetwork);
+        el.addEventListener('change', e => {
+          if (e.target.matches('[data-k=add-cond]') && e.target.value) {
+            const ruleEl = e.target.closest('.rule-edit');
+            ruleEl.querySelector('.cond-list').insertAdjacentHTML('beforeend', conditionRow({ type: e.target.value }));
+            e.target.value = '';
+            refreshConditions(ruleEl);
+            const row = ruleEl.querySelector('.cond-list').lastElementChild;
+            (row.querySelector('[data-k=name]') || row.querySelector('[data-k=value]')).focus();
+          }
+          if (e.target.matches('[data-k=type]')) e.target.closest('.action-edit').dataset.type = e.target.value;
+          if (e.target.matches('[data-k=tg]')) checkNetwork(e.target);
         });
-        toast('good', `${plural(groups.length, 'target group')} loaded`);
-      } catch (err) { toast('bad', 'Could not load target groups: ' + err.message); }
-    }
+        el.addEventListener('click', e => {
+          const act = e.target.closest('[data-act]')?.dataset.act;
+          if (act === 'add-rule') {
+            const used = [...rulesEl.querySelectorAll('[data-k=priority]')].map(i => parseInt(i.value, 10) || 0);
+            const next = (used.length ? Math.max(...used) : 0) + 10;
+            rulesEl.insertAdjacentHTML('beforeend', ruleEditor({ priority: next, conditions: [], action: { type: 'forward', target_group_id: '' } }, groups));
+            refreshConditions(rulesEl.lastElementChild);
+            rulesEl.lastElementChild.querySelector('[data-k=add-cond]').focus();
+          }
+          if (act === 'remove-rule') e.target.closest('.rule-edit').remove();
+          if (act === 'add-value' || act === 'remove-value' || act === 'remove-cond') {
+            const ruleEl = e.target.closest('.rule-edit'), cond = e.target.closest('.cond');
+            if (act === 'add-value') addConditionValue(cond);
+            if (act === 'remove-cond') cond.remove();
+            if (act === 'remove-value') {
+              // Removing the last value removes the condition.
+              if (cond.querySelectorAll('.cond-value').length > 1) e.target.closest('.cond-value').remove(); else cond.remove();
+            }
+            refreshConditions(ruleEl);
+          }
+        });
+        // Enter in a filled value box adds another OR value; in an empty one it does nothing.
+        // It never splits text, and it never moves to the next step (default prevented).
+        el.addEventListener('keydown', e => {
+          if (e.key !== 'Enter' || !e.target.matches('.cond [data-k=value], .cond [data-k=name]')) return;
+          e.preventDefault();
+          const cond = e.target.closest('.cond');
+          if (e.target.matches('[data-k=name]')) return cond.querySelector('[data-k=value]').focus();
+          if (!e.target.value.trim()) return; // fill this box before adding another
+          if (addConditionValue(cond, e.target.closest('.cond-value'))) refreshConditions(cond.closest('.rule-edit'));
+        });
+      },
+      read: (el, s) => {
+        const rules = [...el.querySelectorAll('.rule-list > .rule-edit')].map(readRule);
+        const dup = rules.find((x, i) => rules.findIndex(y => y.priority === x.priority) !== i);
+        if (dup) throw new Error(`Two rules have priority ${dup.priority}: each needs its own.`);
+        s.rules = rules;
+        s.default_action = readAction(el.querySelector('.default-action .action-edit'), 'Default action');
+      },
+      summary: s => {
+        const gm = byId(groups);
+        const rows = [...s.rules].sort((a, b) => a.priority - b.priority)
+          .map(x => `<tr><td class="num mono">${x.priority}</td><td>${matchText(conditionsOf(x))}</td><td>${actionText(x.action, gm)}</td></tr>`).join('');
+        return `<div class="table-wrap"><table class="table"><thead><tr><th class="num">Priority</th><th>When</th><th>Then</th></tr></thead>
+          <tbody>${rows}<tr><td class="num faint">Default</td><td class="faint">${rows ? 'Anything no rule matches' : 'Every request'}</td><td>${actionText(s.default_action, gm)}</td></tr></tbody></table></div>`;
+      },
+    },
+    {
+      key: 'security', title: 'Security',
+      sub: 'The web application firewall for this route.',
+      html: s => `<label class="field"><span class="field-label">WAF policy</span>
+          <select class="select" name="waf_policy">${policyOptions(s.waf_policy_id)}</select>
+          <span class="field-hint">Blocks attacks such as SQL injection and cross-site scripting before they reach your servers.
+            Policies are shared in the project: <a href="#/waf-policies/new" target="_blank">create one</a> in a new tab, then
+            <button class="btn btn-ghost btn-sm" type="button" data-act="reload-policies">reload the list</button>.</span></label>`,
+      init: (el) => {
+        el.addEventListener('click', async e => {
+          if (e.target.closest('[data-act]')?.dataset.act !== 'reload-policies') return;
+          try {
+            policies = await wafPoliciesUI.list();
+            const sel = el.querySelector('[name=waf_policy]');
+            sel.innerHTML = policyOptions(sel.value);
+            toast('good', `${policies.length} WAF ${policies.length === 1 ? 'policy' : 'policies'} loaded`);
+          } catch (err) { toast('bad', 'Could not load WAF policies: ' + err.message); }
+        });
+      },
+      read: (el, s) => { s.waf_policy_id = el.querySelector('[name=waf_policy]').value; },
+      summary: s => {
+        const p = policies.find(x => x.id === s.waf_policy_id);
+        return `<dl class="dl"><dt>WAF policy</dt><dd>${p ? `${esc(p.name)} ${wafBadge(p.mode)}` : s.waf_policy_id ? esc(s.waf_policy_id) : '<span class="faint">None: no WAF on this route</span>'}</dd></dl>`;
+      },
+    },
+  ];
+
+  if (!renderInto(seq, `
+    ${pageHead(editing ? `Edit ${esc(existing.name)}` : 'Add route', `On load balancer <a href="#/lbs/${enc(id)}">${esc(lb.name)}</a>. Saving checks the full config with the same Caddy + WAF code the load balancer runs, and publishes it only if it loads.`)}
+    <div id="route-form"></div>`)) return;
+
+  const sf = sectionForm.mount(document.getElementById('route-form'), {
+    mode: editing ? 'edit' : 'create',
+    sections,
+    state,
+    submitLabel: editing ? 'Save and publish' : 'Add and publish',
+    cancelHref: back,
+    // The server's message opens the section it is about.
+    errorSection: msg => /waf/i.test(msg) ? 'security'
+      : /route name/i.test(msg) ? 'basics'
+        : /domain|port/i.test(msg) ? 'traffic'
+          : /rule|action|target.group|condition|priority|redirect|fixed_response|forward/i.test(msg) ? 'rules' : '',
+    onSubmit: async s => {
+      const body = { name: s.name, domains: s.domains, listen_ports: s.listen_ports, rules: s.rules, default_action: s.default_action, waf_policy_id: s.waf_policy_id };
+      try {
+        const saved = await data.saveRoute(id, rid, body);
+        toast('good', `Route "${saved.name}" published. Pods pick it up within a few seconds.`);
+        (saved.warnings || []).forEach(w => toast('warn', w));
+        location.hash = `#/lbs/${enc(id)}/routes/${enc(saved.id)}`;
+      } catch (err) {
+        throw new Error(err.code === 'CONFIG_REJECTED' ? 'The load balancer would not accept this config, so nothing changed: ' + err.message : err.message);
+      }
+    },
   });
 
-  // Enter in a filled value box adds another OR value instead of submitting the form; in an
-  // empty one it does nothing. It never splits text.
-  form.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || !e.target.matches('.cond [data-k=value], .cond [data-k=name]')) return;
-    e.preventDefault();
-    const cond = e.target.closest('.cond');
-    if (e.target.matches('[data-k=name]')) return cond.querySelector('[data-k=value]').focus();
-    if (!e.target.value.trim()) return; // fill this box before adding another
-    if (addConditionValue(cond, e.target.closest('.cond-value'))) refreshConditions(cond.closest('.rule-edit'));
-  });
-
-  form.addEventListener('input', e => e.target.removeAttribute?.('aria-invalid'));
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const errEl = document.getElementById('form-error');
-    const fail = (msg) => { errEl.textContent = msg; errEl.hidden = false; errEl.scrollIntoView({ block: 'center', behavior: 'smooth' }); };
-    errEl.hidden = true;
-
-    const domains = form.domains.value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
-    const listenPorts = [form.port80.checked && ':80', form.port443.checked && ':443', ...oldPorts].filter(Boolean);
-    if (!form.name.value.trim()) return fail('Give the route a name.');
-    if (!listenPorts.length) return fail('Pick at least one port.');
-
-    form.querySelectorAll('[aria-invalid]').forEach(i => i.removeAttribute('aria-invalid'));
-    let body;
+  // Reloading target groups refreshes every target group menu in the form.
+  sf.form.addEventListener('click', async e => {
+    if (e.target.closest('[data-act]')?.dataset.act !== 'reload-groups') return;
     try {
-      const rules = [...rulesEl.querySelectorAll(':scope > .rule-edit')].map(readRule);
-      const dup = rules.find((x, i) => rules.findIndex(y => y.priority === x.priority) !== i);
-      if (dup) throw new Error(`Two rules have priority ${dup.priority}: each needs its own.`);
-      body = {
-        name: form.name.value.trim(),
-        domains,
-        listen_ports: listenPorts,
-        rules,
-        default_action: readAction(document.querySelector('#default-action .action-edit'), 'Default action'),
-        waf: { engine_mode: form.waf.value, enable_crs: form.crs.checked, allow_api_methods: form.apiMethods.checked, custom_directives: form.directives.value },
-      };
-    } catch (err) { return fail(err.message); }
-
-    const btn = form.querySelector('button[type=submit]');
-    btn.disabled = true;
-    try {
-      const saved = await data.saveRoute(id, rid, body);
-      toast('good', `Route "${saved.name}" published. Pods pick it up within a few seconds.`);
-      (saved.warnings || []).forEach(w => toast('warn', w));
-      location.hash = `#/lbs/${enc(id)}/routes/${enc(saved.id)}`;
-    } catch (err) {
-      btn.disabled = false;
-      fail(err.code === 'CONFIG_REJECTED' ? 'The load balancer would not accept this config, so nothing changed: ' + err.message : err.message);
-    }
+      groups = await targetGroupsUI.list();
+      sf.form.querySelectorAll('[data-k=tg]').forEach(sel => {
+        const keep = sel.value;
+        sel.innerHTML = `<option value="">Choose a target group</option>${targetGroupsUI.options(groups, keep)}`;
+        checkNetwork(sel);
+      });
+      toast('good', `${plural(groups.length, 'target group')} loaded`);
+    } catch (err) { toast('bad', 'Could not load target groups: ' + err.message); }
   });
+
+  const want = new URLSearchParams(location.hash.split('?')[1] || '').get('section');
+  const at = sections.findIndex(s => s.key === want);
+  if (editing && at > 0) sf.go(at);
 }
 
 // ===== PAGE: SYSTEM HEALTH =====

@@ -17,6 +17,7 @@ import (
 	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/src/modules/targetgroups"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 // fakeRepo is an in-memory repository whose WithTx undoes the transaction's own writes when fn fails.
@@ -31,6 +32,7 @@ type fakeRepo struct {
 	// Target groups by ID, and the project of each load balancer (default "p1"): a route can
 	// only use groups of its load balancer's project.
 	groups    map[string]*targetgroups.TargetGroup
+	policies  map[string]*wafpolicies.Policy // WAF policies by ID, same project rule
 	lbProject map[string]string
 	shared    []string       // LockShared keys, in order
 	order     map[string]int // route ID -> when it was first saved, like created_at
@@ -69,6 +71,10 @@ func newFakeRepo() *fakeRepo {
 			"tg-api":   testGroup("tg-api", "p1", "10.0.0.21"),
 			"tg-other": testGroup("tg-other", "p2", "10.9.0.1"),
 		},
+		policies: map[string]*wafpolicies.Policy{
+			"waf-strict": testPolicy("waf-strict", "p1"),
+			"waf-other":  testPolicy("waf-other", "p2"),
+		},
 		lbProject: map[string]string{}, order: map[string]int{}}
 }
 
@@ -79,6 +85,11 @@ func testGroup(id, project string, ips ...string) *targetgroups.TargetGroup {
 		g.Targets = append(g.Targets, targetgroups.Target{ID: "tgt-" + ip, IP: ip, Weight: 1})
 	}
 	return g
+}
+
+func testPolicy(id, project string) *wafpolicies.Policy {
+	return &wafpolicies.Policy{ID: id, Name: id, ProjectID: project, RegionID: "1", Mode: wafpolicies.ModeBlock,
+		ManagedRules: wafpolicies.DefaultManagedRules()}
 }
 
 func (f *fakeRepo) projectOf(lbID string) string {
@@ -132,8 +143,40 @@ func (f *fakeRepo) LBsUsingTargetGroup(_ context.Context, id string) ([]string, 
 	return out, nil
 }
 
-// withGroups loads the target groups of r's forward actions, like the repository. Callers hold f.mu.
+func (f *fakeRepo) WAFPolicyIDsOfLB(_ context.Context, lbID string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, r := range f.routes {
+		if r.LBID == lbID && r.WAFPolicyID != "" && !slices.Contains(out, r.WAFPolicyID) {
+			out = append(out, r.WAFPolicyID)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (f *fakeRepo) LBsUsingWAFPolicy(_ context.Context, id string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, r := range f.routes {
+		if r.WAFPolicyID == id && !slices.Contains(out, r.LBID) {
+			out = append(out, r.LBID)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// withGroups loads the target groups of r's forward actions and its WAF policy, like the
+// repository. Callers hold f.mu.
 func (f *fakeRepo) withGroups(r routes.CaddyRoute) routes.CaddyRoute {
+	r.WAFPolicy = nil
+	if p, ok := f.policies[r.WAFPolicyID]; ok && p.ProjectID == f.projectOf(r.LBID) {
+		c := *p
+		r.WAFPolicy = &c
+	}
 	load := func(a *routes.Action) {
 		a.TargetGroup = nil
 		if g, ok := f.groups[a.TargetGroupID]; ok && a.Type == routes.ActionForward && g.ProjectID == f.projectOf(r.LBID) {
@@ -363,8 +406,6 @@ func validRequest(name, host string) routes.CreateRouteRequest {
 	}
 }
 
-func boolPtr(b bool) *bool { return &b }
-
 func currentNumber(svc *routes.Service) int64 {
 	if rev := svc.CurrentRevision(lbA); rev != nil {
 		return rev.RevisionNumber
@@ -379,8 +420,8 @@ func TestCreateRoute_PublishesRevision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create failed: %v", err)
 	}
-	if !route.WAF.EnableCRS || route.WAF.EngineMode != routes.WAFModeOn {
-		t.Fatalf("expected WAF On with CRS by default, got %+v", route.WAF)
+	if route.WAFPolicyID != "" {
+		t.Fatalf("expected no WAF by default, got %q", route.WAFPolicyID)
 	}
 	if route.Domains[0] != "api.example.com" {
 		t.Fatalf("expected domain lowercased, got %s", route.Domains[0])
@@ -438,33 +479,77 @@ func TestUpdateAndDelete_InvalidConfigKeepsOldState(t *testing.T) {
 	}
 }
 
-func TestPatchRoute_EngineModeKeepsCRSAndDirectives(t *testing.T) {
-	svc, _, _ := newService()
+// A route uses a WAF policy of its project; PATCH changes only the policy, "" removes it.
+func TestRoute_WAFPolicy(t *testing.T) {
+	svc, repo, _ := newService()
 	req := validRequest("api", "api.example.com")
-	req.WAF.CustomDirectives = `SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"`
+	req.WAFPolicyID = "waf-strict"
 	route, err := svc.CreateRoute(context.Background(), lbA, req)
 	if err != nil {
 		t.Fatalf("create failed: %v", err)
 	}
+	cfg := svc.CurrentRevision(lbA).CompiledJSON
+	if !strings.Contains(cfg, `"handler": "waf"`) || !strings.Contains(cfg, "SecRuleEngine On") {
+		t.Fatalf("expected the policy's WAF in the config:\n%s", cfg)
+	}
+	if !slices.Contains(repo.shared, "waf-policy/waf-strict") {
+		t.Fatalf("expected the change to hold the policy's shared lock, got %v", repo.shared)
+	}
 
-	// The dashboard's WAF-mode dropdown sends exactly this.
+	// The dashboard's policy dropdown sends exactly this.
 	var patch routes.PatchRouteRequest
-	if err := json.Unmarshal([]byte(`{"waf":{"engine_mode":"DetectionOnly"}}`), &patch); err != nil {
+	if err := json.Unmarshal([]byte(`{"waf_policy_id":""}`), &patch); err != nil {
 		t.Fatal(err)
 	}
 	patched, err := svc.PatchRoute(context.Background(), lbA, route.ID, patch)
 	if err != nil {
 		t.Fatalf("patch failed: %v", err)
 	}
+	if patched.WAFPolicyID != "" || patched.DefaultAction.TargetGroupID != "tg-web" {
+		t.Fatalf("expected only the WAF removed, got %+v", patched)
+	}
+	if strings.Contains(svc.CurrentRevision(lbA).CompiledJSON, `"handler": "waf"`) {
+		t.Fatal("expected no WAF handler once the policy is removed")
+	}
 
-	if patched.WAF.EngineMode != routes.WAFModeDetectionOnly {
-		t.Fatalf("expected DetectionOnly, got %s", patched.WAF.EngineMode)
+	for _, id := range []string{"waf-other", "waf-missing"} {
+		req := validRequest("x", "x.example.com")
+		req.WAFPolicyID = id
+		if _, err := svc.CreateRoute(context.Background(), lbA, req); !apperror.HasCode(err, apperror.CodeValidation) {
+			t.Fatalf("%s: expected VALIDATION_ERROR for a policy outside the project, got %v", id, err)
+		}
 	}
-	if !patched.WAF.EnableCRS {
-		t.Fatalf("PATCH of engine_mode must not turn CRS off")
+}
+
+// Changing a WAF policy publishes to every load balancer that uses it.
+func TestApplyWAFPolicy_PublishesToUsers(t *testing.T) {
+	svc, repo := newTwoLBService(t)
+	for _, lb := range []string{lbA, lbB} {
+		req := validRequest("web", "web.example.com")
+		req.WAFPolicyID = "waf-strict"
+		if _, err := svc.CreateRoute(context.Background(), lb, req); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if patched.WAF.CustomDirectives != req.WAF.CustomDirectives {
-		t.Fatalf("PATCH of engine_mode must not wipe custom directives, got %q", patched.WAF.CustomDirectives)
+	before := len(repo.revisionsOf(lbA)) + len(repo.revisionsOf(lbB))
+	err := svc.ApplyWAFPolicy(context.Background(), "waf-strict", func(ctx context.Context) error {
+		repo.mu.Lock()
+		defer repo.mu.Unlock()
+		repo.policies["waf-strict"].Mode = wafpolicies.ModeDetect
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lb := range []string{lbA, lbB} {
+		revs := repo.revisionsOf(lb)
+		last := revs[len(revs)-1]
+		if last.Trigger != routes.TriggerWAFPolicy || !strings.Contains(last.CompiledJSON, "SecRuleEngine DetectionOnly") {
+			t.Fatalf("%s: expected a waf-policy revision in detect mode", lb)
+		}
+	}
+	if got := len(repo.revisionsOf(lbA)) + len(repo.revisionsOf(lbB)); got != before+2 {
+		t.Fatalf("expected one new revision per load balancer, got %d", got-before)
 	}
 }
 
@@ -553,7 +638,7 @@ func TestCreateRoute_Validation(t *testing.T) {
 		"bad port":            func(r *routes.CreateRouteRequest) { r.ListenPorts = []string{":99999"} },
 		"reserved healthport": func(r *routes.CreateRouteRequest) { r.ListenPorts = []string{routes.HealthPort} },
 		"name too long":       func(r *routes.CreateRouteRequest) { r.Name = strings.Repeat("a", 129) },
-		"bad waf mode":        func(r *routes.CreateRouteRequest) { r.WAF.EngineMode = "Maybe" },
+		"bad waf policy id":   func(r *routes.CreateRouteRequest) { r.WAFPolicyID = "waf x" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -753,7 +838,6 @@ func TestConcurrentCreates_RevisionsIncreaseAndMatchDatabase(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			req := validRequest(fmt.Sprintf("svc-%d", i), fmt.Sprintf("svc%d.example.com", i))
-			req.WAF.EnableCRS = boolPtr(false)
 			if _, err := svc.CreateRoute(context.Background(), lbA, req); err != nil {
 				t.Errorf("create %d failed: %v", i, err)
 			}

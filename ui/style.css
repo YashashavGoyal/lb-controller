@@ -532,6 +532,15 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field-label { font-size: 13px; font-weight: 500; color: var(--text); }
 .field-hint { font-size: 12px; color: var(--text-3); }
+/* A short hint with the full rules behind "More". */
+.hint-more summary { list-style: none; cursor: pointer; }
+.hint-more summary::-webkit-details-marker { display: none; }
+.hint-more-toggle { color: var(--accent, #2563eb); font-weight: 500; white-space: nowrap; }
+.hint-more-toggle::after { content: ' ▾'; }
+.hint-more[open] .hint-more-toggle { font-size: 0; }
+.hint-more[open] .hint-more-toggle::before { content: 'Less'; font-size: 12px; }
+.hint-more[open] .hint-more-toggle::after { content: ' ▴'; font-size: 12px; }
+.hint-more ul { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 2px; }
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .input, .select, .textarea {
   width: 100%;
@@ -819,3 +828,182 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
   .tg-vm { grid-template-columns: auto 1fr 80px; }
   .action-narrow { max-width: none; }
 }
+
+/* ===== SECTIONAL FORM (ui/sectionform.js) ===== */
+.sf { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 20px; align-items: start; max-width: 1040px; }
+.sf-nav { position: sticky; top: 16px; }
+.sf-nav ol { list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.sf-step {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.sf-step:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+.sf-step:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
+.sf-step:disabled { cursor: default; color: var(--text-3); opacity: 0.7; }
+.sf-num {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 11px;
+  font-weight: 600;
+}
+.sf-step.current { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--shadow-card); outline: 1px solid var(--border); }
+.sf-step.current .sf-num { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.sf-step.done .sf-num { background: var(--good-soft); border-color: var(--good); color: var(--good); }
+.sf-step.error { color: var(--bad); }
+.sf-step.error .sf-num { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+.sf-main { padding: 0; }
+.sf-panel { padding: 22px 24px 22px; }
+.sf-head { margin-bottom: 18px; }
+.sf-kicker { font-size: 12px; font-weight: 500; color: var(--text-3); margin-bottom: 2px; }
+.sf-title { font-size: 17px; font-weight: 600; color: var(--text); outline: none; }
+.sf-sub { margin-top: 4px; color: var(--text-3); font-size: 13px; max-width: 640px; }
+.sf-error { margin-bottom: 16px; }
+.sf-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 24px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-hover);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+.sf-actions-left, .sf-actions-right { display: flex; gap: 8px; }
+.sf-review { display: flex; flex-direction: column; gap: 12px; }
+.sf-review-item { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; }
+.sf-review-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.sf-review-title { font-weight: 600; font-size: 13px; }
+
+/* Option cards: radio choices with an explanation each. */
+.option-cards { display: flex; flex-direction: column; gap: 8px; }
+.option-card { position: relative; display: block; cursor: pointer; }
+.option-card input { position: absolute; opacity: 0; pointer-events: none; }
+.option-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px 12px 40px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  position: relative;
+}
+.option-card-body::before {
+  content: '';
+  position: absolute;
+  left: 14px;
+  top: 15px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+}
+.option-card-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.option-card-text { font-size: 12.5px; color: var(--text-3); }
+.option-card input:checked + .option-card-body { border-color: var(--primary); background: var(--surface-2); }
+.option-card-body::before { box-sizing: border-box; }
+.option-card input:checked + .option-card-body::before { border: 4.5px solid var(--primary); }
+.option-card input:focus-visible + .option-card-body { box-shadow: 0 0 0 3px var(--accent-soft); }
+
+@media (max-width: 760px) {
+  .sf { grid-template-columns: 1fr; gap: 12px; }
+  .sf-nav { position: static; margin: 0 -16px; padding: 0 16px; overflow-x: auto; scrollbar-width: none; }
+  .sf-nav::-webkit-scrollbar { display: none; }
+  .sf-nav ol { flex-direction: row; gap: 4px; }
+  .sf-step { white-space: nowrap; padding: 6px 10px; }
+  .sf-panel { padding: 18px 16px 4px; }
+  .sf-actions { padding: 12px 16px; flex-wrap: wrap; }
+}
+
+/* WAF policy IP lists (ui/iplists.js): one box per list, a row per address with its note. */
+/* A titled box inside a form section, with its hint under the title: IP lists, Managed rules. */
+.ip-lists, .sf-groups { display: flex; flex-direction: column; gap: 14px; }
+.ip-list, .sf-group { display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); }
+.ip-list > .field-hint, .sf-group > .field-hint { margin: -4px 0 0; }
+.sf-group > [data-k=preview-hint] { margin: -4px 0 0 24px; }
+.ip-list-head, .sf-group-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.ip-list-title, .sf-group-title { font-weight: 600; font-size: 14px; }
+.option-cards.cols-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.option-cards.cols-2 .option-card-body { height: 100%; box-sizing: border-box; }
+@media (max-width: 560px) { .option-cards.cols-2 { grid-template-columns: minmax(0, 1fr); } }
+.ip-rows { display: flex; flex-direction: column; gap: 6px; }
+.ip-rows:empty { display: none; }
+.ip-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.ip-row-msg { grid-column: 1 / -1; margin-top: -2px; }
+.ip-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ip-paste { display: flex; flex-direction: column; gap: 6px; }
+.ip-summary { margin: 0; }
+.ip-lockout { margin: 0; }
+@media (max-width: 640px) {
+  .ip-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .ip-row [data-k=note] { grid-column: 1; grid-row: 2; }
+}
+
+/* A paused WAF policy (mode off): its rule sections are kept but read-only. */
+.sf-pausable { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: inherit; }
+.sf-pausable:disabled { opacity: 0.6; }
+.waf-crs-settings:disabled { opacity: 0.5; }
+.sf-paused-note { margin: 0 0 4px; }
+.sf-step.paused .sf-step-title::after { content: 'paused'; margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 500; background: var(--warn-soft, #fef3c7); color: var(--warn, #b45309); }
+
+/* WAF policy exclusions (ui/exclusions.js) */
+.exclusions { display: flex; flex-direction: column; gap: 12px; }
+.ex-row.ex-inactive > :not(.cr-head) { opacity: 0.6; }
+.ex-row > [data-k=kind-hint] { margin: -6px 0 0 34px; }
+.ex-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.ex-fields .field { margin: 0; }
+.ex-fields .ex-note, .ex-fields [data-show=field] { grid-column: 1 / -1; }
+.ex-field-pair { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 6px; }
+.ex-list { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+@media (max-width: 640px) {
+  .ex-fields { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* WAF policy custom rules (ui/customrules.js); conditions reuse the route editor's .cond styles */
+.custom-rules { display: flex; flex-direction: column; gap: 12px; }
+.cr-rules { display: flex; flex-direction: column; gap: 12px; }
+.cr-rules:empty { display: none; }
+.cr-rule.cr-disabled > :not(.cr-head) { opacity: 0.6; }
+.cr-head { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.cr-num { align-self: center; min-width: 24px; height: 24px; border-radius: 999px; display: inline-grid; place-items: center; font-size: 12px; font-weight: 600; background: var(--surface-3, var(--border)); }
+.cr-name { flex: 1; min-width: 180px; margin: 0; }
+.cr-enabled { margin-bottom: 8px; }
+.cr-move { display: flex; gap: 4px; margin-left: auto; }
+.cr-cond .cond-head .select { width: auto; max-width: 200px; }
+.cr-values { display: flex; flex-direction: column; gap: 6px; }
+.cr-add-cond { align-self: flex-start; }
+.cr-sentence { margin: 0; font-size: 13px; }
+.cr-list { margin: 0; padding-left: 20px; display: grid; gap: 10px; }
+.cr-list .cr-sentence { margin-top: 2px; }
+
+/* Custom rule templates (ui/customrules.js) */
+.cr-gallery { display: flex; flex-direction: column; gap: 8px; }
+.cr-gallery-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.cr-gallery-tools { display: flex; gap: 4px; }
+.cr-templates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 560px) { .cr-templates { grid-template-columns: minmax(0, 1fr); } }
+.cr-template { display: flex; flex-direction: column; gap: 4px; text-align: left; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: inherit; font: inherit; cursor: pointer; }
+.cr-template:hover:not(:disabled) { border-color: var(--accent); }
+.cr-template:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cr-template:disabled { opacity: 0.5; cursor: not-allowed; }
+.cr-template-title { font-weight: 600; font-size: 13px; }
+.cr-template-text { font-size: 12px; color: var(--text-3); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.cr-template[hidden] { display: none; }

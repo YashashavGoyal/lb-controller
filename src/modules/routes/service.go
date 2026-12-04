@@ -19,6 +19,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/lb/control-plane/src/modules/targetgroups"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 // applyTimeout bounds one change end to end. Once a change starts it runs to completion even if
@@ -38,6 +39,7 @@ const (
 	TriggerStartup     = "startup"
 	TriggerLBCreate    = "lb-create"
 	TriggerTargetGroup = "target-group" // a target group the load balancer uses changed
+	TriggerWAFPolicy   = "waf-policy"   // a WAF policy the load balancer uses changed
 )
 
 // ServedPorts are the ports the load balancer VM exposes for now (roadmap H3). A route saved
@@ -162,19 +164,13 @@ func (s *Service) replaceRoute(ctx context.Context, lbID, trigger, id string, ne
 }
 
 func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest {
-	enableCRS := existing.WAF.EnableCRS
 	merged := CreateRouteRequest{
 		Name:          existing.Name,
 		Domains:       existing.Domains,
 		ListenPorts:   existing.ListenPorts,
 		DefaultAction: existing.DefaultAction,
 		Rules:         existing.Rules,
-		WAF: WAFConfigRequest{
-			EngineMode:       existing.WAF.EngineMode,
-			EnableCRS:        &enableCRS,
-			AllowAPIMethods:  existing.WAF.AllowAPIMethods,
-			CustomDirectives: existing.WAF.CustomDirectives,
-		},
+		WAFPolicyID:   existing.WAFPolicyID,
 	}
 
 	if req.Name != nil {
@@ -192,19 +188,8 @@ func mergePatch(existing *CaddyRoute, req PatchRouteRequest) CreateRouteRequest 
 	if req.Rules != nil {
 		merged.Rules = *req.Rules
 	}
-	if req.WAF != nil {
-		if req.WAF.EngineMode != nil {
-			merged.WAF.EngineMode = *req.WAF.EngineMode
-		}
-		if req.WAF.EnableCRS != nil {
-			merged.WAF.EnableCRS = req.WAF.EnableCRS
-		}
-		if req.WAF.AllowAPIMethods != nil {
-			merged.WAF.AllowAPIMethods = *req.WAF.AllowAPIMethods
-		}
-		if req.WAF.CustomDirectives != nil {
-			merged.WAF.CustomDirectives = *req.WAF.CustomDirectives
-		}
+	if req.WAFPolicyID != nil {
+		merged.WAFPolicyID = *req.WAFPolicyID
 	}
 	return merged
 }
@@ -484,22 +469,33 @@ func (s *Service) apply(ctx context.Context, lbID, trigger, routeID string, muta
 	return warnings, nil
 }
 
-// listLocked takes the shared lock of every target group lbID's routes use (except held, whose
-// lock the caller holds exclusively), then returns the routes with those groups loaded. A
-// change to one of the groups waits until this transaction ends, so no config is compiled
-// from a group that is changing. Every forward action must reach a group of the load
-// balancer's project.
-func (s *Service) listLocked(txCtx context.Context, lbID, held string) ([]CaddyRoute, error) {
-	ids, err := s.repo.TargetGroupIDsOfLB(txCtx, lbID)
+// listLocked takes the shared lock of every target group and WAF policy lbID's routes use
+// (except heldKey, the lock the caller holds exclusively), then returns the routes with those
+// loaded. A change to one of them waits until this transaction ends, so no config is compiled
+// from a group or policy that is changing. Every forward action must reach a group, and every
+// WAF policy must be one, of the load balancer's project.
+func (s *Service) listLocked(txCtx context.Context, lbID, heldKey string) ([]CaddyRoute, error) {
+	tgIDs, err := s.repo.TargetGroupIDsOfLB(txCtx, lbID)
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		if id == held {
+	wafIDs, err := s.repo.WAFPolicyIDsOfLB(txCtx, lbID)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(tgIDs)+len(wafIDs))
+	for _, id := range tgIDs {
+		keys = append(keys, targetgroups.LockKey(id))
+	}
+	for _, id := range wafIDs {
+		keys = append(keys, wafpolicies.LockKey(id))
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if key == heldKey {
 			continue
 		}
-		if err := s.repo.LockShared(txCtx, targetgroups.LockKey(id)); err != nil {
+		if err := s.repo.LockShared(txCtx, key); err != nil {
 			return nil, err
 		}
 	}
@@ -508,6 +504,9 @@ func (s *Service) listLocked(txCtx context.Context, lbID, held string) ([]CaddyR
 		return nil, err
 	}
 	for _, r := range routes {
+		if r.WAFPolicyID != "" && r.WAFPolicy == nil {
+			return nil, errInvalidRoute(fmt.Errorf("WAF policy %s not found in this load balancer's project", r.WAFPolicyID))
+		}
 		actions := []Action{r.DefaultAction}
 		for _, rule := range r.Rules {
 			actions = append(actions, rule.Action)
@@ -521,31 +520,52 @@ func (s *Service) listLocked(txCtx context.Context, lbID, held string) ([]CaddyR
 	return routes, nil
 }
 
+// sharedResource is a resource the routes of many load balancers can use (a target group or a
+// WAF policy): changing it publishes a new config to each of them.
+type sharedResource struct {
+	kind     string // for messages: "target group", "WAF policy"
+	id       string
+	lockKey  string
+	trigger  string
+	lbsUsing func(ctx context.Context, id string) ([]string, error)
+}
+
 // ApplyTargetGroup runs change (a change to target group id) and publishes a new config to
 // every load balancer that uses the group, all in one transaction: if any config is rejected,
 // nothing changes. It implements targetgroups.Publisher.
 func (s *Service) ApplyTargetGroup(ctx context.Context, id string, change func(ctx context.Context) error) error {
+	return s.applyShared(ctx, sharedResource{kind: "target group", id: id, lockKey: targetgroups.LockKey(id),
+		trigger: TriggerTargetGroup, lbsUsing: s.repo.LBsUsingTargetGroup}, change)
+}
+
+// ApplyWAFPolicy is ApplyTargetGroup for WAF policy id. It implements wafpolicies.Publisher.
+func (s *Service) ApplyWAFPolicy(ctx context.Context, id string, change func(ctx context.Context) error) error {
+	return s.applyShared(ctx, sharedResource{kind: "WAF policy", id: id, lockKey: wafpolicies.LockKey(id),
+		trigger: TriggerWAFPolicy, lbsUsing: s.repo.LBsUsingWAFPolicy}, change)
+}
+
+func (s *Service) applyShared(ctx context.Context, res sharedResource, change func(ctx context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
 	defer cancel()
 
-	// Load balancers are locked before the group (the order route changes use too), so the set
-	// is read first; if a route started using the group meanwhile, try again with the new set.
+	// Load balancers are locked before the resource (the order route changes use too), so the
+	// set is read first; if a route started using it meanwhile, try again with the new set.
 	for attempt := 1; ; attempt++ {
-		lbIDs, err := s.repo.LBsUsingTargetGroup(ctx, id)
+		lbIDs, err := res.lbsUsing(ctx, res.id)
 		if err != nil {
 			return err
 		}
-		retry, err := s.applyTargetGroupOnce(ctx, id, lbIDs, change)
+		retry, err := s.applySharedOnce(ctx, res, lbIDs, change)
 		if !retry {
 			return err
 		}
 		if attempt == 5 {
-			return errHostConflict("the routes using this target group kept changing; try again")
+			return errHostConflict(fmt.Sprintf("the routes using this %s kept changing; try again", res.kind))
 		}
 	}
 }
 
-func (s *Service) applyTargetGroupOnce(ctx context.Context, id string, lbIDs []string, change func(ctx context.Context) error) (retry bool, err error) {
+func (s *Service) applySharedOnce(ctx context.Context, res sharedResource, lbIDs []string, change func(ctx context.Context) error) (retry bool, err error) {
 	sort.Strings(lbIDs)
 	for _, lbID := range lbIDs {
 		st := s.state(lbID)
@@ -560,10 +580,10 @@ func (s *Service) applyTargetGroupOnce(ctx context.Context, id string, lbIDs []s
 				return err
 			}
 		}
-		if err := s.repo.LockChanges(txCtx, targetgroups.LockKey(id)); err != nil {
+		if err := s.repo.LockChanges(txCtx, res.lockKey); err != nil {
 			return err
 		}
-		now, err := s.repo.LBsUsingTargetGroup(txCtx, id)
+		now, err := res.lbsUsing(txCtx, res.id)
 		if err != nil {
 			return err
 		}
@@ -577,11 +597,11 @@ func (s *Service) applyTargetGroupOnce(ctx context.Context, id string, lbIDs []s
 			return err
 		}
 		for _, lbID := range now {
-			routes, err := s.listLocked(txCtx, lbID, id)
+			routes, err := s.listLocked(txCtx, lbID, res.lockKey)
 			if err != nil {
 				return err
 			}
-			if published[lbID], err = s.publish(txCtx, lbID, TriggerTargetGroup, routes); err != nil {
+			if published[lbID], err = s.publish(txCtx, lbID, res.trigger, routes); err != nil {
 				return fmt.Errorf("load balancer %s: %w", lbID, err)
 			}
 		}
@@ -595,7 +615,7 @@ func (s *Service) applyTargetGroupOnce(ctx context.Context, id string, lbIDs []s
 	}
 	for lbID, rev := range published {
 		s.state(lbID).storeIfNewer(rev)
-		logrus.WithFields(logrus.Fields{"trigger": TriggerTargetGroup, "lb_id": lbID, "target_group_id": id, "revision": rev.RevisionNumber}).Info("Published config")
+		logrus.WithFields(logrus.Fields{"trigger": res.trigger, "lb_id": lbID, "resource_id": res.id, "revision": rev.RevisionNumber}).Info("Published config")
 	}
 	return false, nil
 }
@@ -644,27 +664,14 @@ func buildRoute(lbID, id string, req CreateRouteRequest, existing *CaddyRoute) (
 		IsActive:      true,
 		DefaultAction: req.DefaultAction,
 		Rules:         append([]Rule(nil), req.Rules...),
-		WAF: WAFPolicy{
-			ID:               generateID("waf"),
-			RouteID:          id,
-			EngineMode:       req.WAF.EngineMode,
-			EnableCRS:        req.WAF.EnableCRS == nil || *req.WAF.EnableCRS,
-			AllowAPIMethods:  req.WAF.AllowAPIMethods,
-			CustomDirectives: req.WAF.CustomDirectives,
-			CreatedAt:        now,
-			UpdatedAt:        now,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
+		WAFPolicyID:   req.WAFPolicyID,
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 
 	if existing != nil {
 		route.IsActive = existing.IsActive
 		route.CreatedAt = existing.CreatedAt
-		route.WAF.CreatedAt = existing.WAF.CreatedAt
-		if existing.WAF.ID != "" {
-			route.WAF.ID = existing.WAF.ID
-		}
 	}
 
 	route.Normalize()

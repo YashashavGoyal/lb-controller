@@ -3,12 +3,14 @@ package caddy
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/src/modules/targetgroups"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 const (
@@ -71,7 +73,7 @@ func (c *Compiler) Compile(lbID string, active []routes.CaddyRoute, revision int
 		}
 
 		handlers := []interface{}{}
-		if waf := compileWAF(r.WAF); waf != nil {
+		if waf := compileWAF(r.WAFPolicy); waf != nil {
 			handlers = append(handlers, *waf)
 		}
 		handlers = append(handlers, compileRouting(r))
@@ -187,24 +189,45 @@ func healthServer() Server {
 	}
 }
 
-func compileWAF(w routes.WAFPolicy) *WAFHandler {
-	if w.EngineMode == routes.WAFModeOff {
+// compileWAF returns the Coraza handler of policy p, or nil when the route has no WAF (no
+// policy, or a policy in mode off).
+func compileWAF(p *wafpolicies.Policy) *WAFHandler {
+	if p == nil || p.Mode == wafpolicies.ModeOff {
 		return nil
 	}
 
 	var sb strings.Builder
 	sb.WriteString("Include @coraza.conf-recommended\n")
-	if w.EnableCRS {
+	// IP lists before every other rule: a blocked IP is refused, and a trusted one skips the rest.
+	sb.WriteString(p.IPLists.Directives())
+	// Exclusions next: they change what the rules after them do for a request (IP lists still apply).
+	sb.WriteString(wafpolicies.ExclusionDirectives(p.Exclusions, p.ManagedRules.Enabled))
+	// Custom rules before the Core Rule Set, so an allow rule skips it.
+	sb.WriteString(wafpolicies.CustomRuleDirectives(p.CustomRules))
+	if mr := p.ManagedRules; mr.Enabled {
 		sb.WriteString("Include @crs-setup.conf.example\n")
-		if w.AllowAPIMethods {
-			// CRS's own setting (900200), before its rules: method check 911100 then also lets these through.
-			sb.WriteString(`SecAction "id:900200,phase:1,pass,t:none,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'"` + "\n")
+		if !slices.Equal(mr.AllowedMethods, wafpolicies.DefaultMethods) {
+			// CRS's own setting (900200), before its rules: method check 911100 uses it.
+			sb.WriteString(fmt.Sprintf(`SecAction "id:900200,phase:1,pass,t:none,nolog,setvar:'tx.allowed_methods=%s'"`+"\n", strings.Join(mr.AllowedMethods, " ")))
+		}
+		// Protection level: CRS settings 900000 (paranoia level: which rules run), 900001
+		// (detection level: higher rules that only log, the preview) and 900110 (how many
+		// points block a request), written only when they differ from the CRS defaults.
+		level, threshold := mr.Protection.Settings()
+		if level != wafpolicies.DefaultParanoiaLevel {
+			sb.WriteString(fmt.Sprintf(`SecAction "id:900000,phase:1,pass,t:none,nolog,setvar:tx.blocking_paranoia_level=%d"`+"\n", level))
+		}
+		if mr.ProtectionPreview && level < 4 {
+			sb.WriteString(fmt.Sprintf(`SecAction "id:900001,phase:1,pass,t:none,nolog,setvar:tx.detection_paranoia_level=%d"`+"\n", level+1))
+		}
+		if threshold != wafpolicies.DefaultAnomalyThreshold {
+			sb.WriteString(fmt.Sprintf(`SecAction "id:900110,phase:1,pass,t:none,nolog,setvar:tx.inbound_anomaly_score_threshold=%d"`+"\n", threshold))
 		}
 		sb.WriteString("Include @owasp_crs/*.conf\n")
 	}
-	sb.WriteString(fmt.Sprintf("SecRuleEngine %s\n", w.EngineMode))
-	if strings.TrimSpace(w.CustomDirectives) != "" {
-		sb.WriteString(w.CustomDirectives)
+	sb.WriteString(fmt.Sprintf("SecRuleEngine %s\n", p.Mode.SecRuleEngine()))
+	if strings.TrimSpace(p.CustomDirectives) != "" {
+		sb.WriteString(p.CustomDirectives)
 		sb.WriteString("\n")
 	}
 

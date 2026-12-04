@@ -21,15 +21,6 @@ var headerName = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+.^_` + "`" + `|~-]{1,128
 
 var knownMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"}
 
-func (w *WAFPolicy) Validate() error {
-	switch w.EngineMode {
-	case WAFModeOn, WAFModeDetectionOnly, WAFModeOff:
-	default:
-		return fmt.Errorf("invalid waf engine mode: %s (must be On, DetectionOnly, or Off)", w.EngineMode)
-	}
-	return nil
-}
-
 // IsCatchAll reports whether the route has no host match and answers on the bare VM IP.
 func (r *CaddyRoute) IsCatchAll() bool {
 	return len(r.Domains) == 0
@@ -82,9 +73,8 @@ func (r *CaddyRoute) Normalize() {
 	}
 	sort.SliceStable(r.Rules, func(i, j int) bool { return r.Rules[i].Priority < r.Rules[j].Priority })
 
-	if r.WAF.EngineMode == "" {
-		r.WAF.EngineMode = WAFModeOn
-	}
+	r.WAFPolicyID = strings.TrimSpace(r.WAFPolicyID)
+	r.WAFPolicy = nil
 }
 
 func normalizeAction(a *Action) {
@@ -248,7 +238,10 @@ func (r *CaddyRoute) Validate() error {
 		}
 	}
 
-	return r.WAF.Validate()
+	if r.WAFPolicyID != "" && !tenant.ValidID(r.WAFPolicyID) {
+		return fmt.Errorf("waf_policy_id %q is not a valid ID", r.WAFPolicyID)
+	}
+	return nil
 }
 
 // noPlaceholder rejects { and }: Caddy would expand them as placeholders (e.g. {env.X}),

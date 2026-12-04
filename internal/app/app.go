@@ -25,6 +25,7 @@ import (
 	"github.com/lb/control-plane/src/modules/routes"
 	"github.com/lb/control-plane/src/modules/securitygroups"
 	"github.com/lb/control-plane/src/modules/targetgroups"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 	"github.com/lb/control-plane/ui"
 )
 
@@ -123,6 +124,7 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 	sgSvc := securitygroups.NewService(provider)
 	// Changing a target group republishes every load balancer that uses it, through routeSvc.
 	tgSvc := targetgroups.NewService(targetgroups.NewRepository(db), provider, routeSvc)
+	wafSvc := wafpolicies.NewService(wafpolicies.NewRepository(db), validator, routeSvc)
 	lbSvc := lbs.NewService(lbRepo, routeSvc, provider, sgSvc, worker)
 	logrus.WithFields(logrus.Fields{"provider": provider.Name(), "controller_url": cfg.DataPlane.ControllerURL}).Info("Load balancer VMs are created by the cloud provider")
 	dataPlaneSvc := dataplane.NewService(routeSvc, dataplane.NewRepository(db), cfg.DataPlane.PollInterval)
@@ -148,6 +150,7 @@ func Build(ctx context.Context, cfg *config.Config) (*App, error) {
 		NetworksHandler:       networks.NewHandler(networks.NewService(provider)),
 		SecurityGroupsHandler: securitygroups.NewHandler(sgSvc),
 		TargetGroupsHandler:   targetgroups.NewHandler(tgSvc),
+		WAFPoliciesHandler:    wafpolicies.NewHandler(wafSvc),
 		RoutesHandler:         routes.NewHandler(routeSvc),
 		DataPlaneHandler:      dataplane.NewHandler(dataPlaneSvc),
 		UI:                    ui.FS,

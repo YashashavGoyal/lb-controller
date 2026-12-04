@@ -3,7 +3,7 @@
 Nov 24, 2026. How lb-controller sends requests to backends: two layers, the way AWS ALB does.
 
 ```
-Route (domain + port :80/:443, WAF)
+Route (domain + port :80/:443, WAF policy)
   rule 10: path /api/*            → forward to target group "api"
   rule 20: path /old/*            → redirect 301 to https://new.example.com
   default (no rule matched)       → forward to target group "web"   (or a fixed response, or a redirect)
@@ -80,7 +80,7 @@ Also with this change:
 
 ## Rollback and history
 
-A load balancer's history is its own config: routes, rules and WAF. Target groups are shared, live resources (like security groups): rolling a load balancer back (roadmap #48) will restore its routes and rules, never a target group's content, so other load balancers using the group are not affected.
+A load balancer's history is its own config: routes, rules and which WAF policy each route uses. Target groups and WAF policies are shared, live resources (like security groups): rolling a load balancer back (roadmap #48) will restore its routes and rules, never a group's or policy's content, so other load balancers using them are not affected.
 
 ## Data
 

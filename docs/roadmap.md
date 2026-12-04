@@ -1,6 +1,6 @@
 # Host360 Load Balancer: Feature Roadmap
 
-Oct 29, 2026 · Updated Nov 5, 2026 · Built to the design in [architecture.md](architecture.md). Prototype first, then the OpenStack integration, then the rest of the launch features.
+Oct 29, 2026 · Updated Dec 3, 2026 · Built to the design in [architecture.md](architecture.md). Prototype first, then the OpenStack integration, then the rest of the launch features.
 
 Status: ✅ Done · 🟡 Partly done · ❌ Not started
 
@@ -75,13 +75,15 @@ One LB VM per tenant: Rocky 10 with K3s and 2 Caddy + Coraza pods. The pods pull
 
 ### Step 4: WAF
 
+WAF settings are WAF policies, shared in the project like target groups; a route uses one or none ([waf-policies.md](waf-policies.md)).
+
 | # | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| 37 | OWASP Core Rule Set protection | ✅ | On by default. CRS allows only GET, HEAD, POST and OPTIONS; `allow_api_methods` (the console's "Allow PUT, PATCH and DELETE") adds those three for REST APIs (CRS setting 900200, off by default) |
-| 38 | Block and detection-only modes | ✅ | |
-| 39 | Custom rules | ✅ | Raw SecLang |
-| 40 | IP allow and block lists | ❌ | |
-| 41 | Rule exclusions to fix false positives | ❌ | |
+| 37 | OWASP Core Rule Set protection | ✅ | On by default in a policy. Allowed methods are ticked per policy (default GET, HEAD, POST, OPTIONS; PUT, PATCH, DELETE can be added) through CRS setting 900200. Protection level Relaxed / Standard / Strict / Very strict (CRS paranoia level and anomaly threshold, 900000/900110), with a preview of the next level in logs (900001); see [WAF protection levels](waf-protection-levels.md) |
+| 38 | Block and detection-only modes | ✅ | Per policy: block, detect or off |
+| 39 | Custom rules | ✅ | Rule builder per policy, with 11 templates (block a path, allow a path only from some IPs, require an API key header, block attack tools, ...): conditions on path, host, method, query string, User-Agent, header, cookie, argument or client IP, joined by AND; block (403/401/404/429), allow (skip the WAF) or log; run in order before the Core Rule Set. Raw SecLang in Advanced |
+| 40 | IP allow and block lists | ✅ | Per policy: block, allowed (only these get in) and trusted (skip the WAF) lists of IPv4/IPv6 addresses and ranges with notes. Refusals and trusted requests are logged |
+| 41 | Rule exclusions to fix false positives | ✅ | Per policy: one rule for one field, one rule, one field for every rule, or the whole WAF on a path; with a Core Rule Set rule picker |
 | 42 | Request body inspection (JSON, forms, uploads) | 🟡 | Coraza defaults are on; no settings exposed |
 
 ### Step 5: Logs and monitoring

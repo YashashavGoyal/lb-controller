@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/lb/control-plane/internal/database"
 	"github.com/lb/control-plane/src/modules/targetgroups"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 var _ Store = (*Repository)(nil)
@@ -18,12 +21,13 @@ var _ Store = (*Repository)(nil)
 // Repository is the PostgreSQL implementation of Store. It holds SQL only; business rules
 // live in Service.
 type Repository struct {
-	db  *database.DB
-	tgs *targetgroups.Repository
+	db   *database.DB
+	tgs  *targetgroups.Repository
+	wafs *wafpolicies.Repository
 }
 
 func NewRepository(db *database.DB) *Repository {
-	return &Repository{db: db, tgs: targetgroups.NewRepository(db)}
+	return &Repository{db: db, tgs: targetgroups.NewRepository(db), wafs: wafpolicies.NewRepository(db)}
 }
 
 func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
@@ -68,6 +72,21 @@ func (r *Repository) LBsUsingTargetGroup(ctx context.Context, id string) ([]stri
 	return r.tgs.LBsUsing(ctx, id)
 }
 
+// WAFPolicyIDsOfLB returns the WAF policies lbID's routes use.
+func (r *Repository) WAFPolicyIDsOfLB(ctx context.Context, lbID string) ([]string, error) {
+	rows, err := r.db.Conn(ctx).Query(ctx, `SELECT DISTINCT waf_policy_id FROM caddy_routes
+		WHERE lb_id = $1 AND waf_policy_id IS NOT NULL ORDER BY 1`, lbID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// LBsUsingWAFPolicy returns the load balancers with a route that uses policy id.
+func (r *Repository) LBsUsingWAFPolicy(ctx context.Context, id string) ([]string, error) {
+	return r.wafs.LBsUsing(ctx, id)
+}
+
 // actionColumns returns how an action is stored: its type, target group (NULL unless forward)
 // and the redirect or fixed-response settings as JSON.
 func actionColumns(a Action) (string, *string, []byte, error) {
@@ -105,7 +124,7 @@ func parseAction(typ string, tg *string, cfg []byte) (Action, error) {
 	return a, err
 }
 
-// SaveRoute saves a route, its rules and WAF policy atomically.
+// SaveRoute saves a route and its rules atomically.
 func (r *Repository) SaveRoute(ctx context.Context, route *CaddyRoute) error {
 	tx, err := r.db.Conn(ctx).Begin(ctx)
 	if err != nil {
@@ -126,10 +145,15 @@ func (r *Repository) SaveRoute(ctx context.Context, route *CaddyRoute) error {
 		return err
 	}
 
+	var wafID *string
+	if route.WAFPolicyID != "" {
+		wafID = &route.WAFPolicyID
+	}
+
 	routeQuery := `
 		INSERT INTO caddy_routes (id, lb_id, name, domains, listen_ports, is_active, created_at, updated_at,
-			default_action, default_target_group_id, default_action_config)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			default_action, default_target_group_id, default_action_config, waf_policy_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		ON CONFLICT (id) DO UPDATE SET
 			name = EXCLUDED.name,
 			domains = EXCLUDED.domains,
@@ -138,11 +162,12 @@ func (r *Repository) SaveRoute(ctx context.Context, route *CaddyRoute) error {
 			updated_at = EXCLUDED.updated_at,
 			default_action = EXCLUDED.default_action,
 			default_target_group_id = EXCLUDED.default_target_group_id,
-			default_action_config = EXCLUDED.default_action_config
+			default_action_config = EXCLUDED.default_action_config,
+			waf_policy_id = EXCLUDED.waf_policy_id
 		WHERE caddy_routes.lb_id = EXCLUDED.lb_id;
 	`
 	if _, err := tx.Exec(ctx, routeQuery, route.ID, route.LBID, route.Name, domainsJSON, portsJSON, route.IsActive, route.CreatedAt, route.UpdatedAt,
-		actType, actTG, actCfg); err != nil {
+		actType, actTG, actCfg, wafID); err != nil {
 		return mapFKErr(err, "failed to save route")
 	}
 
@@ -165,27 +190,16 @@ func (r *Repository) SaveRoute(ctx context.Context, route *CaddyRoute) error {
 		}
 	}
 
-	wafQuery := `
-		INSERT INTO waf_policies (id, route_id, engine_mode, enable_crs, custom_directives, created_at, updated_at, allow_api_methods)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT (id) DO UPDATE SET
-			engine_mode = EXCLUDED.engine_mode,
-			enable_crs = EXCLUDED.enable_crs,
-			allow_api_methods = EXCLUDED.allow_api_methods,
-			custom_directives = EXCLUDED.custom_directives,
-			updated_at = EXCLUDED.updated_at;
-	`
-	if _, err := tx.Exec(ctx, wafQuery, route.WAF.ID, route.ID, string(route.WAF.EngineMode), route.WAF.EnableCRS, route.WAF.CustomDirectives, route.WAF.CreatedAt, route.WAF.UpdatedAt, route.WAF.AllowAPIMethods); err != nil {
-		return fmt.Errorf("failed to save waf policy: %w", err)
-	}
-
 	return tx.Commit(ctx)
 }
 
-// mapFKErr reports a missing target group (foreign key violation) as invalid input.
+// mapFKErr reports a missing target group or WAF policy (foreign key violation) as invalid input.
 func mapFKErr(err error, what string) error {
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) && pg.Code == "23503" {
+		if strings.Contains(pg.ConstraintName, "waf_policy") {
+			return errInvalidRoute(errors.New("WAF policy not found in this project"))
+		}
 		return errInvalidRoute(errors.New("target group not found in this project"))
 	}
 	return fmt.Errorf("%s: %w", what, err)
@@ -193,24 +207,19 @@ func mapFKErr(err error, what string) error {
 
 const selectRoutes = `
 	SELECT r.id, r.lb_id, r.name, r.domains, r.listen_ports, r.is_active, r.created_at, r.updated_at,
-	       r.default_action, r.default_target_group_id, r.default_action_config,
-	       COALESCE(w.id, ''), COALESCE(w.engine_mode, 'On'), COALESCE(w.enable_crs, true), COALESCE(w.custom_directives, ''), COALESCE(w.created_at, r.created_at), COALESCE(w.updated_at, r.updated_at),
-	       COALESCE(w.allow_api_methods, false)
+	       r.default_action, r.default_target_group_id, r.default_action_config, COALESCE(r.waf_policy_id, '')
 	FROM caddy_routes r
-	LEFT JOIN waf_policies w ON r.id = w.route_id
 `
 
 func scanRoute(row pgx.Row) (CaddyRoute, error) {
 	var rt CaddyRoute
 	var domainsJSON, portsJSON, actCfg []byte
-	var engineMode, actType string
+	var actType string
 	var actTG *string
 
 	err := row.Scan(
 		&rt.ID, &rt.LBID, &rt.Name, &domainsJSON, &portsJSON, &rt.IsActive, &rt.CreatedAt, &rt.UpdatedAt,
-		&actType, &actTG, &actCfg,
-		&rt.WAF.ID, &engineMode, &rt.WAF.EnableCRS, &rt.WAF.CustomDirectives, &rt.WAF.CreatedAt, &rt.WAF.UpdatedAt,
-		&rt.WAF.AllowAPIMethods,
+		&actType, &actTG, &actCfg, &rt.WAFPolicyID,
 	)
 	if err != nil {
 		return rt, err
@@ -224,13 +233,12 @@ func scanRoute(row pgx.Row) (CaddyRoute, error) {
 	if rt.DefaultAction, err = parseAction(actType, actTG, actCfg); err != nil {
 		return rt, fmt.Errorf("route %s has a corrupt default action: %w", rt.ID, err)
 	}
-	rt.WAF.RouteID = rt.ID
-	rt.WAF.EngineMode = WAFEngineMode(engineMode)
 	return rt, nil
 }
 
-// loadDetails fills in the rules of the given routes and the target groups their forward
-// actions use. A group outside the load balancer's project stays nil (the service rejects it).
+// loadDetails fills in the rules of the given routes, the target groups their forward actions
+// use and their WAF policies. A group or policy outside the load balancer's project stays nil
+// (the service rejects it).
 func (r *Repository) loadDetails(ctx context.Context, lbID string, routes []CaddyRoute) error {
 	byID := make(map[string]*CaddyRoute, len(routes))
 	ids := make([]string, 0, len(routes))
@@ -270,16 +278,24 @@ func (r *Repository) loadDetails(ctx context.Context, lbID string, routes []Cadd
 	}
 	rows.Close()
 
-	var tgIDs []string
+	var tgIDs, wafIDs []string
 	for i := range routes {
 		tgIDs = append(tgIDs, routes[i].TargetGroupIDs()...)
+		if id := routes[i].WAFPolicyID; id != "" && !slices.Contains(wafIDs, id) {
+			wafIDs = append(wafIDs, id)
+		}
 	}
 	groups, err := r.tgs.ForLB(ctx, lbID, tgIDs)
 	if err != nil {
 		return fmt.Errorf("failed to load target groups: %w", err)
 	}
+	policies, err := r.wafs.ForLB(ctx, lbID, wafIDs)
+	if err != nil {
+		return fmt.Errorf("failed to load WAF policies: %w", err)
+	}
 	for i := range routes {
 		rt := &routes[i]
+		rt.WAFPolicy = policies[rt.WAFPolicyID]
 		rt.DefaultAction.TargetGroup = groups[rt.DefaultAction.TargetGroupID]
 		for j := range rt.Rules {
 			rt.Rules[j].Action.TargetGroup = groups[rt.Rules[j].Action.TargetGroupID]

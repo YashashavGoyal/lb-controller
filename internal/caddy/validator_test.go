@@ -3,10 +3,12 @@ package caddy_test
 import (
 	"errors"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/lb/control-plane/internal/caddy"
 	"github.com/lb/control-plane/src/modules/routes"
+	"github.com/lb/control-plane/src/modules/wafpolicies"
 )
 
 func validatorRoute(directives string) []routes.CaddyRoute {
@@ -17,7 +19,7 @@ func validatorRoute(directives string) []routes.CaddyRoute {
 		ListenPorts:   []string{":80"},
 		IsActive:      true,
 		DefaultAction: fwd("round_robin", 8080, "10.0.0.15"),
-		WAF:           routes.WAFPolicy{EngineMode: routes.WAFModeOn, EnableCRS: true, CustomDirectives: directives},
+		WAFPolicy:     &wafpolicies.Policy{Mode: wafpolicies.ModeBlock, ManagedRules: wafpolicies.DefaultManagedRules(), CustomDirectives: directives},
 	}}
 }
 
@@ -30,7 +32,7 @@ func TestValidator_RulesAndTargetGroups(t *testing.T) {
 	noChecks := fwd("least_conn", 80, "10.0.0.8")
 	noChecks.TargetGroup.HealthCheck.Path = ""
 	route := routes.CaddyRoute{ID: "r1", Name: "shop", IsActive: true, Domains: []string{"shop.example.com"}, ListenPorts: []string{":80", ":443"},
-		WAF:           routes.WAFPolicy{EngineMode: routes.WAFModeDetectionOnly, EnableCRS: true},
+		WAFPolicy:     &wafpolicies.Policy{Mode: wafpolicies.ModeDetect, ManagedRules: wafpolicies.DefaultManagedRules()},
 		DefaultAction: noChecks,
 		Rules: []routes.Rule{
 			{Priority: 1, Conditions: []routes.Condition{{Type: "path", Values: []string{"/api/*", "*.json"}}, {Type: "method", Values: []string{"GET", "POST"}}}, Action: https},
@@ -85,4 +87,25 @@ func TestValidator_DoesNotBindPorts(t *testing.T) {
 		t.Fatalf("validation left %s bound: %v", routes.HealthPort, err)
 	}
 	_ = l.Close()
+}
+
+// A policy's rules are loaded in real Coraza before it is saved, even with no route using it.
+func TestValidator_CheckWAFPolicy(t *testing.T) {
+	v := caddy.NewValidator()
+	good := &wafpolicies.Policy{Mode: wafpolicies.ModeBlock,
+		ManagedRules:     wafpolicies.ManagedRules{Enabled: true, AllowedMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE"}},
+		CustomDirectives: `SecRule ARGS:test "@streq evil" "id:1001,phase:2,deny,status:403"`}
+	if err := v.CheckWAFPolicy(good); err != nil {
+		t.Fatalf("expected the policy to load, got %v", err)
+	}
+	if err := v.CheckWAFPolicy(&wafpolicies.Policy{Mode: wafpolicies.ModeOff, CustomDirectives: "NotADirective"}); err != nil {
+		t.Fatalf("mode off loads nothing, got %v", err)
+	}
+	for _, bad := range []string{"NotADirective on", `SecRule ARGS "@streq a" "id:1001,deny"` + "\n" + `SecRule ARGS "@streq b" "id:1001,deny"`} {
+		p := &wafpolicies.Policy{Mode: wafpolicies.ModeDetect, CustomDirectives: bad}
+		err := v.CheckWAFPolicy(p)
+		if err == nil || strings.HasPrefix(err.Error(), caddy.ErrConfigRejected.Error()) {
+			t.Fatalf("expected %q refused with Caddy's own message, got %v", bad, err)
+		}
+	}
 }
