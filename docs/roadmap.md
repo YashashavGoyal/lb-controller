@@ -1,6 +1,6 @@
 # Host360 Load Balancer: Feature Roadmap
 
-Oct 29, 2026 · Updated Nov 5, 2026 · Built to the design in [architecture.md](architecture.md). Prototype first, then the OpenStack integration, then the rest of the launch features.
+Oct 29, 2026 · Updated Dec 3, 2026 · Built to the design in [architecture.md](architecture.md). Prototype first, then the OpenStack integration, then the rest of the launch features.
 
 Status: ✅ Done · 🟡 Partly done · ❌ Not started
 

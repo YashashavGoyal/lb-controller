@@ -55,7 +55,8 @@ Every `/api/v1/lbs` endpoint needs `?project_id=<OpenStack project ID>&region_id
 | `DELETE` | `/api/v1/target-groups/{tg_id}` | Delete it (409 while a route uses it) |
 | `GET` | `/api/v1/servers?network_id=…` | The project's VMs on a network, to pick targets from |
 | `GET` | `/api/v1/waf-policies` | The project's WAF policies, with the routes using them ([docs](docs/waf-policies.md)) |
-| `POST` | `/api/v1/waf-policies` | Create a WAF policy (mode, managed rules, custom SecLang); the rules are loaded before saving |
+| `POST` | `/api/v1/waf-policies` | Create a WAF policy (mode, IP lists, custom rules, managed rules with protection level, exclusions, raw SecLang); the rules are loaded before saving |
+| `GET` | `/api/v1/waf-policies/crs-rules` | The Core Rule Set's rules (id, message, category, paranoia level), to pick one for an exclusion |
 | `GET` | `/api/v1/waf-policies/{waf_id}` | One WAF policy |
 | `PUT` | `/api/v1/waf-policies/{waf_id}` | Replace it; publishes to every load balancer using it, all or nothing |
 | `DELETE` | `/api/v1/waf-policies/{waf_id}` | Delete it (409 while a route uses it) |
@@ -152,13 +153,13 @@ curl -X POST "http://localhost:8080/api/v1/target-groups?project_id=$PROJECT_ID&
     "targets": [ { "server_id": "'$VM1_ID'" }, { "ip": "10.0.0.16" } ]
   }'
 
-# 3. Create a WAF policy: block attacks, let a REST API use PUT and DELETE (save the id as WAF_ID)
+# 3. Create a WAF policy: block attacks at the Strict level, let a REST API use PUT and DELETE (save the id as WAF_ID)
 curl -X POST "http://localhost:8080/api/v1/waf-policies?project_id=$PROJECT_ID&region_id=1" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "portal-waf",
     "mode": "block",
-    "managed_rules": { "enabled": true, "allowed_methods": ["GET", "HEAD", "POST", "OPTIONS", "PUT", "DELETE"] },
+    "managed_rules": { "enabled": true, "protection": "strict", "allowed_methods": ["GET", "HEAD", "POST", "OPTIONS", "PUT", "DELETE"] },
     "custom_directives": "SecRule ARGS:test \"@streq evil\" \"id:1001,phase:2,deny,status:403\""
   }'
 

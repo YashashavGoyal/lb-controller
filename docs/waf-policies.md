@@ -4,15 +4,22 @@ A WAF policy is a set of Coraza WAF settings, shared by the routes of every load
 project and region, like a target group.
 
 ```
-WAF policy (project + region)          Route (on a load balancer)
-  mode: block | detect | off    <----    waf_policy_id   (none = no WAF)
-  managed rules (OWASP CRS)
-  custom rules (SecLang)
+WAF policy (project + region)               Route (on a load balancer)
+  mode: block | detect | off         <----    waf_policy_id   (none = no WAF)
+  IP lists (block, allow, trusted)
+  custom rules (built from conditions)
+  managed rules (OWASP CRS, protection level, allowed methods)
+  exclusions (fix false positives)
+  advanced (raw SecLang)
 ```
+
+A request is checked in that order: IP lists, custom rules, the Core Rule Set (with its
+exclusions), then the SecLang rules. The console's form lists its sections the same way.
 
 - A route uses **at most one** policy. A route without one has no WAF. One policy per route keeps
   what runs obvious: no merging of modes, no Core Rule Set loaded twice, no rule IDs clashing
-  between policies. Sharing rules between policies will come as rule templates.
+  between policies. Templates (in the console) give each policy a quick start for common
+  rules, but they are copied in, not shared.
 - Changing a policy publishes a new config to every load balancer that uses it, in one
   transaction: if any config would not load, nothing changes (the same as target groups).
 - A policy that a route uses cannot be deleted (409, with the routes in `details.used_by`).
@@ -275,8 +282,8 @@ default `standard`, checked by the controller) and `crs_protection_preview` (boo
 ## Console
 
 - **WAF policies** in the sidebar: list, detail, and a form in sections (Name, Mode, IP lists, Custom
-  rules, Managed rules, Exclusions, Advanced: the order a request is checked in, with Exclusions
-  next to the Core Rule Set they tune). Creating is step by step with a review at the end; editing opens any section
+  rules, Managed rules, Exclusions, Advanced: the order a request is checked in,
+  with Exclusions next to the Core Rule Set they tune). Creating is step by step with a review at the end; editing opens any section
   from the side list. The form is `ui/sectionform.js`, shared with other forms.
 - A route picks its policy in the route form's Security section and on the load balancer's
   Security tab. The route form uses the same sections form: Name, Where traffic arrives, Where
